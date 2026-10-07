@@ -107,7 +107,7 @@ class Whoop5EcgProbeTest {
         // arg 2, not 1: on hardware `124 = 2` is the one that asks for generation. Written literally
         // rather than through `ControlSignal.START.raw` so the fixture states the wire byte it means.
         assertEquals(
-            Whoop5EcgProbe.Verdict.DataRequestRefused(listOf("TOGGLE_LABRADOR_DATA_GENERATION(124)")),
+            Whoop5EcgProbe.Verdict.DataRequestRefused(listOf("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=2")),
             Whoop5EcgProbe.verdict(listOf(sent(124, 2, Whoop5EcgProbe.CommandOutcome.Failure)), 12, 30),
         )
         assertEquals(
@@ -163,7 +163,7 @@ class Whoop5EcgProbeTest {
             ),
         )
         assertEquals(
-            Whoop5EcgProbe.Verdict.NoDataRequested(listOf("SELECT_WRIST(123) arg=1")),
+            Whoop5EcgProbe.Verdict.NoDataRequested(listOf("SELECT_WRIST(123) arg=2")),
             Whoop5EcgProbe.verdict(steps, 0, 30),
         )
         val text = Whoop5EcgProbe.report(steps, 0, emptyList(), 30)
@@ -187,7 +187,7 @@ class Whoop5EcgProbeTest {
             ),
         )
         assertEquals(
-            Whoop5EcgProbe.Verdict.CommandRefused(listOf("SELECT_WRIST(123) arg=0")),
+            Whoop5EcgProbe.Verdict.CommandRefused(listOf("SELECT_WRIST(123) arg=1")),
             Whoop5EcgProbe.verdict(steps, 0, 30),
         )
         val text = Whoop5EcgProbe.report(steps, 0, emptyList(), 30)
@@ -207,7 +207,7 @@ class Whoop5EcgProbeTest {
         assertEquals(
             Whoop5EcgProbe.Verdict.NoDataRequested(
                 listOf(
-                    "TOGGLE_LABRADOR_DATA_GENERATION(124) arg=0",
+                    "TOGGLE_LABRADOR_DATA_GENERATION(124) arg=1",
                     "TOGGLE_LABRADOR_RAW_SAVE(125) arg=0",
                     "TOGGLE_LABRADOR_FILTERED(139) arg=0",
                 ),
@@ -236,7 +236,7 @@ class Whoop5EcgProbeTest {
         )
         assertEquals(
             Whoop5EcgProbe.Verdict.DataRequestNotAccepted(
-                listOf("TOGGLE_LABRADOR_FILTERED(139) arg=1", "TOGGLE_LABRADOR_DATA_GENERATION(124) arg=1"),
+                listOf("TOGGLE_LABRADOR_FILTERED(139) arg=1", "TOGGLE_LABRADOR_DATA_GENERATION(124) arg=2"),
             ),
             Whoop5EcgProbe.verdict(steps, 0, 30),
         )
@@ -394,7 +394,7 @@ class Whoop5EcgProbeTest {
      */
     @Test
     fun noVerdictMentionsDeviceFlagsAtAll() {
-        val cmds = listOf("TOGGLE_LABRADOR_DATA_GENERATION(124)")
+        val cmds = listOf("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=2")
         val every = listOf(
             Whoop5EcgProbe.Verdict.EcgCandidatesArrived(3),
             Whoop5EcgProbe.Verdict.DataRequestRefused(cmds),

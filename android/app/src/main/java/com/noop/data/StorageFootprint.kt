@@ -85,7 +85,7 @@ internal class StorageFootprint(private val db: WhoopDatabase) {
             "spo2" to "spo2Sample", "skinTemp" to "skinTempSample", "resp" to "respSample",
             "gravity" to "gravitySample", "steps" to "stepSample", "ppgHr" to "ppgHrSample",
             "sleepState" to "sleepStateSample", "ppgWaveform" to "ppgWaveformSample",
-            "v18Aux" to "v18AuxSample",
+            "v18Aux" to "v18AuxSample", "spo2Pct" to "spo2PctSample",
         )
     }
 }

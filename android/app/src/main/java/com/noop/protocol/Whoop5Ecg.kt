@@ -821,6 +821,9 @@ object Whoop5Ecg {
         }
     }
 
+    fun plausibleFilteredFrame(frame: ByteArray): Boolean =
+        filteredBytesPerSampleCandidates(frame).isNotEmpty()
+
     /** The frame-level form of [filteredBytesPerSampleCandidates], CRC-gated. */
     fun filteredBytesPerSampleCandidates(
         frame: ByteArray,
