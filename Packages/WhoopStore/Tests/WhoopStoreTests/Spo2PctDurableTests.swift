@@ -15,6 +15,32 @@ import WhoopProtocol
 /// values get in (and only those), and the aux sweep cannot touch them.
 final class Spo2PctDurableTests: XCTestCase {
 
+    /// The previous personal build ended at the frozen fork identifier. Upgrading must retain
+    /// its durable readings and migration ledger while adding the latest upstream schema.
+    func testLatestUpstreamUpgradePreservesForkHistory() throws {
+        let queue = try DatabaseQueue()
+        let migrator = WhoopStore.makeMigrator()
+        try migrator.migrate(queue, upTo: "v34-spo2-pct-durable")
+        try queue.write { db in
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('upgrade-fixture', 1750000000, 63)")
+            try db.execute(sql: "INSERT INTO spo2PctSample (deviceId, ts, pct) VALUES ('upgrade-fixture', 1750000000, 97)")
+        }
+        let before = try queue.read { db in
+            try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
+        }
+        try migrator.migrate(queue)
+        try queue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT bpm FROM hrSample WHERE deviceId = 'upgrade-fixture'"), 63)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pct FROM spo2PctSample WHERE deviceId = 'upgrade-fixture'"), 97)
+            let after = try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
+            XCTAssertTrue(Set(before).isSubset(of: Set(after)))
+            XCTAssertTrue(after.contains("v47-rr-whoop5-fill"))
+            XCTAssertTrue(try db.columns(in: "dailyMetric").contains { $0.name == "skinTempC" })
+            XCTAssertTrue(try db.tableExists("cloudTombstone"))
+            XCTAssertTrue(try db.tableExists("phoneTimezone"))
+        }
+    }
+
     private func store() async throws -> WhoopStore {
         let s = try await WhoopStore.inMemory()
         try await s.upsertDevice(id: "dev1", mac: nil, name: nil)

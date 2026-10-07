@@ -22,9 +22,10 @@ class DailySdnnMigrationTest {
     fun migrationAndEntityPreserveOldRowsAsNull() {
         assertEquals(31, WhoopDatabase.MIGRATION_31_32.startVersion)
         assertEquals(32, WhoopDatabase.MIGRATION_31_32.endVersion)
-        // 34, not upstream's 33: this fork appends MIGRATION_33_34 (spo2PctSample — the durable 5/MG
-        // `@82` SpO2 table, Swift GRDB `v34-spo2-pct-durable`) after upstream's chain.
-        assertEquals(34, WhoopDatabase.SCHEMA_VERSION)
+        // No SCHEMA_VERSION assertion here. It used to pin the literal, which made this unrelated file
+        // part of every migration diff; replacing it with a `>= 32` bound would look like coverage while
+        // asserting almost nothing. WhoopDatabaseMigrationChainTest owns that property properly — it
+        // asserts the chain has no holes AND ends exactly at SCHEMA_VERSION.
         val old = DailyMetric(deviceId = "my-whoop", day = "2026-08-22", avgHrv = 44.0)
         assertNull(old.avgSdnn)
         assertEquals(88.4, old.copy(avgSdnn = 88.4).avgSdnn!!, 0.0)

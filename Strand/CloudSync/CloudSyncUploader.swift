@@ -314,7 +314,9 @@ enum CloudSyncUploader {
         }
 
         switch await exporter(store, tempURL) {
-        case .exported:
+        // Oversize describes the on-device restore ceiling; the export itself succeeded.
+        // This path uploads the device's own store to its self-hosted mirror.
+        case .exported, .exportedOversize:
             let result = try await client.ingest(fileURL: tempURL)
             // Recorded only on success, deliberately: a failed upload shipped nothing, and counting it
             // would understate the byte cost per delivered sync. Never allowed to throw — `record` is
@@ -333,7 +335,7 @@ enum CloudSyncUploader {
             return result
         case .failure(let message):
             throw CloudSyncUploadError.exportFailed(message)
-        case .cancelled, .imported:
+        case .cancelled, .imported, .restoreTooLarge:
             // The checkpointed export path (no picker, no import flow) never actually returns these —
             // handled explicitly so the switch stays exhaustive without a silently-wrong `default`.
             throw CloudSyncUploadError.exportFailed("The export step returned an unexpected result.")

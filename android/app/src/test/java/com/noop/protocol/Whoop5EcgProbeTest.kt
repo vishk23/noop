@@ -78,18 +78,18 @@ class Whoop5EcgProbeTest {
                 Whoop5Ecg.ControlSignal.START.raw,
             ),
         )
-        assertTrue(
-            Whoop5Ecg.requestsRealtimeData(
-                Whoop5Ecg.MAIN_CONTROL_ECG_DATA_GENERATION_CMD,
-                Whoop5Ecg.ControlSignal.RESTART.raw,
-            ),
-        )
         assertFalse(
             Whoop5Ecg.requestsRealtimeData(
                 Whoop5Ecg.MAIN_CONTROL_ECG_DATA_GENERATION_CMD,
                 Whoop5Ecg.ControlSignal.STOP.raw,
             ),
         )
+        // The same three assertions again on LITERAL arguments. Through the symbol alone, a renumber
+        // moves the test with the enum and the predicate stays green whatever it now means on the wire —
+        // which is how `124 = 1` was scored as "asked for data" while it stopped generation.
+        assertTrue(Whoop5Ecg.requestsRealtimeData(124, 2))
+        assertFalse(Whoop5Ecg.requestsRealtimeData(124, 1))
+        assertFalse(Whoop5Ecg.requestsRealtimeData(124, 0))
         // SELECT_WRIST configures which wrist; it starts nothing, on EITHER argument. This is the opcode
         // whose silence was being reported as a firmware block.
         for (wrist in Whoop5Ecg.WristSelection.entries) {
@@ -104,9 +104,11 @@ class Whoop5EcgProbeTest {
 
     @Test
     fun attestedResultCodesOutrankTheShapeHeuristic() {
+        // arg 2, not 1: on hardware `124 = 2` is the one that asks for generation. Written literally
+        // rather than through `ControlSignal.START.raw` so the fixture states the wire byte it means.
         assertEquals(
-            Whoop5EcgProbe.Verdict.DataRequestRefused(listOf("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=1")),
-            Whoop5EcgProbe.verdict(listOf(sent(124, 1, Whoop5EcgProbe.CommandOutcome.Failure)), 12, 30),
+            Whoop5EcgProbe.Verdict.DataRequestRefused(listOf("TOGGLE_LABRADOR_DATA_GENERATION(124)")),
+            Whoop5EcgProbe.verdict(listOf(sent(124, 2, Whoop5EcgProbe.CommandOutcome.Failure)), 12, 30),
         )
         assertEquals(
             Whoop5EcgProbe.Verdict.OpcodeUnsupported(listOf("TOGGLE_LABRADOR_FILTERED(139) arg=1")),
@@ -114,7 +116,7 @@ class Whoop5EcgProbeTest {
         )
         assertEquals(
             Whoop5EcgProbe.Verdict.EcgCandidatesArrived(12),
-            Whoop5EcgProbe.verdict(listOf(sent(124, 1, Whoop5EcgProbe.CommandOutcome.Success)), 12, 30),
+            Whoop5EcgProbe.verdict(listOf(sent(124, 2, Whoop5EcgProbe.CommandOutcome.Success)), 12, 30),
         )
     }
 
@@ -350,39 +352,15 @@ class Whoop5EcgProbeTest {
         )
         val text = Whoop5EcgProbe.report(steps, 0, listOf("type=0x28 len=220"), 30)
         assertTrue(text.contains("DATA REQUEST REFUSED"))
-        assertTrue(text.contains("SELECT_WRIST(123) arg=1: SUCCESS(1)"))
-        assertTrue(text.contains("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=1: FAILURE(0)"))
+        assertTrue(text.contains("SELECT_WRIST(123) arg=2: SUCCESS(1)"))
+        assertTrue(text.contains("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=2: FAILURE(0)"))
         assertTrue(text.contains("type=0x28 len=220"))
         assertTrue(text.contains("aabb"))
         assertTrue(text.contains("not a medical measurement or a diagnosis"))
     }
 
-    /**
-     * Twin of Swift `testStartAndRestartRunsRenderDistinguishably`. A START run and a RESTART run send
-     * the SAME three opcodes and differ in exactly one byte, so without the argument annotation their
-     * reports are character-for-character identical — and a report is the artefact that gets copied out
-     * of an app and pasted into an issue, long after the log that recorded the payload bytes is gone.
-     */
-    @Test
-    fun startAndRestartRunsRenderDistinguishably() {
-        fun run(control: Whoop5Ecg.ControlSignal): String = Whoop5EcgProbe.report(
-            listOf(
-                sent(139, 1, Whoop5EcgProbe.CommandOutcome.Success),
-                sent(125, 1, Whoop5EcgProbe.CommandOutcome.Success),
-                sent(124, control.raw, Whoop5EcgProbe.CommandOutcome.Success),
-            ),
-            0, emptyList(), 30,
-        )
-        val startText = run(Whoop5Ecg.ControlSignal.START)
-        val restartText = run(Whoop5Ecg.ControlSignal.RESTART)
-        assertTrue(startText.contains("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=1: SUCCESS(1)"))
-        assertTrue(restartText.contains("TOGGLE_LABRADOR_DATA_GENERATION(124) arg=2: SUCCESS(1)"))
-        assertNotEquals(startText, restartText)
-        // Both are still the SAME verdict: restart asks for realtime data exactly like start does, so
-        // the annotation records what was sent without changing what the run is read as.
-        assertTrue(startText.contains("Accepted but SILENT"))
-        assertTrue(restartText.contains("Accepted but SILENT"))
-    }
+
+
 
     /**
      * An UNSOLICITED reply has no known argument — nothing in an app layer sent it — and the report must
@@ -572,7 +550,7 @@ class Whoop5EcgProbeTest {
             windowSeconds = 30,
             census = census,
         )
-        assertTrue(text.contains("Candidate packet types: none — no frame passed the structural triage."))
+        assertTrue(text.contains("Revision-17 packets decoded: none — no frame arrived as type 43 revision 17."))
         assertTrue(text.contains("Unclassified-frame census"))
         assertTrue(text.contains("type=0x1a  frames=1"))
         assertTrue(text.contains("widths=none"))
