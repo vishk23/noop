@@ -85,6 +85,7 @@ interface DeviceRegistryDao {
     @Query("DELETE FROM stepSample WHERE deviceId = :deviceId") suspend fun deleteStepsFor(deviceId: String)
     @Query("DELETE FROM ppgHrSample WHERE deviceId = :deviceId") suspend fun deletePpgHrFor(deviceId: String)
     @Query("DELETE FROM ppgWaveformSample WHERE deviceId = :deviceId") suspend fun deletePpgWaveformFor(deviceId: String)
+    @Query("DELETE FROM ecgWaveformSample WHERE deviceId = :deviceId") suspend fun deleteEcgWaveformFor(deviceId: String)
     @Query("DELETE FROM v18AuxSample WHERE deviceId = :deviceId") suspend fun deleteV18AuxFor(deviceId: String)
     // v34/MIGRATION_33_34: the durable `@82` SpO2 percentages OUTLIVE the aux table they are forked from
     // (never pruned), which makes covering them here MORE important, not less — a wipe that cleared
@@ -148,6 +149,7 @@ interface DeviceRegistryDao {
     @Query("UPDATE OR IGNORE stepSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeySteps(from: String, to: String)
     @Query("UPDATE OR IGNORE ppgHrSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyPpgHr(from: String, to: String)
     @Query("UPDATE OR IGNORE ppgWaveformSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyPpgWaveform(from: String, to: String)
+    @Query("UPDATE OR IGNORE ecgWaveformSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyEcgWaveform(from: String, to: String)
     @Query("UPDATE OR IGNORE v18AuxSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyV18Aux(from: String, to: String)
     @Query("UPDATE OR IGNORE spo2PctSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeySpo2Pct(from: String, to: String)
     @Query("UPDATE OR IGNORE event SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyEvents(from: String, to: String)
