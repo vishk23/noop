@@ -162,7 +162,7 @@ class Whoop5RRSqliteTest {
                 "analysisFingerprint" -> query(ANALYSIS_FINGERPRINT_SQL) { it.getString(1) }.single()
                 "dayStreamFingerprint" -> query(DAY_STREAM_FINGERPRINT_SQL,
                     listOf("deviceId", "from", "to").zip(args.take(3)).toMap()) { it.getString(1) }.single()
-                "stepSamples", "ppgHrSamples", "spo2Samples",
+                "stepSamples", "ppgHrSamples", "spo2Samples", "spo2PctSamples",
                 "skinTempSamples", "respSamples", "sleepStateSamples", "events" -> emptyList<Any>()
                 else -> error("Unimplemented DAO call: ${method.name}")
             }
