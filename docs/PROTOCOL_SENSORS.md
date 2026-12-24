@@ -130,7 +130,7 @@ in the complete WHOOP 4 frame; version is byte 5.
 | 40/44/48 | 4/f32 | gravity vector | capture cross-check near 1 g |
 | 55 | 1/u8 | skin-contact state | zero is the retained off-wrist interpretation |
 | 56/60/64 | 4/f32 | second gravity vector | physical distinction from first vector unresolved |
-| 68/70 | 2/u16 | raw red/IR SpO2-adjacent scalars | not an SpO2 percentage |
+| 68/70 | 2/u16 | named `spo2_red`/`spo2_ir`, but not red/IR samples on a WHOOP 4.0 | slow reference words (see BLE_REVERSE_ENGINEERING.md); not an SpO2 signal or percentage |
 | 72 | 2/u16 | skin-temperature raw ADC | not centidegrees; family-specific provisional conversion only |
 | 74 | 2/u16 | ambient-light raw | uncalibrated |
 | 76/78 | 2/u16 | LED-drive words | units and channel assignment unresolved |
@@ -212,7 +212,7 @@ opaque, not silently converted to zero measurements.
 | Offset | Width / type | Meaning |
 |---:|---|---|
 | 10 | 4 / u32 | Unix-seconds timestamp |
-| 14 | 2 / u16 | Additional time field; scale and epoch coupling unresolved |
+| 14 | 2 / u16 | Sub-second part of the timestamp at 10, as OpenStrap and meta1971/noop-mg-ecg both read it; scale unconfirmed (the one real frame in the tests reads 18350, below 32768, consistent with the 1/32768 s of the event header) |
 | 16 | 1 / u8 | Heart rate, bpm |
 | 17 | 1 / u8 | Declared interval count |
 | 18 + 2i | 2 / u16 | R-R ticks, 1/1024 second |
@@ -221,8 +221,8 @@ Read at most the declared number of complete words before the CRC trailer. Omit
 zero intervals and never consume an incomplete word. For positive ticks, integer
 milliseconds are `(ticks * 1000 + 512) // 1024`. Use a wide enough intermediate
 for multiplication. No packet-local quality flag or independent absolute timestamp
-per interval is established. Do not reuse the unknown additional time field's
-scale from an unrelated clock command.
+per interval is established. Do not convert the sub-second field with the clock
+commands' 1/32768 s until a capture of live frames confirms that scale.
 
 ### R18: biometric summary
 
@@ -564,7 +564,7 @@ wavelength and calibrated sample units remain unresolved.
 | 15 | u32 | Retained Unix-seconds timestamp |
 | 19 | u16 | Additional timestamp word; tick scale unresolved |
 | 21 | u16 | Burst counter; wraps modulo 65536 |
-| 23 | u32 | Absolute first optical code, retained raw |
+| 23 | i32 | Absolute first optical code, retained raw; signed, and codes below zero occur |
 | 27+2i | i16, i=0…23 | Adjacent delta for sample i+1 |
 | 75 | f32 | Summary motion value; physical conversion not established here |
 | 79 | u16 | Summary status, raw |

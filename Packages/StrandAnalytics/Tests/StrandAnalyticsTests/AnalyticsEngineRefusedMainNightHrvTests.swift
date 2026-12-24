@@ -31,9 +31,12 @@ final class AnalyticsEngineRefusedMainNightHrvTests: XCTestCase {
     }
 
     /// Two beats in every second (880 + 960 ms): ~1.84x the wall clock, refused by the gate, while its
-    /// windows DO yield an RMSSD — the shape of a ring night scored from two beat channels at once.
+    /// windows DO yield an RMSSD — the shape of a ring night scored from two beat channels at once. The
+    /// beats carry a transport: in this fork a wholly provenance-less night is kept as unverified rather
+    /// than refused (`SleepStager.sessionHrvOverCounted`), so a refused night needs tagged data.
     private func overCountedRR(_ start: Int, _ end: Int) -> [RRInterval] {
-        (start..<end).flatMap { [RRInterval(ts: $0, rrMs: 880), RRInterval(ts: $0, rrMs: 960)] }
+        (start..<end).flatMap { [RRInterval(ts: $0, rrMs: 880, transport: .whoopHistorical),
+                                 RRInterval(ts: $0, rrMs: 960, transport: .whoopHistorical)] }
     }
 
     private func sessions() -> [SleepSession] {

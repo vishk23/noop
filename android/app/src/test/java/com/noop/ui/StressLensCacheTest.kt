@@ -31,7 +31,17 @@ import org.junit.Test
  */
 class StressLensCacheTest {
 
-    @Before fun reset() = StressLensCache.clear()
+    @Before fun reset() {
+        StressLensCache.disk = null
+        StressLensCache.clear()
+    }
+
+    /** The one persisted slot, as the app's SharedPreferences hold it. */
+    private class FakeDisk : StressLensCache.Disk {
+        var slot: Pair<String, String>? = null
+        override fun load(): Pair<String, String>? = slot
+        override fun save(key: String, encoded: String) { slot = key to encoded }
+    }
 
     /** A DAO that answers only what the resolver reads, and counts the per-day HR reads. */
     private class Dao(val hrRowsPerDay: Int, val windowCount: Int, val windowMaxTs: Long) {
@@ -183,5 +193,43 @@ class StressLensCacheTest {
         // A second fold that would answer differently. The memo must never reach it.
         val b = StressLensCache.resolve("same-key") { DaytimeStress.ScoringMode.DayRelative }
         assertEquals("the warm slot must be served, not the second fold's answer", stored, b)
+    }
+
+    /**
+     * A cold process (the periodic widget worker after the OS killed the app) reads the lens the last
+     * process stored for the same day and history instead of folding thirty days again. The memo used to
+     * live only in memory, so every sync-then-kill cycle paid the full fold on the next widget wake.
+     */
+    @Test
+    fun `a cold process reuses the lens the last process stored for the same key`() = runBlocking {
+        val disk = FakeDisk()
+        StressLensCache.disk = disk
+        val stored = DaytimeStress.ScoringMode.BaselineRelative(
+            hr = BaselineState(62.5, 4.25, 21, 0, BaselineStatus.TRUSTED),
+            rmssd = BaselineState(41.0, 7.5, 9, 2, BaselineStatus.PROVISIONAL),
+        )
+        StressLensCache.resolve("day-key") { stored }
+
+        StressLensCache.forgetProcessMemory()
+        var folds = 0
+        val again = StressLensCache.resolve("day-key") { folds++; DaytimeStress.ScoringMode.DayRelative }
+        assertEquals("the stored lens must be read back exactly", stored, again)
+        assertEquals("a stored slot for the same key must not fold", 0, folds)
+
+        StressLensCache.forgetProcessMemory()
+        StressLensCache.resolve("next-day-key") { folds++; DaytimeStress.ScoringMode.DayRelative }
+        assertEquals("another key still folds", 1, folds)
+    }
+
+    @Test
+    fun `the persisted form round-trips both lenses and refuses garbage`() {
+        val day = DaytimeStress.ScoringMode.DayRelative
+        assertEquals(day, StressLensCache.decode(StressLensCache.encode(day)))
+        val base = DaytimeStress.ScoringMode.BaselineRelative(
+            hr = BaselineState(60.0, 3.0, 30, 1, BaselineStatus.STALE), rmssd = null,
+        )
+        assertEquals(base, StressLensCache.decode(StressLensCache.encode(base)))
+        assertEquals(null, StressLensCache.decode("base|x"))
+        assertEquals(null, StressLensCache.decode(""))
     }
 }

@@ -5,10 +5,157 @@ import Foundation
 /// the parsing/clamping logic is covered by `swift test` — HealthKit itself can't be unit-tested.
 public enum HealthWriteback {
 
+    // MARK: - Step write-back
+
+    /// The identity of one slot of strap steps in Apple Health. Like the vitals it carries no strap id, so a
+    /// new strap takes over the slot instead of adding a second copy of it.
+    public static func appleHealthStepsKey(startTs: Int) -> String { "noop:steps:\(startTs)" }
+
+    // MARK: - Heart-rate write-back
+
+    /// The two timestamp shapes the physical-device diagnostic compares. The value in either shape is
+    /// still the same measured one-minute mean; only HealthKit's temporal representation changes.
+    public enum HeartRateSampleEncoding: String, Codable, CaseIterable, Equatable, Sendable {
+        case interval60Seconds
+        case pointAtBucketMidpoint
+    }
+
+    /// HealthKit-independent input to the HR write planner.
+    public struct HeartRateBucket: Equatable, Sendable {
+        public let startTs: Int
+        public let bpm: Double
+        public init(startTs: Int, bpm: Double) {
+            self.startTs = startTs
+            self.bpm = bpm
+        }
+    }
+
+    /// One planned HR quantity sample. The bridge adds HealthKit types/units and source-scoped metadata.
+    public struct HeartRateSampleDescriptor: Equatable, Sendable {
+        public let bucketTs: Int
+        public let startTs: Int
+        public let endTs: Int
+        public let bpm: Double
+        public init(bucketTs: Int, startTs: Int, endTs: Int, bpm: Double) {
+            self.bucketTs = bucketTs
+            self.startTs = startTs
+            self.endTs = endTs
+            self.bpm = bpm
+        }
+    }
+
+    /// Convert minute means into the selected timestamp representation. A leading/trailing partial bucket
+    /// remains a valid measurement; intervals are clamped at `nowTs`, while point samples sit at the bucket
+    /// midpoint but never in the future.
+    public static func heartRateSamples(buckets: [HeartRateBucket],
+                                        encoding: HeartRateSampleEncoding,
+                                        nowTs: Int) -> [HeartRateSampleDescriptor] {
+        buckets.compactMap { bucket in
+            guard bucket.bpm.isFinite, bucket.bpm > 0, bucket.startTs <= nowTs else { return nil }
+            let start: Int
+            let end: Int
+            switch encoding {
+            case .interval60Seconds:
+                start = bucket.startTs
+                end = max(start, min(bucket.startTs + 60, nowTs))
+            case .pointAtBucketMidpoint:
+                let point = min(bucket.startTs + 30, nowTs)
+                start = point
+                end = point
+            }
+            return HeartRateSampleDescriptor(bucketTs: bucket.startTs, startTs: start, endTs: end,
+                                             bpm: bucket.bpm)
+        }
+    }
+
+    public struct HeartRateExperimentWindow: Codable, Equatable, Sendable {
+        public let startTs: Int
+        public let endTs: Int
+        public init(startTs: Int, endTs: Int) {
+            self.startTs = startTs
+            self.endTs = endTs
+        }
+    }
+
+    public struct HeartRateMigrationChunk: Equatable, Sendable {
+        public let window: HeartRateExperimentWindow
+        public let completesMigration: Bool
+        public init(window: HeartRateExperimentWindow, completesMigration: Bool) {
+            self.window = window
+            self.completesMigration = completesMigration
+        }
+    }
+
+    /// Next backward migration window. Kept HealthKit-independent so resume/final-boundary behavior
+    /// stays deterministic even when the app is terminated between chunks.
+    public static func heartRateMigrationChunk(endTs: Int, floorTs: Int,
+                                               chunkDays: Int = 14) -> HeartRateMigrationChunk? {
+        guard endTs > floorTs, floorTs > 0, chunkDays > 0 else { return nil }
+        let start = max(floorTs, endTs - chunkDays * 86_400)
+        return .init(window: .init(startTs: start, endTs: endTs),
+                     completesMigration: start <= floorTs)
+    }
+
+    // MARK: - Shared backward-migration plumbing
+
+    /// Neutral names for the two shapes above. The backward-chunk math is not heart-rate specific —
+    /// the HRV/SDNN repair walks history the same way — and both migrations deliberately share ONE
+    /// implementation so their resume and final-boundary behavior cannot drift apart.
+    public typealias TimeWindow = HeartRateExperimentWindow
+    public typealias MigrationChunk = HeartRateMigrationChunk
+
+    /// Next backward chunk, under the neutral name. Same function as `heartRateMigrationChunk`, so the
+    /// tests that pin the boundary behavior cover both callers.
+    public static func backwardMigrationChunk(endTs: Int, floorTs: Int,
+                                              chunkDays: Int) -> MigrationChunk? {
+        heartRateMigrationChunk(endTs: endTs, floorTs: floorTs, chunkDays: chunkDays)
+    }
+
+    /// Pick two non-overlapping dense two-hour runs for the reversible device experiment. A gap of one
+    /// missing bucket is tolerated; larger gaps split a run. The bridge supplies an old enough range that
+    /// normal 48-hour reconciliation cannot overwrite the experiment while the user checks Health.
+    public static func heartRateExperimentWindows(buckets: [HeartRateBucket],
+                                                   windowMinutes: Int = 120,
+                                                   minimumCoverage: Double = 0.75,
+                                                   maximumWindows: Int = 2)
+    -> [HeartRateExperimentWindow] {
+        guard windowMinutes > 0, maximumWindows > 0 else { return [] }
+        let required = max(1, Int((Double(windowMinutes) * minimumCoverage).rounded(.up)))
+        let sorted = buckets.sorted { $0.startTs < $1.startTs }
+        var runs: [[HeartRateBucket]] = []
+        var run: [HeartRateBucket] = []
+        for bucket in sorted {
+            if let last = run.last, bucket.startTs - last.startTs > 120 {
+                if !run.isEmpty { runs.append(run) }
+                run = []
+            }
+            run.append(bucket)
+        }
+        if !run.isEmpty { runs.append(run) }
+
+        var windows: [HeartRateExperimentWindow] = []
+        for dense in runs where dense.count >= required {
+            var i = 0
+            while i < dense.count, windows.count < maximumWindows {
+                let start = dense[i].startTs
+                let end = start + windowMinutes * 60
+                let covered = dense[i...].prefix { $0.startTs < end }
+                if covered.count >= required {
+                    windows.append(.init(startTs: start, endTs: end))
+                    i += covered.count
+                } else {
+                    break
+                }
+            }
+            if windows.count == maximumWindows { break }
+        }
+        return windows
+    }
+
     /// A HealthKit-agnostic sleep stage. The bridge maps these onto `HKCategoryValueSleepAnalysis`
     /// (`awake → .awake`, `light → .asleepCore`, `deep → .asleepDeep`, `rem → .asleepREM`,
-    /// `unspecified → .asleepUnspecified` — the honest block for a fragment whose `stagesJSON`
-    /// carries no timing).
+    /// `unspecified → .asleepUnspecified`, which the plan no longer produces: a fragment whose
+    /// `stagesJSON` carries no timing contributes nothing, #88).
     public enum StageKind: String, Equatable {
         case awake, light, deep, rem, unspecified
     }
@@ -28,7 +175,7 @@ public enum HealthWriteback {
     /// carries timing, so only it yields intervals. The two aggregate shapes NOOP has also
     /// persisted (`{"deep":min,…}` and `[{"stage","min"}]` — see `WhoopCsvExporter.stageMinutes`)
     /// have no placement information; fabricating positions for them would write fiction into
-    /// Health, so they return `[]` and the caller falls back to one `.asleepUnspecified` block.
+    /// Health, so they return `[]` and the fragment writes no stage at all (#88).
     ///
     /// Normalization: the stager labels awake as `"wake"`, importers as `"awake"` — both map to
     /// `.awake`. Unknown labels are dropped. Segments are clamped to `[sessionStart, sessionEnd]`
@@ -99,19 +246,52 @@ public enum HealthWriteback {
         /// Earliest edited onset → latest wake across the group: the one `.inBed` span.
         public let spanStart: Int
         public let spanEnd: Int
-        /// The fragments' stage intervals in time order — a fragment with no decodable timing
-        /// contributes one honest `.unspecified` block over its own window — with every
-        /// inter-fragment seam as an explicit `.awake` interval.
+        /// The fragments' stage intervals in time order, with every inter-fragment seam as an explicit
+        /// `.awake` interval. A fragment with no decodable timing contributes nothing: its stored minutes
+        /// say how long each stage lasted, not when, and one asleep block over its whole window claimed
+        /// every minute in bed as sleep (DX23876/noop#88, an imported WHOOP night of 5h41 asleep in 8h28
+        /// in bed reached Health as 8h28 asleep).
         public let intervals: [StageInterval]
+        /// Whether any fragment carried stage timing. A night where none did has nothing true to write
+        /// as sleep; the sleep write leaves it out (#88), the vitals stamps still read its span.
+        public let timed: Bool
         /// EVERY fragment's immutable `startTs`, ascending. The delete predicate must carry all of
         /// them: a night previously exported as two entries would otherwise orphan the absorbed
         /// fragment's old entry when it becomes one.
         public let allKeyStartTs: [Int]
         public init(keyStartTs: Int, spanStart: Int, spanEnd: Int,
-                    intervals: [StageInterval], allKeyStartTs: [Int]) {
+                    intervals: [StageInterval], allKeyStartTs: [Int], timed: Bool = true) {
             self.keyStartTs = keyStartTs; self.spanStart = spanStart; self.spanEnd = spanEnd
-            self.intervals = intervals; self.allKeyStartTs = allKeyStartTs
+            self.intervals = intervals; self.allKeyStartTs = allKeyStartTs; self.timed = timed
         }
+    }
+
+    // MARK: - Which nights a pass owns (#54)
+
+    /// How much further back than its own window a pass reads sleep sessions: a night's own length, so a
+    /// night split on a mid-night wake is always planned WHOLE even when the window's lower bound falls
+    /// between two of its fragments.
+    public static let sleepReadLeadSeconds = 86_400
+
+    /// Split a plan into the nights this window OWNS and the keys it merely CLAIMS.
+    ///
+    /// The write-back reads a day wider than its window (`sleepReadLeadSeconds`), so every night is
+    /// planned whole. A night whose key lies outside the window belongs to another pass and must not be
+    /// written here: with a moving lower bound, a pass that read only the tail of a bridged night planned
+    /// that tail as a night of its own, under its own key, and wrote a second copy of it into Health
+    /// beside the whole night already there. Its keys are still CLAIMED, so the stale sweep cannot remove
+    /// a legacy per-fragment sample of a night that is now exported as one; a copy the old bug wrote
+    /// carries a sync identifier no plan expects, which is what retires it.
+    public static func sleepEntriesOwned(_ plan: [MergedSleepEntry],
+                                         fromTs: Int, toTs: Int)
+        -> (write: [MergedSleepEntry], claimedKeys: [String]) {
+        var write: [MergedSleepEntry] = []
+        var claimed: [String] = []
+        for entry in plan {
+            claimed.append(contentsOf: entry.allKeyStartTs.map { appleHealthSleepKey(startTs: $0) })
+            if entry.keyStartTs >= fromTs, entry.keyStartTs <= toTs { write.append(entry) }
+        }
+        return (write, claimed)
     }
 
     /// Fold bridged night groups (#364) into write-back entries — one `.inBed` span per night with
@@ -128,6 +308,7 @@ public enum HealthWriteback {
             var intervals: [StageInterval] = []
             var prevEnd: Int? = nil
             var spanStart: Int? = nil
+            var timed = false
             for f in frags {
                 guard f.endTs > f.effectiveStartTs else { continue }
                 if spanStart == nil { spanStart = f.effectiveStartTs }
@@ -136,12 +317,8 @@ public enum HealthWriteback {
                 }
                 let stages = stageIntervals(stagesJSON: f.stagesJSON,
                                             sessionStart: f.effectiveStartTs, sessionEnd: f.endTs)
-                if stages.isEmpty {
-                    intervals.append(StageInterval(start: f.effectiveStartTs, end: f.endTs,
-                                                   kind: .unspecified))
-                } else {
-                    intervals.append(contentsOf: stages)
-                }
+                if !stages.isEmpty { timed = true }
+                intervals.append(contentsOf: stages)
                 prevEnd = max(prevEnd ?? f.endTs, f.endTs)
             }
             guard let start = spanStart, let end = prevEnd, end > start else { continue }
@@ -150,7 +327,8 @@ public enum HealthWriteback {
                 spanStart: start,
                 spanEnd: end,
                 intervals: intervals,
-                allKeyStartTs: frags.map(\.startTs).sorted()))
+                allKeyStartTs: frags.map(\.startTs).sorted(),
+                timed: timed))
         }
         return out
     }
@@ -176,6 +354,26 @@ public enum HealthWriteback {
         "noop:\(kind):\(identity)"
     }
 
+    /// When each day's nightly vitals are stamped: the midpoint of the LONGEST night whose wake falls on
+    /// that day. `dayOf` maps a unix second to the day string the vitals rows are keyed by.
+    ///
+    /// Inside the night, not on its edge. The values are nightly aggregates, and a reader of Health picks
+    /// them by the sleep window they describe (Bevel shows no Recovery when HRV or resting HR is not
+    /// captured during the sleep window). A sample stamped exactly at wake sits on that boundary. The
+    /// longest night rather than the latest, so a nap after the main sleep does not carry the night's
+    /// values out of the night they came from. From Iskrata/noop (cf3e0a1f9).
+    public static func vitalsInstantByDay(_ entries: [MergedSleepEntry],
+                                          dayOf: (Int) -> String) -> [String: Int] {
+        var longest: [String: MergedSleepEntry] = [:]
+        for entry in entries where entry.spanEnd > entry.spanStart {
+            let day = dayOf(entry.spanEnd)
+            if let current = longest[day],
+               current.spanEnd - current.spanStart >= entry.spanEnd - entry.spanStart { continue }
+            longest[day] = entry
+        }
+        return longest.mapValues { $0.spanStart + ($0.spanEnd - $0.spanStart) / 2 }
+    }
+
     /// The vitals key: `noop:<metricId>:<day>`.
     public static func appleHealthVitalKey(metricId: String, day: String) -> String {
         appleHealthExternalUUID(kind: metricId, identity: day)
@@ -197,7 +395,10 @@ public enum HealthWriteback {
     /// sits within `openNightMarginSeconds` of the newest heart rate keeps it out until the strap has
     /// seen the wearer awake; after `openNightMaxHoldSeconds` it is written regardless.
     public static func nightIsStillOpen(endTs: Int, newestHeartRateTs: Int, now: Int) -> Bool {
-        newestHeartRateTs - endTs < openNightMarginSeconds && now - endTs < openNightMaxHoldSeconds
+        let heartRateLag = newestHeartRateTs - endTs
+        let age = now - endTs
+        guard heartRateLag >= 0, age >= 0 else { return false }
+        return heartRateLag < openNightMarginSeconds && age < openNightMaxHoldSeconds
     }
 
     /// The sleep key: `noop:sleep:<startTs>`.
@@ -216,6 +417,152 @@ public enum HealthWriteback {
     /// The workout key: `noop:workout:<startTs>`.
     public static func appleHealthWorkoutKey(startTs: Int) -> String {
         appleHealthExternalUUID(kind: "workout", identity: "\(startTs)")
+    }
+
+    /// The beat-to-beat key: `noop:heartbeat:<startTs>`, the night's sleep key identity. Carried by every
+    /// heartbeat-series sample written for that night, so the night can be cleared as a unit.
+    public static func appleHealthHeartbeatKey(startTs: Int) -> String {
+        appleHealthExternalUUID(kind: "heartbeat", identity: "\(startTs)")
+    }
+
+    // MARK: - Beat-to-beat (heartbeat series)
+
+    /// One heartbeat-series sample: its start (unix seconds) and each beat's offset from it.
+    public struct HeartbeatSeriesChunk: Equatable, Sendable {
+        public struct Beat: Equatable, Sendable {
+            public let offset: Double
+            /// The beat does not follow the previous one directly: beats between them were not recorded.
+            public let precededByGap: Bool
+            public init(offset: Double, precededByGap: Bool) {
+                self.offset = offset; self.precededByGap = precededByGap
+            }
+        }
+        public let start: Double
+        public let beats: [Beat]
+        public init(start: Double, beats: [Beat]) { self.start = start; self.beats = beats }
+    }
+
+    /// The longest heartbeat-series sample, in seconds: the five-minute window NOOP's own SDNN index uses,
+    /// short enough for a reader to window its own statistics over.
+    public static let heartbeatChunkSeconds: Double = 300
+
+    /// How far a beat may sit from the time its interval predicts before it is read as a gap. The row
+    /// stamps are whole seconds, so a continuous train drifts by up to one second against them.
+    public static let heartbeatGapToleranceSeconds: Double = 2
+
+    /// Beat times from stored R-R rows (`tsSec` parallel to `rrMs`, ascending). Each beat lands one interval
+    /// after the previous; a row whose stamp disagrees with that by more than the tolerance starts again from
+    /// its own stamp as a gap. Chunks split at `heartbeatChunkSeconds`. Non-positive intervals are skipped.
+    ///
+    /// Beats only ever move forward, which HealthKit requires. A train that ran ahead of its stamps can be
+    /// sent back to a stamp at or before the beat already placed; such a beat is left out, and so are the
+    /// following ones until the stamps have caught up, where the series resumes after a gap. No beat is
+    /// moved to a time it was not recorded at.
+    public static func heartbeatSeriesPlan(tsSec: [Int], rrMs: [Int]) -> [HeartbeatSeriesChunk] {
+        guard tsSec.count == rrMs.count else { return [] }
+        var chunks: [HeartbeatSeriesChunk] = []
+        var chunkStart = 0.0
+        var beats: [HeartbeatSeriesChunk.Beat] = []
+        var previous: Double?
+        var skipped = false
+        for (ts, rr) in zip(tsSec, rrMs) where rr > 0 {
+            let stamp = Double(ts)
+            var time = stamp
+            var gap = true
+            if let previous {
+                let predicted = previous + Double(rr) / 1_000
+                if abs(predicted - stamp) <= heartbeatGapToleranceSeconds { time = predicted; gap = skipped }
+                guard time > previous else { skipped = true; continue }
+            }
+            skipped = false
+            if beats.isEmpty || time - chunkStart >= heartbeatChunkSeconds {
+                if !beats.isEmpty { chunks.append(.init(start: chunkStart, beats: beats)) }
+                chunkStart = time
+                beats = []
+                gap = false
+            }
+            beats.append(.init(offset: time - chunkStart, precededByGap: gap))
+            previous = time
+        }
+        if !beats.isEmpty { chunks.append(.init(start: chunkStart, beats: beats)) }
+        return chunks
+    }
+
+    /// What identifies a night's exported beats: a change in any of these rewrites the night.
+    public static func heartbeatFingerprint(tsSec: [Int], rrMs: [Int]) -> String {
+        "\(tsSec.count):\(tsSec.first ?? 0):\(tsSec.last ?? 0):\(rrMs.reduce(0, +))"
+    }
+
+    /// Which nights' heartbeat series to rewrite or clear. `nights` pairs each night's key with its current
+    /// fingerprint, nil when it has no exportable beats; `written` is what was last written per key.
+    /// A night is rewritten when its fingerprint moved, cleared when it was written and is no longer
+    /// exportable, and left alone otherwise. `kept` is the written record for the nights left alone; a key
+    /// outside `nights` has aged out of the window and drops out of the record without touching Health.
+    public static func heartbeatSyncPlan(nights: [(key: String, fingerprint: String?)],
+                                         written: [String: String])
+        -> (rewrite: [(key: String, fingerprint: String)], clear: [String], kept: [String: String]) {
+        var rewrite: [(key: String, fingerprint: String)] = []
+        var clear: [String] = []
+        var kept: [String: String] = [:]
+        for night in nights {
+            switch (night.fingerprint, written[night.key]) {
+            case let (current?, previous) where current != previous:
+                rewrite.append((night.key, current))
+            case let (current?, _):
+                kept[night.key] = current
+            case (nil, _?):
+                clear.append(night.key)
+            case (nil, nil):
+                break
+            }
+        }
+        return (rewrite, clear, kept)
+    }
+
+    /// The one-time pass over the nights the regular window no longer reaches, from the day the
+    /// beat-to-beat export first existed. Until then one night whose beats ran backwards stopped every
+    /// night after it. The caller stores the state after each night, so an interrupted pass resumes.
+    public struct HeartbeatBackfill: Codable, Equatable {
+        /// 2026-11-01 00:00 UTC, the day the export was added.
+        public static let firstNightTs = 1_793_491_200
+        public static let nightsPerPass = 3
+        public static let maxAttempts = 3
+
+        /// Nights from here on belonged to the regular window when this pass began.
+        public let endTs: Int
+        /// The last night settled, whether written, already right, or given up on.
+        public private(set) var cursorTs: Int
+        /// Failed attempts at the night after the cursor.
+        public private(set) var attempts = 0
+        /// Nights given up on.
+        public private(set) var skipped = 0
+        public private(set) var done: Bool
+
+        public init(endTs: Int) {
+            self.endTs = endTs
+            cursorTs = Self.firstNightTs - 1
+            done = endTs <= Self.firstNightTs
+        }
+
+        /// The nights to try in this pass, oldest first; marks the pass finished when none are left.
+        public mutating func next(nights: [Int]) -> [Int] {
+            let open = nights.filter { $0 > cursorTs && $0 < endTs }.sorted()
+            if open.isEmpty { done = true }
+            return Array(open.prefix(Self.nightsPerPass))
+        }
+
+        public mutating func settled(_ night: Int) {
+            cursorTs = max(cursorTs, night)
+            attempts = 0
+        }
+
+        /// Counts a failed attempt and gives the night up on the last one.
+        public mutating func failed(_ night: Int) {
+            attempts += 1
+            guard attempts >= Self.maxAttempts else { return }
+            skipped += 1
+            settled(night)
+        }
     }
 
     // MARK: - #1503 stranded-records sweep completion tracking
@@ -246,5 +593,19 @@ public enum HealthWriteback {
     /// marked swept, so it is retried next run rather than silently abandoned.
     public static func strandedSweepResult(swept: Set<String>, succeededThisRun: Set<String>) -> Set<String> {
         swept.union(succeededThisRun)
+    }
+}
+
+extension HealthWriteback {
+    /// A complete source window may retire only owned, keyed facts it no longer supplies. Open nights
+    /// are held with their previous Health values, including when the current daily row disappeared.
+    public static func retiredVitalKeys(existing: [String], keeping: Set<String>, metricId: String,
+                                         fromDay: String, toDay: String, holdingDays: Set<String>) -> Set<String> {
+        let prefix = "noop:" + metricId + ":"
+        return Set(existing.filter { key in
+            guard key.hasPrefix(prefix), !keeping.contains(key) else { return false }
+            let day = String(key.dropFirst(prefix.count))
+            return day.count == 10 && day >= fromDay && day <= toDay && !holdingDays.contains(day)
+        })
     }
 }

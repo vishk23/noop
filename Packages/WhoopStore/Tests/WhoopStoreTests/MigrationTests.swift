@@ -192,7 +192,7 @@ final class MigrationTests: XCTestCase {
             let cols = try await store.columnNamesForTest(table: table)
             XCTAssertTrue(cols.contains("synced"), "\(table) missing synced column")
         }
-        XCTAssertEqual(WhoopStoreInfo.schemaVersion, 18)
+        XCTAssertEqual(WhoopStoreInfo.schemaVersion, 26)
     }
 
     /// v13 adds the `userEdited` flag to sleepSession (user-corrected wake times survive re-sync).
@@ -261,6 +261,174 @@ final class MigrationTests: XCTestCase {
                            "a native fraction row must never be touched")
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT efficiency FROM dailyMetric WHERE day = '2026-01-01'"), 0.9)
             XCTAssertEqual(try Double.fetchOne(db, sql: "SELECT efficiency FROM dailyMetric WHERE day = '2026-01-02'"), 0.9)
+        }
+    }
+
+    /// `.noopbak` contains the complete SQLite file. A backup made by this fork therefore carries
+    /// v38+ migration records and cache tables when it is opened by the older ryanbr Apple app whose
+    /// migrator currently ends at v37. GRDB deliberately ignores unknown *later* migrations unless
+    /// the app opts into destructive schema erasure; pin that behaviour here so additive cache work
+    /// cannot silently break the backup's backwards-reader contract.
+    func testV40DatabaseRemainsReadableByRyanbrV37Migrator() throws {
+        let dbQueue = try DatabaseQueue()
+        try WhoopStore.makeMigrator().migrate(dbQueue)
+
+        try dbQueue.write { db in
+            try db.execute(sql: "INSERT INTO device (id, name) VALUES ('compat', 'WHOOP')")
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('compat', 100, 61)")
+        }
+
+        var ryanbrV37 = DatabaseMigrator()
+        for identifier in WhoopStore.makeMigrator().migrations.prefix(while: { $0 != "v38-day-scan-fingerprint" }) {
+            ryanbrV37.registerMigration(identifier) { _ in
+                XCTFail("an already-applied ryanbr migration must not run again: \(identifier)")
+            }
+        }
+        XCTAssertTrue(try dbQueue.read { try ryanbrV37.hasBeenSuperseded($0) },
+                      "precondition: the backup contains newer fork migrations")
+        XCTAssertNoThrow(try ryanbrV37.migrate(dbQueue))
+
+        try dbQueue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT bpm FROM hrSample WHERE deviceId = 'compat'"), 61)
+            XCTAssertTrue(try db.tableExists("analysisInputRevision"),
+                          "the older reader ignores disposable future cache tables; it must not delete them")
+        }
+    }
+
+    /// v59 (#1881 follow-up): a re-added strap keeps its peripheral address, so the archived legacy row
+    /// and the active row shared one `peripheralId` and the link filed samples under the archived id,
+    /// which the analyze scan never reads. The migration moves only what landed AFTER the archived row was
+    /// last seen, only onto the active WHOOP with the same address, never deletes a colliding sample, and
+    /// marks exactly the moved UTC days so the next scan re-derives them.
+    func testV59MovesSamplesAnArchivedTwinReceivedOntoTheActiveStrap() throws {
+        let dbQueue = try DatabaseQueue()
+        try WhoopStore.makeMigrator().migrate(dbQueue, upTo: "v58-rr-transport")
+        let lastSeen = 1_786_000_000
+        let night = 1_789_084_800          // midnight UTC, days after the archive
+        try dbQueue.write { db in
+            try db.execute(sql: """
+                INSERT OR REPLACE INTO pairedDevice
+                  (id, brand, model, sourceKind, capabilities, status, addedAt, lastSeenAt, peripheralId)
+                VALUES ('my-whoop', 'WHOOP', 'WHOOP', 'liveBLE', 'hr', 'archived', 1, ?, 'aaaa-1111'),
+                       ('whoop-5AG', 'WHOOP', '5.0 MG', 'liveBLE', 'hr', 'active', 2, ?, 'AAAA-1111')
+                """, arguments: [lastSeen, night])
+            // Before the archived row was last seen: its own history, which must stay.
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('my-whoop', ?, 50)",
+                           arguments: [lastSeen - 60])
+            // After: the misfiled night.
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('my-whoop', ?, 55)",
+                           arguments: [night])
+            try db.execute(sql: "INSERT INTO gravitySample (deviceId, ts, x, y, z) VALUES ('my-whoop', ?, 0, 0, 1)",
+                           arguments: [night])
+            try db.execute(sql: "INSERT INTO rrInterval (deviceId, ts, rrMs) VALUES ('my-whoop', ?, 1000)",
+                           arguments: [night])
+            try db.execute(sql: "INSERT INTO event (deviceId, ts, kind, payloadJSON) VALUES ('my-whoop', ?, 'wrist', '{}')",
+                           arguments: [night])
+            // The same second recorded under both ids.
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('my-whoop', ?, 70)",
+                           arguments: [night + 1])
+            try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('whoop-5AG', ?, 71)",
+                           arguments: [night + 1])
+        }
+
+        try WhoopStore.makeMigrator().migrate(dbQueue)
+
+        try dbQueue.read { db in
+            func bpm(_ id: String, _ ts: Int) throws -> Int? {
+                try Int.fetchOne(db, sql: "SELECT bpm FROM hrSample WHERE deviceId = ? AND ts = ?",
+                                 arguments: [id, ts])
+            }
+            XCTAssertEqual(try bpm("whoop-5AG", night), 55, "the misfiled night moves to the active strap")
+            XCTAssertEqual(try bpm("my-whoop", lastSeen - 60), 50, "history from before the archive stays put")
+            XCTAssertEqual(try bpm("whoop-5AG", night + 1), 71, "a colliding sample never overwrites the active copy")
+            XCTAssertEqual(try bpm("my-whoop", night + 1), 70, "and the colliding copy is kept, not deleted")
+            for table in ["gravitySample", "rrInterval", "event"] {
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE deviceId = 'whoop-5AG'"),
+                               1, table)
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE deviceId = 'my-whoop'"),
+                               0, table)
+            }
+            let marked = try Int.fetchAll(db, sql: "SELECT utcDay FROM analysisInputRevision WHERE deviceId = 'whoop-5AG'")
+            XCTAssertEqual(marked, [night / 86_400], "exactly the moved day is re-derived, nothing wider")
+        }
+    }
+
+    /// v59 only ever moves onto an ACTIVE WHOOP. An archived row whose address only a merely-paired device
+    /// shares, or an archived row with no address at all, keeps every sample it has.
+    func testV59LeavesAnArchivedRowAloneWithoutAnActiveTwin() throws {
+        let dbQueue = try DatabaseQueue()
+        try WhoopStore.makeMigrator().migrate(dbQueue, upTo: "v58-rr-transport")
+        try dbQueue.write { db in
+            try db.execute(sql: """
+                INSERT OR REPLACE INTO pairedDevice
+                  (id, brand, model, sourceKind, capabilities, status, addedAt, lastSeenAt, peripheralId)
+                VALUES ('whoop-old', 'WHOOP', '4.0', 'liveBLE', 'hr', 'archived', 1, 100, 'BBBB'),
+                       ('whoop-spare', 'WHOOP', '4.0', 'liveBLE', 'hr', 'paired', 2, 100, 'BBBB'),
+                       ('whoop-bare', 'WHOOP', '4.0', 'liveBLE', 'hr', 'archived', 3, 100, NULL),
+                       ('whoop-new', 'WHOOP', '5.0 MG', 'liveBLE', 'hr', 'active', 4, 100, 'CCCC')
+                """)
+            for id in ["whoop-old", "whoop-bare"] {
+                try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES (?, 500, 60)", arguments: [id])
+            }
+        }
+
+        try WhoopStore.makeMigrator().migrate(dbQueue)
+
+        try dbQueue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM hrSample WHERE deviceId IN ('whoop-old', 'whoop-bare')
+                """), 2)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM analysisInputRevision"), 0)
+        }
+    }
+
+    /// Regression for the old semantic `LIMIT 200000`: dense R-R windows must include the newest tail,
+    /// not quietly treat a full page as the complete night.
+    func testUnboundedRrReadIncludesRow200001AndNewestTail() async throws {
+        let path = NSTemporaryDirectory() + "whoopstore-dense-rr-\(UUID().uuidString).sqlite"
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: path + suffix)
+            }
+        }
+        let store = try await WhoopStore(path: path)
+        let writer = try DatabaseQueue(path: path)
+        try await writer.write { db in
+            try db.execute(sql: """
+                WITH RECURSIVE dense(x) AS (
+                    VALUES(0) UNION ALL SELECT x + 1 FROM dense WHERE x < 200000
+                )
+                INSERT INTO rrInterval (deviceId, ts, rrMs, seq, ord)
+                SELECT 'dense', x, 800, 0, x FROM dense
+                """)
+        }
+
+        let capped = try await store.rrIntervals(deviceId: "dense", from: 0, to: 300_000,
+                                                 limit: 200_000)
+        let complete = try await store.rrIntervals(deviceId: "dense", from: 0, to: 300_000,
+                                                   limit: Int.max)
+        XCTAssertEqual(capped.count, 200_000)
+        XCTAssertEqual(capped.last?.ts, 199_999)
+        XCTAssertEqual(complete.count, 200_001)
+        XCTAssertEqual(complete.last?.ts, 200_000)
+    }
+
+    /// v98 rebuilds `workoutRecording` so its key follows the workout's. Every stored recording survives the
+    /// copy, and afterwards moving the workout carries the recording with it.
+    func testV98KeepsRecordingsAndLetsThemFollowTheirWorkout() throws {
+        let dbQueue = try DatabaseQueue()
+        try WhoopStore.makeMigrator().migrate(dbQueue, upTo: "v97-removed-import")
+        try dbQueue.write { db in
+            try db.execute(sql: "INSERT INTO workout (deviceId, startTs, endTs, sport, source) VALUES ('A', 100, 700, 'Running', 'manual')")
+            try db.execute(sql: "INSERT INTO workoutRecording (deviceId, startTs, sport, payloadJSON) VALUES ('A', 100, 'Running', 'route')")
+        }
+        try WhoopStore.makeMigrator().migrate(dbQueue)
+        try dbQueue.write { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT payloadJSON FROM workoutRecording"), ["route"])
+            try db.execute(sql: "UPDATE workout SET deviceId = 'B' WHERE deviceId = 'A'")
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT deviceId FROM workoutRecording"), ["B"])
+            try db.execute(sql: "DELETE FROM workout")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM workoutRecording"), 0)
         }
     }
 }

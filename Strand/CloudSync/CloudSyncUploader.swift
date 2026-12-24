@@ -193,7 +193,12 @@ enum CloudSyncUploader {
     /// If staging fails for any reason (disk, I/O), it degrades to the checkpointing path rather than
     /// failing the sync: a sync that ships everything and costs one snapshot beats a sync that ships
     /// nothing.
-    static let defaultExporter: Exporter = { store, dest in
+    // A named function rather than a closure literal: under the Forge base's complete concurrency checking
+    // the literal's inferred isolation clashed with `upload`'s other default argument ("default argument
+    // cannot be both actor-isolated and actor-isolated"). Behaviour is unchanged.
+    static let defaultExporter: Exporter = defaultExport
+
+    nonisolated static func defaultExport(_ store: WhoopStore, _ dest: URL) async -> DataBackup.BackupResult {
         guard case .external = store.walCheckpointing else {
             return await DataBackup.writeBackup(checkpoint: { (try? await store.checkpointWAL()) != nil },
                                                 to: dest)

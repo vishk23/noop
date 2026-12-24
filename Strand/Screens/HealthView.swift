@@ -1,8 +1,74 @@
+import Combine
 import SwiftUI
 import Charts
 import StrandDesign
 import StrandAnalytics
 import WhoopStore
+
+/// One calm disconnected state shared by Health and Live. It keeps the status and the next action
+/// above the fold while connection diagnostics remain in Test Centre.
+/// Analysis migration required: no. This only changes navigation and presentation.
+struct WearableConnectionStateCard: View {
+    let title: LocalizedStringKey
+    let detail: LocalizedStringKey
+    let actionTitle: LocalizedStringKey
+    /// What the link is actually doing. The pill used to read "Offline" whatever was true, which is right
+    /// where this card is gated on there being no connection and wrong on Today, where it appears because
+    /// nothing has been SCORED yet — a strap can be connected and streaming into a store with no day in it,
+    /// and a card claiming Offline there contradicts every other screen. Defaults to the gated case.
+    var connected: Bool = false
+    let action: () -> Void
+
+    private var stateLabel: LocalizedStringKey { connected ? "Connected" : "Offline" }
+
+    var body: some View {
+        if NoopVisualStyle.skin == .forge { forgeBody } else { shippedBody }
+    }
+
+    /// The new design: the strap pictured waiting for its link, the step to take as a filled button.
+    private var forgeBody: some View {
+        VStack(spacing: 14) {
+            CoachPicture(main: "sensor.tag.radiowaves.forward.fill", accentA: "antenna.radiowaves.left.and.right",
+                         accentB: "sparkle", tint: StrandPalette.metricCyan)
+                .frame(width: CoachPictureSize.large, height: CoachPictureSize.large)
+            Text(title).font(StrandFont.title2).foregroundStyle(StrandPalette.textPrimary)
+            StatePill(stateLabel, tone: connected ? .positive : .neutral, showsDot: false)
+            Text(detail)
+                .font(StrandFont.body).foregroundStyle(StrandPalette.textSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            NoopButton(actionTitle, systemImage: "arrow.right", kind: .primary, fullWidth: true, action: action)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(StrandPalette.metricCyan.opacity(0.12)))
+    }
+
+    private var shippedBody: some View {
+        NoopCard(tint: StrandPalette.metricCyan) {
+            VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                HStack(spacing: NoopMetrics.space3) {
+                    Image(systemName: "sensor.tag.radiowaves.forward")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(StrandPalette.metricCyan)
+                        .frame(width: 44, height: 44)
+                        .background(StrandPalette.metricCyan.opacity(0.14), in: Circle())
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                        StatePill(stateLabel, tone: connected ? .positive : .neutral, showsDot: false)
+                    }
+                }
+                Text(detail)
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                NoopButton(actionTitle, systemImage: "arrow.right", kind: .primary, fullWidth: true, action: action)
+            }
+        }
+    }
+}
 
 /// NOOP — Health Monitor.
 /// Live heart rate hero (ChartCard with a streaming sparkline + HR-zone footer),
@@ -56,6 +122,10 @@ struct HealthView: View {
 /// HR tick — the static sections depend on `repo`/`profile`/`model` snapshots only. Shared by the
 /// history-present path and the first-run live path so the stack is defined once.
 private struct HealthSectionsStack: View {
+    // Fork: the Healthspan card replaces Body Age while its experiment is on, so Health states one age.
+    private var healthspanEnabled: Bool { HealthspanFeature.isEnabled }
+    @AppStorage(RhythmAgeFeature.defaultsKey) private var rhythmAgeEnabled = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
             // Manual "Sync now" + honest sync status (#364). Its own view so the ~1Hz HR stream
@@ -71,7 +141,9 @@ private struct HealthSectionsStack: View {
             FitnessAgeSection()
             // Vitality / Body Age (weekly, computed by IntelligenceEngine from the mortality-
             // hazard model). Its own view depending only on repo/profile.
-            VitalitySection()
+            if healthspanEnabled { HealthspanSection() } else { VitalitySection() }
+            // Fork: daily rhythm (CosinorAge beta), Lab switch, off by default. Reads the stored daily readout.
+            if rhythmAgeEnabled { RhythmAgeSection() }
             // Screen-5 recovery detail: the CONTRIBUTORS to today's recovery as
             // labelled progress bars (HRV / Resting HR / Sleep / Respiratory), each
             // scored against the on-device baseline. Depends only on `repo`.
@@ -97,11 +169,16 @@ private struct HealthFirstRunContent: View {
     @EnvironmentObject var repo: Repository
     @EnvironmentObject var live: LiveState
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject private var liveHR: LiveHeartRate
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
 
-    /// HR to display: the spike-filtered median (model.bpm, #39) when available, else the reported
+    /// HR to display: the spike-filtered median (liveHR.bpm, #39) when available, else the reported
     /// value, else R-R-derived (the strap streams R-R even when its HR field reads 0).
     private var displayHR: Int? {
-        if let hr = model.bpm, hr > 0 { return hr }
+        if let hr = liveHR.bpm, hr > 0 { return hr }
+        if let hr = liveHR.liveBPM, hr > 0 { return hr }
         if let hr = live.heartRate, hr > 0 { return hr }
         if let last = live.rr.last, last > 0 { return Int((60_000.0 / Double(last)).rounded()) }
         return nil
@@ -110,15 +187,33 @@ private struct HealthFirstRunContent: View {
 
     var body: some View {
         if !hasLiveHR {
-            VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
-                // Even with no history yet, a freshly-connected strap can be told to sync now (#364) —
-                // so the control is reachable before the screen has any data to show.
-                SyncStatusSection()
-                ComingSoon(what: "No biometrics yet. Import your WHOOP export (and Apple Health if you have it) in Data Sources to fill this in.")
-            }
+            FirstRunConnectionCard()
         } else {
             HealthSectionsStack()
         }
+    }
+}
+
+/// The "nothing here yet" card with the link read, not assumed. A leaf of its own so the screens that show
+/// it (Today, Health) do not have to observe `LiveState` themselves — a connected strap publishes at ~1 Hz
+/// and would re-render their whole body for a card that changes once.
+///
+/// A connected strap with nothing stored yet is WAITING, not missing: it says so, and points at the strap
+/// rather than asking the wearer to connect something already on their wrist.
+struct FirstRunConnectionCard: View {
+    @EnvironmentObject var live: LiveState
+    @EnvironmentObject var router: NavRouter
+
+    var body: some View {
+        WearableConnectionStateCard(
+            title: "No biometrics yet",
+            detail: live.connected
+                ? "Your strap is connected. The first values appear once it has synced a night."
+                : "Connect a wearable to begin collecting live vitals and history. Existing records can still be imported from Data Sources.",
+            actionTitle: live.connected ? "Check your strap" : "Connect a device",
+            connected: live.connected,
+            action: { router.openDevices() }
+        )
     }
 }
 
@@ -130,7 +225,8 @@ private struct HealthFirstRunContent: View {
 /// copy explains itself when no strap is connected; while a sync runs it shows the in-progress pill +
 /// the live chunk count (never a fabricated percent — total pending is unknowable from the protocol);
 /// otherwise it shows when history last synced.
-private struct SyncStatusSection: View {
+/// Internal, not private: the strap page shows it too (navigation round 2026-12-17, the Health Monitor left iOS).
+struct SyncStatusSection: View {
     @EnvironmentObject var live: LiveState
     @EnvironmentObject var model: AppModel
 
@@ -223,6 +319,7 @@ private struct HeartRateSection: View {
     @EnvironmentObject var live: LiveState
     @EnvironmentObject var profile: ProfileStore
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject private var liveHR: LiveHeartRate
 
     /// Rolling buffer of recently-streamed live HR (newest last), so the hero graph builds a real
     /// continuous time-series instead of collapsing to a 2-point flat line when the strap streams HR
@@ -242,11 +339,12 @@ private struct HeartRateSection: View {
     /// isolated and observes via @EnvironmentObject, per the perf note above).
     private let sampleTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
-    /// HR to display: the spike-filtered median (model.bpm, #39) when available — raw live.heartRate
+    /// HR to display: the spike-filtered median (liveHR.bpm, #39) when available — raw live.heartRate
     /// carries PPG harmonic spikes (real ~92 read as 170+); AppModel.bpm's doc mandates "every screen
     /// should show THIS". Falls back to the reported value, then R-R-derived, only until the median has a sample.
     private var displayHR: Int? {
-        if let hr = model.bpm, hr > 0 { return hr }
+        if let hr = liveHR.bpm, hr > 0 { return hr }
+        if let hr = liveHR.liveBPM, hr > 0 { return hr }
         if let hr = live.heartRate, hr > 0 { return hr }
         if let last = live.rr.last, last > 0 { return Int((60_000.0 / Double(last)).rounded()) }
         return nil
@@ -259,15 +357,19 @@ private struct HeartRateSection: View {
         return min(max(Double(hr) / Double(profile.hrMax), 0), 1)
     }
 
-    /// Current zone 1…5 from %HR-max (WHOOP/Karvonen-style bands: 50/60/70/80/90).
-    private func hrZone(_ fraction: Double) -> Int {
-        switch fraction {
-        case ..<0.60: return 1
-        case ..<0.70: return 2
-        case ..<0.80: return 3
-        case ..<0.90: return 4
-        default:      return 5
-        }
+    /// Current zone from the profile's resolved bands (`ProfileStore.hrZoneSet`), 0 = below Zone 1.
+    ///
+    /// This used to be a hardcoded 50/60/70/80/90 table that didn't go through `HRZones` at all — a
+    /// fourth answer to "which zone is this?" living beside the live readout, the workout split and the
+    /// coach. It ignored the manual HR-max override and would have ignored custom bands entirely, so
+    /// this card could name a different zone than the Live screen for the very same heart rate.
+    ///
+    /// Note the honest 0: the old table called anything under 60 % "Zone 1", including a resting heart
+    /// rate. The shared resolver returns 0 there, and the label renders that as a dash rather than
+    /// claiming a zone the wearer isn't in.
+    private func hrZone(_ hr: Int?) -> Int {
+        guard let hr, hr > 0 else { return 0 }
+        return profile.hrZoneSet.zoneNumber(forBPM: Double(hr))
     }
 
     /// A short, time-stamped HR series for the hero chart (newest last).
@@ -302,7 +404,7 @@ private struct HeartRateSection: View {
         let displayHR = self.displayHR
         let hasLiveHR = displayHR != nil
         let fraction = hrFraction(displayHR)
-        let zone = hrZone(fraction)
+        let zone = hrZone(displayHR)
         let series = hrSeries(displayHR)
 
         return VStack(alignment: .leading, spacing: NoopMetrics.gap) {
@@ -321,8 +423,8 @@ private struct HeartRateSection: View {
                           fraction: fraction, zone: zone, series: series)
             } footer: {
                 ChartFooter([
-                    ("Zone", hasLiveHR ? "Z\(zone)" : "—"),
-                    ("% Max", hasLiveHR ? "\(Int((fraction * 100).rounded()))%" : "—"),
+                    ("Zone", hasLiveHR && zone >= 1 ? "Z\(zone)" : "—"),
+                    ("% Max", hasLiveHR ? UnitFormatter.percent(fraction * 100) : "—"),
                     ("Max HR", "\(profile.hrMax)"),
                     ("State", hasLiveHR ? String(localized: "STREAMING") : String(localized: "IDLE")),
                 ])
@@ -383,8 +485,11 @@ private struct HeartRateSection: View {
         }
     }
 
+    /// `zone == 0` means the reading sits below Zone 1 — a resting heart rate, not a training zone. The
+    /// percentage still tells the story there, so the pill drops the zone number rather than inventing one.
     private func zoneLabel(hasLiveHR: Bool, zone: Int, fraction: Double) -> String {
         guard hasLiveHR else { return String(localized: "Idle") }
+        guard zone >= 1 else { return String(localized: "Below Zone 1 · \(Int((fraction * 100).rounded()))%") }
         return String(localized: "Zone \(zone) · \(Int((fraction * 100).rounded()))%")
     }
 }
@@ -668,10 +773,10 @@ private struct RecoveryContributorsSection: View {
     }
 }
 
-/// One README "zone / stage bar": a label + qualitative word on top, the signature liquid `LiquidTube`
-/// (a metric-tinted horizontal tube that fills to the 0…100 strength, matching Today's Key-Metrics and
-/// Last-Workouts tubes), and a right-aligned raw reading. Used for the recovery contributors. A nil
-/// strength (calibrating) renders an empty tube — no fabricated fill.
+/// One contributor row in the segmented style of the AgeLess measure bars: the name, a row of ticks that fill
+/// to the 0…100 strength in the contributor's tint (deeper towards the fill end) with a ▼ at the reading,
+/// and the raw value with its qualitative word on the right. A nil strength (calibrating) leaves every tick
+/// unfilled and drops the marker: no fabricated fill.
 private struct ContributorBar: View {
     let label: LocalizedStringKey
     /// 0…100 strength; nil renders an empty (calibrating) track.
@@ -680,25 +785,51 @@ private struct ContributorBar: View {
     let detail: String
     let tint: Color
 
+    static let segments = 30
+
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.space2) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(label).strandOverline()
-                Text("· \(word)")
-                    .font(StrandFont.footnote)
-                    .foregroundStyle(strength == nil ? StrandPalette.textTertiary : tint)
-                Spacer()
-                Text(detail)
-                    .font(StrandFont.captionNumber)
-                    .foregroundStyle(StrandPalette.textSecondary)
+            Text(label)
+                .font(StrandFont.subhead.weight(.medium))
+                .foregroundStyle(StrandPalette.textPrimary)
+            HStack(alignment: .center, spacing: NoopMetrics.space3) {
+                Canvas { context, size in
+                    let n = Self.segments
+                    let step = size.width / CGFloat(n)
+                    let frac = (strength ?? 0) / 100
+                    let filled = Int((frac * Double(n)).rounded())
+                    for i in 0..<n {
+                        let colour = i < filled
+                            ? tint.opacity(0.45 + 0.55 * Double(i + 1) / Double(max(filled, 1)))
+                            : StrandPalette.textTertiary.opacity(0.18)
+                        context.fill(Path(roundedRect: CGRect(x: CGFloat(i) * step + 1, y: 10, width: step - 2, height: 10),
+                                          cornerRadius: 1.5), with: .color(colour))
+                    }
+                    if strength != nil {
+                        let x = min(max(CGFloat(frac) * size.width, 5), size.width - 5)
+                        var down = Path()
+                        down.move(to: CGPoint(x: x - 5, y: 1)); down.addLine(to: CGPoint(x: x + 5, y: 1))
+                        down.addLine(to: CGPoint(x: x, y: 8)); down.closeSubpath()
+                        context.fill(down, with: .color(StrandPalette.textPrimary))
+                    }
+                }
+                .frame(height: 20)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(detail)
+                        .font(StrandFont.number(20).monospacedDigit())
+                        .foregroundStyle(StrandPalette.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(word)
+                        .font(StrandFont.caption)
+                        .foregroundStyle(strength == nil ? StrandPalette.textTertiary : tint.legibleText)
+                }
+                // A fixed column keeps every bar the same length whatever the reading's width.
+                .frame(width: 96, alignment: .trailing)
             }
-            // The signature liquid tube: fills to the 0…1 strength, tinted to the contributor's world.
-            // Static (posed) — a row of small bars shouldn't each run a live 30fps Canvas. Calibrating
-            // (nil) reads as an empty 0 tube.
-            LiquidTube(frac: (strength ?? 0) / 100, tint: tint, height: 10, animated: false)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(detail), \(word)")
+        .accessibilityLabel(Text("\(Text(label)), \(detail), \(word)"))
     }
 }
 
@@ -718,7 +849,8 @@ private struct ContributorBar: View {
 /// The checklist groups inputs by ROLE exactly as the engine reports them: "Drives your Fitness Age"
 /// (age/sex/resting-HR/activity) vs "Sharpens your VO₂max" (height+weight/waist) — never implying the body
 /// measurements sharpen the age (the body term cancels in the model).
-private struct FitnessAgeSection: View {
+/// Internal, not private: the AgeLess page shows it too (navigation round 2026-12-17, the Health Monitor left iOS).
+struct FitnessAgeSection: View {
     @EnvironmentObject var repo: Repository
     @EnvironmentObject var profile: ProfileStore
     /// Drives the not-ready card's "refresh Fitness Age" button (force an immediate recompute).
@@ -726,12 +858,8 @@ private struct FitnessAgeSection: View {
 
     /// Latest weekly Fitness Age (years) read from the "fitness_age" metricSeries, nil until loaded/computed.
     @State private var fitnessAge: Double?
-    /// Latest estimated VO₂max (ml/kg/min) from "vo2max_est" — present even without a waist (the Uth
-    /// HR-ratio fallback, #1391); a waist upgrades it to the more accurate Nes waist-based estimate.
+    /// The latest measured VO₂max (ml/kg/min, `MeasuredVO2`); nil when nothing was measured.
     @State private var vo2max: Double?
-    /// Estimator captured beside the latest value. nil is an honest legacy-unknown state, never inferred
-    /// from today's waist because the profile may have changed since the point was scored.
-    @State private var vo2maxEstimator: Vo2MaxEstimator?
     @State private var loaded = false
     /// True while a manual "refresh Fitness Age" recompute is running (spinner in the readiness card).
     @State private var refreshing = false
@@ -830,7 +958,7 @@ private struct FitnessAgeSection: View {
                 refreshing: refreshing)
         } else {
             // Brief read of the weekly value; honest placeholder rather than an empty gap.
-            ComingSoon(what: "Reading your Fitness Age…", symbol: "figure.run")
+            ComingSoon.loading("Reading your Fitness Age…", title: "Reading your Fitness Age", symbol: "figure.run")
         }
     }
 
@@ -921,7 +1049,7 @@ private struct FitnessAgeSection: View {
                         Text("Fitness Age").strandOverline()
                         Text(ageDeltaLine(years: years, younger: younger, bound: bound))
                             .font(StrandFont.subhead)
-                            .foregroundStyle(younger ? StrandPalette.statusPositive : StrandPalette.statusWarning)
+                            .foregroundStyle(younger ? StrandPalette.statusPositive : StrandPalette.statusWarningForeground)
                     }
                     Spacer(minLength: 0)
                     if let vo2 = vo2max {
@@ -931,9 +1059,6 @@ private struct FitnessAgeSection: View {
                                 .font(StrandFont.number(30))
                                 .foregroundStyle(StrandPalette.metricCyan)
                             Text("ml/kg/min")
-                                .font(StrandFont.footnote)
-                                .foregroundStyle(StrandPalette.textTertiary)
-                            Text("\(String(localized: "On-device")) · \(vo2MaxEstimatorDisplayName(vo2maxEstimator))")
                                 .font(StrandFont.footnote)
                                 .foregroundStyle(StrandPalette.textTertiary)
                         }
@@ -1013,17 +1138,9 @@ private struct FitnessAgeSection: View {
     /// freshest point — the weekly value is keyed to the week's Saturday and refines through the week.
     private func load() async {
         let faPts = await repo.exploreSeries(key: "fitness_age", source: "my-whoop")
-        let vo2Resolution = await repo.resolvedSeries(key: "vo2max_est", source: "my-whoop")
         fitnessAge = faPts.last?.value
-        if let latest = vo2Resolution.points.last {
-            vo2max = latest.value
-            let tag = await repo.scoreProvenanceTag(
-                resolvedSource: latest.source, day: latest.day, metricKey: "vo2max_est")
-            vo2maxEstimator = tag.flatMap { Vo2MaxEstimator(rawValue: $0) }
-        } else {
-            vo2max = nil
-            vo2maxEstimator = nil
-        }
+        // The measured VO₂max (`MeasuredVO2`), never NOOP's estimate, which only the Lab shows.
+        vo2max = await repo.measuredVO2Series(days: 365).last?.value
         loaded = true
     }
 }
@@ -1076,7 +1193,7 @@ private struct ReadinessChecklistCard: View {
                     // from stored data. Spinner while it runs.
                     if let onRefresh {
                         if refreshing {
-                            ProgressView().controlSize(.small).tint(StrandPalette.accent)
+                            ProgressView().controlSize(.small).appleInspiredTint("health")
                         } else {
                             Button(action: onRefresh) {
                                 Image(systemName: "arrow.clockwise")
@@ -1235,7 +1352,7 @@ private struct VitalitySection: View {
             } else if loaded {
                 ComingSoon(what: "A few more days and we can show your Vitality.", symbol: "sparkles")
             } else {
-                ComingSoon(what: "Reading your Vitality…", symbol: "sparkles")
+                ComingSoon.loading("Reading your Vitality…", title: "Reading your Vitality", symbol: "sparkles")
             }
         }
         .task(id: repo.refreshSeq) { await load() }
@@ -1278,18 +1395,18 @@ private struct VitalitySection: View {
                                 color: StrandPalette.textPrimary)
                     Text(bodyAgeDeltaLine(yrs: yrs, younger: younger))
                         .font(StrandFont.footnote)
-                        .foregroundStyle(younger ? StrandPalette.statusPositive : StrandPalette.statusWarning)
+                        .foregroundStyle(younger ? StrandPalette.statusPositive : StrandPalette.statusWarningForeground)
                 }
             }
             if (best?.lnHazard ?? 0) < 0 || (worst?.lnHazard ?? 0) > 0 {
                 Divider().overlay(StrandPalette.hairline)
                 if let best, best.lnHazard < 0 {
                     Text("Helping most: \(best.label)")
-                        .font(StrandFont.footnote).foregroundStyle(StrandPalette.statusPositive)
+                        .font(StrandFont.footnote).foregroundStyle(StrandPalette.statusPositive.legibleText)
                 }
                 if let worst, worst.lnHazard > 0 {
                     Text("Holding you back: \(worst.label)")
-                        .font(StrandFont.footnote).foregroundStyle(StrandPalette.statusWarning)
+                        .font(StrandFont.footnote).foregroundStyle(StrandPalette.statusWarningForeground)
                 }
             }
             Text("A wellness estimate from your habits, not a clinical biological age.")
@@ -1501,8 +1618,8 @@ private struct SkinTempSection: View {
             SectionHeader("Skin temperature", overline: "From your nightly sensor")
 
             // 1. Illness heads-up — only when the engine returned something worth surfacing.
-            if let illness = model.illnessSignal, illness.level != .quiet {
-                HeadsUpCard(result: illness, distance: model.illnessDistance)
+            if let illness = model.illnessSignal, illness.level != .quiet || model.illnessCycleAdjusted {
+                HeadsUpCard(result: illness, distance: model.illnessDistance, cycleAdjusted: model.illnessCycleAdjusted)
             }
 
             // 2. Body clock — shows nil-state copy via the engine's own confidence handling.
@@ -1554,6 +1671,7 @@ private struct SkinTempSection: View {
                 CycleTrackerView(result: cycle, curve: model.cycleCurve)
                     .environmentObject(repo)
                     .environmentObject(model)
+                    .environmentObject(model.liveHR)
             }
         }
     }
@@ -1570,10 +1688,10 @@ private struct HealthHubLinksSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             SectionHeader("Records & sources", overline: "On \(Platform.deviceNounPhrase)")
-            linkRow(title: String(localized: "Lab Book"),
+            linkRow(title: String(localized: "Health records"),
                     subtitle: String(localized: "Keep your bloods, BP and body numbers private, on \(Platform.deviceNounPhrase)."),
                     symbol: "books.vertical.fill", tint: StrandPalette.metricCyan) { router.openLabBook() }
-            linkRow(title: String(localized: "Your Data, Fused"),
+            linkRow(title: String(localized: "Values by source"),
                     subtitle: String(localized: "The best-sourced number per metric across every band you use."),
                     symbol: "square.stack.3d.up.fill", tint: StrandPalette.accent) { router.openFusedRecord() }
         }
@@ -1639,6 +1757,7 @@ private struct HealthHubLinksSection: View {
         .environmentObject(live)
         .environmentObject(ProfileStore())
         .environmentObject(AppModel())
+        .environmentObject(LiveHeartRate())
         .environmentObject(NavRouter())
         .environmentObject(IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: "preview"))
         .frame(width: 900, height: 760)

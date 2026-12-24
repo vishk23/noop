@@ -177,14 +177,15 @@ class DaytimeBaselinesTest {
     }
 
     @Test
-    fun foldedBaselineCalmDayAtThePersonalFloorReadsNeutralNotHigh() {
-        // TODAY sits exactly at the personal 65 floor all day → each hour reads ~1.5 (neutral),
-        // never high. Guards the calm end of the scale end-to-end through the fold.
+    fun foldedBaselineCalmDayAtThePersonalFloorReadsCalmNotHigh() {
+        // TODAY sits exactly at the personal 65 floor all day → each hour reads calm (the floor is
+        // the calm level), never high. Guards the calm end of the scale end-to-end through the fold.
         val history = (0 until 20).map { DaytimeBaselines.DaytimeDayStreams(flatDayHr(it, 65), emptyList(), 0L) }
         val mode = DaytimeBaselines.scoringMode(history)
         val r = DaytimeStress.analyze(flatDayHr(0, 65), emptyList(), tzOffsetSeconds = 0L, mode = mode)
         assertEquals(0, r.highStressMinutes)
-        for (p in r.scored) assertEquals(1.5, p.level!!, 0.05)
+        for (p in r.scored) assertEquals(DaytimeStress.level(0.0), p.level!!, 0.05)
+        for (p in r.scored) assertTrue(p.level!! < DaytimeStress.calmBandCeiling)
     }
 
     @Test

@@ -74,4 +74,33 @@ final class StepsCounterTests: XCTestCase {
             step(0, 100), step(10, 140), step(20, 170),
         ]), 70)
     }
+
+    // MARK: - Slots
+
+    func testSlotsAddUpToTheDayWhateverTheCorrection() {
+        // Two ticks a second for an hour, walking, with a quarter of an hour of rest in the middle.
+        var counter = 65_000
+        let samples = (0..<3_600).map { second -> StepSample in
+            let resting = (1_200..<2_100).contains(second)
+            if !resting { counter = (counter + 2) & 0xFFFF }
+            return step(600_000 + second, counter, resting ? 0 : 1)
+        }
+        for scale in [0.5, 1.0, 1.7, 7.3, 24.0] {
+            let slots = StepsCounter.slots(samples, ticksPerStep: scale, slotSeconds: 300)
+            let total = Int((Double(StepsCounter.stepsInWindow(samples)!) / scale).rounded())
+            XCTAssertEqual(slots.reduce(0) { $0 + $1.steps }, total, "scale \(scale)")
+            XCTAssertTrue(slots.allSatisfy { $0.startTs % 300 == 0 && $0.steps > 0 })
+        }
+        let starts = StepsCounter.slots(samples, ticksPerStep: 1, slotSeconds: 300).map(\.startTs)
+        XCTAssertFalse(starts.contains(601_200) || starts.contains(601_500) || starts.contains(601_800),
+                       "the rest holds no steps")
+    }
+
+    func testSlotsDropWhatTheDayDrops() {
+        // Wrist motion without a walking class, then a counter jump: neither is a step.
+        let samples = [step(0, 0, 0), step(10, 30, 0), step(20, 50, 1), step(21, 9_000, 1)]
+        XCTAssertEqual(StepsCounter.slots(samples, ticksPerStep: 1, slotSeconds: 300),
+                       [.init(startTs: 0, steps: 20)])
+        XCTAssertEqual(StepsCounter.slots([], ticksPerStep: 1, slotSeconds: 300), [])
+    }
 }

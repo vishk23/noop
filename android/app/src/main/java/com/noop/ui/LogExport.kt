@@ -245,11 +245,13 @@ object LogExport {
      * Build the shareable strap-log file (header + body + last crash) under cache/logs and return it,
      * so both the single-share and the "raw + log" matched-pair export write the SAME content.
      */
-    private suspend fun writeStrapLogFile(context: Context, logText: String): File {
+    suspend fun writeStrapLogFile(
+        context: Context, logText: String,
+        dynamic: List<String>,
+    ): File {
         // Mirror every interactively-shared tail into the durable rolling buffer (#510) so the scheduled
         // background export has a current source even when the live BLE client is gone.
         mirrorToRollingBuffer(logText)
-        val dynamic = com.noop.testcentre.AndroidDiagnostics.dynamicLines(context)
         val header = buildString {
             appendLine("NOOP strap log")
             appendLine(com.noop.testcentre.AndroidDiagnostics.appIdentityLine)
@@ -359,21 +361,15 @@ object LogExport {
     private fun fileUri(context: Context, file: File) =
         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 
-    suspend fun shareStrapLog(context: Context, logText: String) {
-        runCatching {
-            // writeStrapLogFile does blocking file IO (#646/#651) — keep it off whatever dispatcher the
-            // caller is on (Main, for every UI call site today).
-            val file = withContext(Dispatchers.IO) { writeStrapLogFile(context, logText) }
-            val send = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, fileUri(context, file))
-                putExtra(Intent.EXTRA_SUBJECT, "NOOP strap log")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(send, "Share strap log"))
-        }.onFailure {
-            Toast.makeText(context, "Couldn't share the log: ${it.message}", Toast.LENGTH_LONG).show()
+    /** Offers a finished strap log. Building it is `LogBuilder`'s job, which also says why one failed. */
+    fun openShareSheet(context: Context, file: File) {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, fileUri(context, file))
+            putExtra(Intent.EXTRA_SUBJECT, "NOOP strap log")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        context.startActivity(Intent.createChooser(send, context.getString(com.noop.R.string.forge_strap_log_share)))
     }
 
     /**
@@ -507,7 +503,8 @@ object LogExport {
     suspend fun shareRawAndLog(context: Context, logText: String, whoop5Connected: Boolean, encryptedBond: Boolean) {
         runCatching {
             val (entries, hasCapture) = withContext(Dispatchers.IO) {
-                val logFile = writeStrapLogFile(context, logText)
+                val logFile = writeStrapLogFile(
+                    context, logText, com.noop.testcentre.AndroidDiagnostics.dynamicLines(context))
                 val capture = writeCaptureFile(context)
                 val entries = arrayListOf("report.txt" to logFile.readBytes())
                 if (capture != null) entries.add(0, "raw-capture.jsonl" to capture.readBytes())

@@ -38,6 +38,30 @@ class SleepEditGuardTest {
         assertEquals(ts(2026, 7, 1, 23, 0), corrected)
     }
 
+    /**
+     * Why the Forge editor stands this rule down once a day was chosen by hand (2026-11-21).
+     *
+     * It judges a candidate against the night's RECORDED wake. On a night the wearer has moved to a
+     * later day, an ordinary nudge of the bed time still satisfies rule 1a, and the answer is a bed one
+     * day earlier than the date they just picked. The rule is right for what it was written for, a time
+     * rolled past midnight with the date left behind; it simply cannot see a deliberate move, so the
+     * screen that CAN see one keeps it out of the way.
+     */
+    @Test fun aNightMovedToAnotherDayIsStillPulledBackByRuleOneA() {
+        val zone = ZoneId.of("Europe/Berlin")
+        fun at(day: String, hour: Int, minute: Int): Long =
+            java.time.LocalDate.parse(day).atTime(hour, minute).atZone(zone).toEpochSecond()
+        // Recorded: 15 Nov 23:00 to 16 Nov 07:19. The wearer moved the bed to the 16th, then nudged it.
+        val originalWake = at("2026-11-16", 7, 19)
+        val previousBed = at("2026-11-16", 23, 0)
+        val candidate = at("2026-11-16", 22, 45)
+        val corrected = SleepEditGuard.autoCorrectedBed(
+            previousBedTs = previousBed, candidateBedTs = candidate, originalWakeTs = originalWake,
+            nowTs = at("2026-11-21", 12, 0), zone = zone)
+        assertEquals("the rule answers with the day before, which is not what the wearer set",
+                     at("2026-11-15", 22, 45), corrected)
+    }
+
     /** Same roll made in the EVENING (23:00 today is not future) still decrements: the candidate
      *  sits at/after the night's wake, which is impossible for that night's bed. */
     @Test

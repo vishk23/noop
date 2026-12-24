@@ -15,16 +15,21 @@ struct NOOPProvider: TimelineProvider {
 
     func getSnapshot(in context: Context, completion: @escaping (NOOPEntry) -> Void) {
         let fallback: WidgetSnapshot = context.isPreview ? .placeholder : .unavailable
-        completion(NOOPEntry(date: Date(), snapshot: WidgetSnapshot.load() ?? fallback))
+        completion(NOOPEntry(date: Date(), snapshot: WidgetSnapshot.load()?.forDisplay() ?? fallback))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<NOOPEntry>) -> Void) {
         // Gallery previews use `placeholder(in:)` / getSnapshot's preview branch. A real timeline
         // with no shared snapshot must show missing data honestly, never plausible sample numbers.
-        let snap = WidgetSnapshot.load() ?? .unavailable
+        let stored = WidgetSnapshot.load()
+        let now = Date()
+        // Now, and at 04:00 when the app's day rolls: yesterday's Effort leaves then, even if WidgetKit asks later.
+        let entries = [now, WidgetDay.nextTurn(after: now)].map {
+            NOOPEntry(date: $0, snapshot: stored?.forDisplay(now: $0) ?? .unavailable)
+        }
         // Refresh roughly every 15 minutes; the app also forces a reload when it publishes fresh data.
-        let next = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-        completion(Timeline(entries: [NOOPEntry(date: Date(), snapshot: snap)], policy: .after(next)))
+        let next = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
+        completion(Timeline(entries: entries, policy: .after(next)))
     }
 }
 
@@ -44,7 +49,7 @@ struct NOOPWidgetView: View {
     var body: some View {
         switch family {
         case .accessoryCircular:
-            recoveryGauge
+            recoveryGauge.widgetURL(WidgetScoreLink.charge)
         case .accessoryInline:
             Text(inlineText)
         case .accessoryRectangular:
@@ -61,8 +66,12 @@ struct NOOPWidgetView: View {
 
     // MARK: - Colours (match Today's GlowRing domain constants)
 
+    /// Value-sampled, via the one shared Charge colour (`StrandPalette.chargeRingColor`) every Charge
+    /// surface now goes through. It used to be a FIXED `chargeColor`, which is why the same score could
+    /// read green here and red on the watch complication beside it. No score = no colour to sample, so
+    /// the empty state keeps its own tint rather than sampling a fabricated 0.
     private var chargeColor: Color {
-        snap.recovery != nil ? StrandPalette.chargeColor : StrandPalette.textTertiary
+        snap.recovery.map { StrandPalette.chargeRingColor(Double($0)) } ?? StrandPalette.textTertiary
     }
 
     /// Fixed domain accent — same as `TodayView.effortRing` (`StrandPalette.effortColor`), not the
@@ -82,7 +91,13 @@ struct NOOPWidgetView: View {
 
     private var inlineText: String {
         var parts: [String] = []
-        if let r = snap.recovery { parts.append("Charge \(r)%") }
+        if let r = snap.recovery {
+            // The wearer's own name for the score, and its day when it is not today's.
+            let age = snap.chargeAge(now: entry.date).map { " (\($0))" } ?? ""
+            parts.append("\(DomainTheme.charge.productName) \(r)%\(age)")
+        } else if let wait = snap.chargeWait {
+            parts.append(wait)
+        }
         if let b = snap.bpm { parts.append("\(b) bpm") }
         return parts.isEmpty ? "NOOP" : parts.joined(separator: " · ")
     }
@@ -97,6 +112,9 @@ struct NOOPWidgetView: View {
         }
         .gaugeStyle(.accessoryCircular)
         .tint(chargeColor)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(DomainTheme.charge.productName))
+        .accessibilityValue(Text(snap.recovery.map { "\($0)%" } ?? snap.chargeWait ?? String(localized: "No data")))
     }
 
     /// Lock-Screen rectangular accessory: Charge · Effort · Rest, same trio as the Home Screen rings.
@@ -106,18 +124,22 @@ struct NOOPWidgetView: View {
         // the only reason to add it — squeezed underneath. The title is gone and the heart-rate line is
         // now conditional, so with no live HR the scores get the entire area.
         VStack(spacing: 2) {
-            if let bpm = snap.bpm {
-                Text("\(bpm) bpm")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+            if snap.bpm != nil || snap.chargeWait != nil {
+                HStack(spacing: 4) {
+                    if let wait = snap.chargeWait { Text(wait).minimumScaleFactor(0.7) }
+                    Spacer(minLength: 0)
+                    if let bpm = snap.bpm { Text("\(bpm) bpm") }
+                }
+                .font(.caption2)
+                .lineLimit(1)
+                .foregroundStyle(.secondary)
             }
             HStack(alignment: .top, spacing: 0) {
-                accessoryScore("Charge", symbol: "figure.mind.and.body",
+                accessoryScore(DomainTheme.charge.productName, symbol: "figure.mind.and.body",
                                text: snap.recovery.map { "\($0)%" }, tint: chargeColor)
-                accessoryScore("Effort", symbol: "figure.strengthtraining.traditional",
+                accessoryScore(DomainTheme.effort.productName, symbol: "figure.strengthtraining.traditional",
                                text: effortText, tint: effortColor)
-                accessoryScore("Rest", symbol: "moon.fill",
+                accessoryScore(DomainTheme.rest.productName, symbol: "moon.fill",
                                text: snap.rest.map { "\($0)%" }, tint: restColor)
             }
         }
@@ -154,12 +176,11 @@ struct NOOPWidgetView: View {
         // metric. Collapse the cell to one element that still speaks "Charge, 68 percent".
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(label))
-        // Plain literal, not String(localized:). This extension's sources are StrandiOSWidgets +
-        // StrandiOSShared only — Strand/Resources/Localizable.xcstrings is NOT in the target, and
-        // String(localized:) resolves against Bundle.main, which for an app extension is the extension's
-        // own bundle. It would compile, look localized, and render English in every locale. Every other
-        // string in this file is a bare literal for the same reason: the widget is not localized yet.
-        .accessibilityValue(Text(text ?? "No data"))
+        // The value is a runtime string and stays verbatim. The fallback is a key in this extension's
+        // OWN catalog (StrandiOSWidgets/Localizable.xcstrings): Bundle.main for an app extension is the
+        // extension's bundle, which ships that catalog — the phone app's catalog is not in this target,
+        // so a key that only exists there would still render English.
+        .accessibilityValue(text.map { Text(verbatim: $0) } ?? Text("No data"))
     }
 
     private func scoreStyle(hasValue: Bool, tint: Color) -> AnyShapeStyle {
@@ -235,6 +256,7 @@ struct NOOPWidgetView: View {
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(StrandPalette.textSecondary)
             Spacer()
+            WidgetScoreAge(snapshot: snap, now: entry.date)
             Circle()
                 .fill(snap.bonded ? StrandPalette.statusPositive : StrandPalette.statusCritical)
                 .frame(width: 8, height: 8)
@@ -246,37 +268,39 @@ struct NOOPWidgetView: View {
     /// Order matches TodayView: Charge · Effort · Rest. Each cell is honest-null ("–") until scored.
     private func scoreRings(diameter: CGFloat, lineWidth: CGFloat, labelFont: Font) -> some View {
         HStack(alignment: .top, spacing: 0) {
-            WidgetScoreRing(
+            // Each ring opens its own score's page (a Link is honoured on medium and large; small opens the app).
+            Link(destination: WidgetScoreLink.charge) { WidgetScoreRing(
                 text: snap.recovery.map(String.init),
                 fraction: snap.recovery.map { Double($0) / 100 },
-                label: "Charge",
+                label: DomainTheme.charge.productName,
                 color: chargeColor,
                 diameter: diameter,
                 lineWidth: lineWidth,
                 labelFont: labelFont,
-                accessibilityOutOf: 100
-            )
-            WidgetScoreRing(
+                accessibilityOutOf: 100,
+                missing: snap.chargeWait
+            ) }
+            Link(destination: WidgetScoreLink.effort) { WidgetScoreRing(
                 text: effortText,
                 // Fill is always the stored 0–100 axis so WHOOP 0–21 and native 0–100 agree on arc length.
                 fraction: snap.effort.map { Double($0) / 100 },
-                label: "Effort",
+                label: DomainTheme.effort.productName,
                 color: effortColor,
                 diameter: diameter,
                 lineWidth: lineWidth,
                 labelFont: labelFont,
                 accessibilityOutOf: (snap.effortWhoop == true) ? 21 : 100
-            )
-            WidgetScoreRing(
+            ) }
+            Link(destination: WidgetScoreLink.rest) { WidgetScoreRing(
                 text: snap.rest.map(String.init),
                 fraction: snap.rest.map { Double($0) / 100 },
-                label: "Rest",
+                label: DomainTheme.rest.productName,
                 color: restColor,
                 diameter: diameter,
                 lineWidth: lineWidth,
                 labelFont: labelFont,
                 accessibilityOutOf: 100
-            )
+            ) }
         }
         .frame(maxWidth: .infinity)
     }
@@ -317,9 +341,8 @@ struct NOOPWidgetView: View {
     /// — three anonymous numbers. Same reasoning as `accessoryScore`, which #1715 fixed for the lock
     /// screen; this footer predates it.
     ///
-    /// Plain literals rather than `String(localized:)`, for the reason spelled out on `accessoryScore`:
-    /// this extension does not carry the app's string catalog, so `String(localized:)` would look
-    /// localized and render English anyway.
+    /// The spoken fallback resolves through the extension's own catalog, for the reason spelled out on
+    /// `accessoryScore`: the app's catalog is not in this target.
     private func vital(symbol: String, text: String?, name: String, spoken: String?) -> some View {
         Label(text ?? "–", systemImage: symbol)
             // Collapse first, like `accessoryScore` and `WidgetScoreRing` already do. A `Label` under
@@ -328,7 +351,7 @@ struct NOOPWidgetView: View {
             // something this file decides. Every other labelled graphic here ignores its children.
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(name))
-            .accessibilityValue(Text(spoken ?? "No data"))
+            .accessibilityValue(spoken.map { Text(verbatim: $0) } ?? Text("No data"))
     }
 
     /// One labelled stat in the large grid — value over a caption, equal-width so the columns align.
@@ -355,7 +378,7 @@ struct NOOPWidgetView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(name ?? label))
-        .accessibilityValue(Text(spoken ?? value ?? "No data"))
+        .accessibilityValue((spoken ?? value).map { Text(verbatim: $0) } ?? Text("No data"))
     }
 }
 
@@ -375,6 +398,8 @@ private struct WidgetScoreRing: View {
     let lineWidth: CGFloat
     let labelFont: Font
     let accessibilityOutOf: Int
+    /// What VoiceOver says for an empty ring when there is more to say than "unavailable".
+    var missing: String? = nil
 
     private var clampedFraction: CGFloat {
         guard let fraction else { return 0 }
@@ -412,7 +437,7 @@ private struct WidgetScoreRing: View {
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(label))
-        .accessibilityValue(Text(text.map { "\($0) out of \(accessibilityOutOf)" } ?? "unavailable"))
+        .accessibilityValue(Text(text.map { "\($0) out of \(accessibilityOutOf)" } ?? missing ?? "unavailable"))
     }
 }
 
@@ -423,7 +448,7 @@ struct NOOPWidget: Widget {
         StaticConfiguration(kind: kind, provider: NOOPProvider()) { entry in
             if #available(iOS 17.0, *) {
                 NOOPWidgetView(entry: entry)
-                    .containerBackground(StrandPalette.surfaceBase, for: .widget)
+                    .appGroupNotice().containerBackground(StrandPalette.surfaceBase, for: .widget)
             } else {
                 NOOPWidgetView(entry: entry)
                     .padding()
@@ -431,7 +456,7 @@ struct NOOPWidget: Widget {
             }
         }
         .configurationDisplayName("NOOP")
-        .description("Charge, Effort and Rest as score rings, plus live HR and strap battery at a glance.")
+        .description("Charge, Effort and Rest as score rings, plus your last heart rate and strap battery at a glance.")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
             .accessoryCircular, .accessoryInline, .accessoryRectangular

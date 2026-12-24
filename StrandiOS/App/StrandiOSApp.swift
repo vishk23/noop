@@ -2,6 +2,30 @@
 import SwiftUI
 import StrandDesign
 import UserNotifications
+import UIKit
+import StrandAnalytics
+import StrandCore
+import StrandPush
+import StrandTraining
+import WhoopStore
+import WhoopProtocol
+import HealthKit
+
+/// Owns the long-lived iOS services without forwarding their high-frequency `objectWillChange` streams
+/// into the `App` scene. Live HR, repository snapshots and HealthKit progress are observed by the small
+/// views/modifiers that need them; the complete WindowGroup no longer rebuilds for every pulse.
+@MainActor
+private final class StrandiOSServices: ObservableObject {
+    let model: AppModel
+    let health: HealthKitBridge
+    let watch = WatchSessionBridge()
+    let router = NavRouter()
+
+    init(model: AppModel, health: HealthKitBridge) {
+        self.model = model
+        self.health = health
+    }
+}
 
 /// iOS entry point. Unlike the macOS app (which adds a `MenuBarExtra` scene), iOS uses a single
 /// `WindowGroup`; the glanceable menu-bar role is filled by the Home/Lock-Screen widget instead.
@@ -24,55 +48,82 @@ struct StrandiOSApp: App {
     /// UIKit bridge for Home Screen quick actions. SwiftUI keeps ownership of the scene and window.
     @UIApplicationDelegateAdaptor(HomeScreenQuickActionAppDelegate.self) private var appDelegate
     #endif
-    @StateObject private var model: AppModel
-    @StateObject private var health: HealthKitBridge
-    /// The phone→watch link. Built + activated here so the watch app actually receives snapshots on a
-    /// real device; without an owner that pushes it, the watch only ever shows placeholder data.
-    @StateObject private var watch = WatchSessionBridge()
-    /// Shared cross-screen navigation hook (e.g. Live → Devices). The iOS shell (`RootTabView`)
-    /// observes it and presents the Devices manager.
-    @StateObject private var router: NavRouter
+    @StateObject private var services: StrandiOSServices
+    private var model: AppModel { services.model }
+    private var health: HealthKitBridge { services.health }
+    private var watch: WatchSessionBridge { services.watch }
+    private var router: NavRouter { services.router }
     /// NOOP's live heart rate banner. Built in `init` and fed from there (`LiveActivityController.follow`), not from
     /// a view: a process iOS starts in the background need not build one.
     @State private var liveActivity: LiveActivityController
-    /// The Lift Log session's own Live Activity. Separate from the live-HR one above: while a gym
-    /// session is open this is the banner that matters (it carries the heart rate too), so the HR
-    /// activity is suppressed rather than stacked beside it. Built in `init`, where the strap log it
-    /// writes to exists.
-    @State private var liftActivity: LiftLiveActivityController
-    /// The live gym session. Owned HERE, at the app root, rather than by the screen that shows it:
-    /// swiping the workout sheet away must not stop the clock, silence the strap or drop the
-    /// double-tap handler. See `LiftSessionController`.
-    @StateObject private var liftSession: LiftSessionController
     @Environment(\.scenePhase) private var scenePhase
     /// Appearance preference (System/Light/Dark). Default follows the OS; the Settings picker writes it.
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
-    /// Chart data-colour style (Titanium / Classic throwback). Re-colours gauges + charts.
-    @AppStorage(ChartStyle.storageKey) private var chartStyleRaw = ChartStyle.titanium.rawValue
-    /// Chrome accent colour (mint / WHOOP blue / custom). Chrome only — never the data colour worlds.
-    @AppStorage(AccentColor.storageKey) private var accentRaw = AccentColor.mint.rawValue
+    /// Chart data-colour style (Apple Health by default). Re-colours gauges and charts.
+    @AppStorage(ChartStyle.storageKey) private var chartStyleRaw = ChartStyle.health.rawValue
+    /// Chrome accent colour (system blue / mint / WHOOP blue / custom). Chrome only — never data colours.
+    @AppStorage(AccentColor.storageKey) private var accentRaw = AccentColor.systemBlue.rawValue
+    @AppStorage(NoopVisualStyle.ForgeColorProfile.storageKey) private var forgeProfileRaw = NoopVisualStyle.ForgeColorProfile.colorful.rawValue
     @AppStorage(AccentColor.customHexKey) private var accentCustomHex = AccentColor.defaultCustomHex
     /// Effort's display scale is also embedded in the shared widget snapshot. Observe it here so a
     /// Settings change gets one accurate full rebuild instead of waiting for an unrelated repo refresh.
     @AppStorage(UnitPrefs.effortScaleKey) private var effortScaleRaw = EffortScale.hundred.rawValue
-    /// kg vs lb for the Lift Log Live Activity's "8 x 30 kg" line — the app formats it, because the
-    /// unit preference lives here and not in the widget extension.
-    @AppStorage(UnitPrefs.systemKey) private var unitSystemRaw = UnitSystem.metric.rawValue
 
     init() {
+        // Cold start to Today's first values, for Instruments' Points of Interest (`NoopSignposts`, W2-7).
+        NoopSignposts.launchBegan()
+        // "Delete everything" (package E) erases here, before anything below opens a file or reads a setting.
+        FullErase.runPendingIfPresent()
         #if CLOUD_SYNC
-        // FIRST, before anything that could open the database. `WalCheckpointing` is a per-connection
-        // PRAGMA applied at pool-open time, so a store opened before this line keeps SQLite's own
-        // autocheckpoint for its whole life — and one such pool restarting the WAL is enough to defeat
+        // Fork (Cloud Sync / liters): before anything that could open the database. `WalCheckpointing` is a
+        // per-connection PRAGMA applied at pool-open time, so a store opened before this line keeps SQLite's
+        // own autocheckpoint for its whole life — and one such pool restarting the WAL is enough to defeat
         // `.external` for every other opener in the process. Both real openers are `async` (so strictly
         // later than this `init`), and `StoreReplication.configuredAfterFirstOpen` reports it loudly if
-        // that ever stops being true. No-op unless VK has switched the trial on. See
-        // `SyncReplicationTrial`.
+        // that ever stops being true. Runs after `FullErase` (which opens no database, only deletes files
+        // and settings) so a pending erase also clears the trial switch before it is read. No-op unless the
+        // trial is switched on. See `SyncReplicationTrial`.
         SyncReplicationTrial.applyAtLaunch()
         #endif
+        // The scores' translated names, when the wearer chose them, before anything reads a string (`ScoreNaming`).
+        ScoreNamesBundle.installIfChosen()
+        #if os(iOS)
+        // The widgets read the switch from the App Group, so they name the scores as the app does.
+        UserDefaults(suiteName: WidgetSnapshot.suiteName)?.set(ScoreNaming.inAppLanguage(), forKey: ScoreNaming.inAppLanguageKey)
+        #endif
+
+        // Foods from the German Nutrient Database in the app language, before anything reads the catalogue.
+        FoodCatalog.nameLanguage = AppLanguage.activeLocale.language.languageCode?.identifier ?? "de"
+
+        // A restore stages the coach's own backup entry and the next launch applies it — here, before
+        // any coach store exists whose in-memory state would be written back over it (`CoachBackup`).
+        // Idempotent and silent: with nothing staged this does nothing at all.
+        CoachBackup.applyStagedRestoreIfPresent()
+
+        // One-time migration off the retired card/button/both Coach-entry picker onto the three
+        // independent entry toggles (banner/header-icon/floating-button). No-op after the first launch
+        // that has them. Must run before any Today/RootTabView reads its @AppStorage default.
+        CoachEntryPrefs.migrateIfNeeded()
+
+        // One-time migration of the retired Liquid-on/off bool onto the four-way dashboard style
+        // (Classic/Liquid/Trends/Overview). Must run before any Today host reads its @AppStorage.
+        TodayDashboardStyle.migrateLegacyBoolIfNeeded()
+
         // #1008: pin the pre-change Overnight-only default for existing installs before
         // anything reads it. Idempotent; a no-op on fresh installs and after the first launch.
         PuffinExperiment.migrateContinuousHrvOvernightDefault()
+
+        // The new design goes to everyone (owner, 2026-11-18), once per install and before the first read
+        // below, so the first frame is already the one the wearer will keep.
+        ForgeDesignPrefs.flipOnce()
+        ForgeDesignPrefs.retireTheOldDesign()
+        ForgeDesignPrefs.mergeTodaySurfaceOnce()
+
+        // The shared chrome follows the "New design" switch from the first frame, so every screen pushed
+        // from the redesigned tabs wears its colours. RootTabView keeps it in step when the switch changes.
+        NoopVisualStyle.skin = ForgeDesignPrefs.isEnabled() ? .forge : .standard
+        ForgeDesignPrefs.applyStoredProfile()
+        ForgeDesignPrefs.applyListChrome()
         #if DEBUG
         // DEBUG-only promo-screenshot harness: when launched with `--demo-hour <Int>`, pin Today to that
         // hour's day-cycle scene + a per-hour stat frame. No-op (active stays nil) when the arg is absent.
@@ -94,14 +145,18 @@ struct StrandiOSApp: App {
         // target's BGTaskSchedulerPermittedIdentifiers (project.yml). Without this the overnight drop
         // never fires; the macOS timer, foreground catch-up, and "Run now" already work without it.
         ScheduledDebugExport.register()
+        SemanticMemoryBackgroundTask.register()
+        CoachSemanticMemory.installAppleDeviceConditions()
         // Foreground presentation: without a delegate, iOS suppresses a notification's banner while the app
         // is open, so a user testing the wind-down reminder with NOOP foregrounded sees nothing. Register
         // before the first scene so any early-fired notification is presented.
         UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
-        // K5: tapping a scheduled morning-brief notification routes to Coach via the shared NavRouter.
-        let router = NavRouter()
-        _router = StateObject(wrappedValue: router)
-        NotificationPresenter.shared.onCoachBriefTapped = { [weak router] in router?.openCoach() }
+        // Register the check-in's action buttons before any notification can arrive — a category a
+        // notification names but nobody registered simply shows no buttons, silently.
+        CoachCheckIn.registerCategory()
+        GoalEventNotifier.registerCategory()
+        ActivitySuggestionNotifier.registerCategories()
+        JournalReminder.registerCategory()
         let model = AppModel()
         #if CLOUD_SYNC
         // Cloud Sync v2: register the background-refresh BGTask handler BEFORE launch finishes — same
@@ -121,9 +176,35 @@ struct StrandiOSApp: App {
         // live). The delegate requests it at the canonical launch point, gated on the same EFFECTIVE
         // (Keychain-or-bundle) credentials.
         #endif
-        _model = StateObject(wrappedValue: model)
-        CoachBriefScheduler.register(generateBrief: { [weak coach = model.coach] in
-            await coach?.generateBrief()
+        // A notification button may launch NOOP in the background to answer a suggestion.
+        ActivitySuggestionCenter.shared.attach(model.repo)
+        // Lock Screen pause/resume (`ToggleWorkoutPauseIntent`) runs in this process; install its handler
+        // before launch finishes, since iOS may launch NOOP in the background just to run that intent.
+        WorkoutActivityActions.togglePause = { [weak model] in model?.toggleWorkoutPause() }
+        WorkoutActivityActions.completeStrengthSet = { [weak model] sessionId, setId in
+            guard let model else { return }
+            await model.session.restoreIfNeeded()
+            model.session.strength?.completeSetFromActivity(sessionId: sessionId, setId: setId)
+        }
+        WorkoutActivityActions.adjustStrengthRest = { [weak model] sessionId, end, seconds in
+            guard let model else { return }
+            await model.session.restoreIfNeeded()
+            model.session.strength?.adjustRestFromActivity(sessionId: sessionId,
+                                                           expectedEnd: end, seconds: seconds)
+        }
+        // The Control Center controls (iOS 18) run in this process too, also when iOS launches NOOP just for one.
+        ControlCenterBridge.install(model: model)
+        // The Log widget's taps as well.
+        QuickLogWidgetBridge.install(repo: model.repo)
+        SemanticMemoryBackgroundTask.attach(coach: model.coach)
+        // The scheduled morning brief's BGTask handler, registered before launch finishes for the same
+        // reason as the three above: iOS only delivers a task whose identifier was registered at launch
+        // AND listed in BGTaskSchedulerPermittedIdentifiers. The closure is the fork's OWN brief
+        // (`generateBriefText`), not a second generation path — so the notification, the widget and the
+        // Coach transcript all quote one model run, and the day's brief stamp is set by it exactly once.
+        // A refused background request is written to the strap log rather than dropped silently.
+        CoachBriefScheduler.register(generateBrief: { [weak model] in
+            await model?.coach.generateBriefText()
         }, log: { [weak model] line in
             model?.live.append(log: AppModel.stamped(line))
         })
@@ -135,38 +216,11 @@ struct StrandiOSApp: App {
         // iOS's own daily report of NOOP's CPU, memory, disk writes, hangs and exits, and its crash/hang reports,
         // one strap-log line each. Registering is the whole cost; iOS gathers and delivers them (MetricKitLog).
         MetricKitLog.shared.attach(to: model.live)
-        // The buzz and the strap-gesture claim are injected, so the controller itself knows nothing
-        // about BLE and stays testable.
-        let liftSession = LiftSessionController(
-            buzz: { [weak model] loops in
-                model?.buzz(loops: loops, gate: HapticPrefs.liftRest)
-            },
-            setStrapHandler: { [weak model] handler in
-                model?.strapDoubleTapOverride = handler
-            },
-            log: { [weak model] line in
-                model?.live.append(log: AppModel.stamped(line))
-            })
-        _liftSession = StateObject(wrappedValue: liftSession)
-        let liftActivity = LiftLiveActivityController(log: { [weak model] line in
-            model?.live.append(log: AppModel.stamped(line))
-        })
-        _liftActivity = State(initialValue: liftActivity)
-        // The live heart rate banner makes room only for the Lift Log banner actually on screen, which carries the
-        // heart rate itself — not for a sync (`LiveHRBannerLifecycle`).
+        // The live heart rate banner follows the strap from process start (#2422). The Lift Log is dormant in
+        // this fork, so there is no gym banner for it to stand aside for.
         let liveActivity = LiveActivityController()
-        liveActivity.follow(model, standsAside: { [weak liftActivity] in liftActivity?.isShowing == true })
+        liveActivity.follow(model, standsAside: { false })
         _liveActivity = State(initialValue: liveActivity)
-        // A gym session keeps ONE banner on the Lock Screen, its own — as the live-HR banner already
-        // stands aside for it. A sync started in the foreground mid-session starts no sync banner.
-        // Held back only for a gym banner that will actually show: with its switch off, a session leaves the
-        // Lock Screen to the sync, rather than to nothing.
-        SyncLiveActivityController.shared.holdsBackNewBanner = { [weak liftSession] in
-            liftSession?.isActive == true && UnitPrefs.liftLiveActivityEnabled()
-        }
-        // Before any view or publisher exists: the first push to the Lock Screen banner must find the
-        // session already running, or it ends the banner iOS kept alive across the restart.
-        liftSession.resumeSaved()
         // #1538: a strap offload completes while the app is BACKGROUNDED — it stays alive as a
         // bluetooth-central to receive it — and the re-score it triggers took nearly eight minutes on the
         // reporter's install, far longer than that wake survives. The pass is all-or-nothing, so being
@@ -176,6 +230,10 @@ struct StrandiOSApp: App {
         // Registered before launch finishes and permitted in project.yml, or iOS never delivers it.
         RescoreBackgroundScheduler.register(perform: { [weak model] in
             await model?.runDeferredRescoreIfOwed()
+            // The same processing window fills the long-term cardio load history, a portion at a time,
+            // until it is complete or iOS reclaims the time.
+            while !Task.isCancelled, let repo = model?.repo,
+                  await repo.backfillCardioLoadLedger(limit: 200) > 0 {}
         }, onExpire: { [weak model] in
             model?.live.append(log: "re-score: background processing time expired before the pass finished (#1538)")
         })
@@ -183,14 +241,131 @@ struct StrandiOSApp: App {
         // makes false. Registered unconditionally and re-armed from inside its own handler.
         StaleBatteryBackgroundScheduler.register(perform: { [weak model] in
             await model?.checkStrapNotSeen()
+            await model?.checkMissingNight()
         })
         StaleBatteryBackgroundScheduler.schedule()
+        // The automatic Hevy import's wake. Submitted only while the wearer chose an interval and a key is stored.
+        HevyAutoImportBackgroundScheduler.register(perform: { [weak model] in
+            guard let model else { return }
+            await HevyAutoImportRunner.runIfDue(repo: model.repo)
+        })
+        HevyAutoImportBackgroundScheduler.schedule()
+        // The nightly store compaction: a VACUUM while the phone charges, when the core finds it worth it
+        // (`StoreCompaction`). Registered before launch finishes and permitted in project.yml, like the others.
+        StoreCompactionBackgroundScheduler.register(store: { [weak model] in
+            await model?.repo.storeHandle()
+        }, syncRunning: { [weak model] in
+            model?.live.backfilling ?? false
+        }, log: { [weak model] line in
+            model?.live.append(log: AppModel.stamped(line))
+        })
+        StoreCompactionBackgroundScheduler.schedule()
+        // Phone unlocks and locks, read by the sleep detector as wake.
+        PhoneUseRecorder.shared.start(repo: model.repo)
         let bridge = HealthKitBridge(
             repo: model.repo,
             appleDeviceId: model.appleDeviceId,
             noopDeviceId: model.deviceId
         )
-        _health = StateObject(wrappedValue: bridge)
+        let services = StrandiOSServices(model: model, health: bridge)
+        _services = StateObject(wrappedValue: services)
+        model.strengthWorkoutWatchStateSink = { [weak services] state in
+            services?.watch.sendStrengthWorkoutState(state)
+        }
+        model.isStrengthCompanionReachable = { [weak services] in
+            services?.watch.isWatchReachable == true
+        }
+        // The Apple Watch's live heart rate, on demand (Live, a cardio workout, a Live Session), and the newest
+        // Apple Health reading for a watch wearer when no session streams (`LiveHeartRateHub`).
+        let heartRateStore = HKHealthStore()
+        model.liveHeartRate.driver = WatchLiveHeartRateDriver(bridge: services.watch, store: heartRateStore)
+        model.liveHeartRate.fetchHealthRecent = {
+            await WatchLiveHeartRateDriver.latestHealthHeartRate(store: heartRateStore)
+        }
+        // Live cardio runs as a system workout session where the OS offers one (iOS 26+). Reattach one the
+        // system kept alive across a relaunch, or end it if NOOP restored no workout to go with it.
+        model.systemWorkoutSession = PhoneWorkoutSession()
+        Task { @MainActor in await model.recoverSystemWorkoutSession() }
+        // A tapped notification opens its page through the SAME NavRouter the shell observes: the services box owns
+        // it, so the closure captures that one rather than building a second router nothing is listening to.
+        NotificationPresenter.shared.onTapped = { [weak services] tap in
+            Task { @MainActor in services?.router.open(notification: tap) }
+        }
+        JournalReminder.refresh()
+        // The pull gesture's sources, set once here for the same reason `AppModel.healthWriteBack` is a
+        // closure: HealthKit, Hevy's store and the strap live in types the view layer should not reach
+        // into. Who may be asked, how often and what the line says stays the shared core's.
+        // Captured strongly, on purpose: the bridge lives as long as the app does, and a weak capture
+        // here answers "not connected" for the rest of the session the moment nothing else happens to
+        // hold it — a silent, permanent no, which is the worst shape a source check can take.
+        ForgeConnectedRefresh.shared.health = .init(
+            isConnected: { bridge.auth == .authorized },
+            fetch: {
+                // `sync` answers true or false and never a count, so a successful run is "uncounted"
+                // rather than a zero the line would read as "everything is up to date".
+                if await bridge.sync(days: 31) { return .uncounted }
+                // A bare false is not a reason. Read the attributed one and say it, then decide from it:
+                // on the owner's iPhone every pull during a 183-day import reported Apple Health as
+                // unreachable, when what had happened was that his own import still held the bridge.
+                let refusal = bridge.lastRefusal
+                ForgeConnectedRefresh.shared.note(.health, declined: [refusal?.rawValue ?? "unknown", bridge.lastRefusalDetail]
+                    .compactMap { $0 }.joined(separator: " "))
+                switch refusal {
+                // The same fetch, started a moment earlier, and it will land. Calling that a source
+                // that could not be reached is a claim about the daemon that never happened.
+                case .alreadyRunning: return .uncounted
+                // Health was read and stored. What failed is writing back, which the Apple Health page reports;
+                // "could not be reached" would be untrue of a pull, which asks for what Health has.
+                case .writeBackFailed: return .uncounted
+                // Not connected for this purpose at all, so it is left out of the line rather than
+                // named as a failure — the Data Sources screen is where an unconnected source belongs.
+                case .notAuthorized: return .notAvailable
+                default: return .failed
+                }
+            },
+            // `auth` begins `.unknown` and the launch pipeline resolves it; a pull can come first.
+            settle: { await bridge.refreshAuthIfPreviouslyGranted() })
+        ForgeConnectedRefresh.shared.hevy = .init(
+            isConnected: { HevyCredentials.isConnected },
+            fetch: { [weak model] in
+                guard let model, let store = await model.repo.storeHandle() else {
+                    ForgeConnectedRefresh.shared.note(.hevy, declined: "noStore")
+                    return .failed
+                }
+                do {
+                    let summary = try await HevySyncCoordinator(fetcher: HevyAPIClient(), store: store).run()
+                    // What arrived, as the wearer would count it: the workouts the run fetched.
+                    return .brought(summary.fetchedWorkouts)
+                } catch {
+                    // The lane throws a typed reason; read THAT rather than matching words in a
+                    // description, which is a check that breaks the day someone rewords a message.
+                    let hevy = error as? HevyError
+                    ForgeConnectedRefresh.shared.note(.hevy, declined: hevy.map { "\($0)" } ?? "\(error)")
+                    switch hevy {
+                    // A run already under way is the same fetch, not an unreachable service.
+                    case .syncInProgress: return .uncounted
+                    // No key, a key Hevy rejects, or an account its API does not serve. None of these
+                    // is "Hevy could not be reached", and none of them changes between two pulls, so
+                    // repeating it on every gesture is a nag about a lane only Data Sources can fix —
+                    // where the reason is already stated in full. Left out of the line (owner,
+                    // 2026-11-22: a complaint about a service the wearer does not use).
+                    case .notConnected, .unauthorized, .notPro: return .notAvailable
+                    default: return .failed
+                    }
+                }
+            })
+        ForgeConnectedRefresh.shared.strap = (
+            isReady: { model.live.connected && model.live.bonded },
+            isPaired: {
+                guard let registry = model.deviceRegistry,
+                      let active = registry.devices.first(where: { $0.id == registry.activeDeviceId }) else { return false }
+                return SourceIdentity.isWhoop(active) && active.peripheralId?.isEmpty == false
+            },
+            ask: { model.ble.syncNow() })
+        // One line per pull, always on, so the next report does not need an evening of guessing: it was
+        // the Android log that made the same feature provable there within seconds.
+        ForgeConnectedRefresh.shared.log = { line in model.live.append(log: line, domain: nil) }
+
         // Register a separate, always-on-while-authorized refresh task for Apple Health write-back.
         // The operation is write-only and bounded to the bridge's recent window; fresh BLE offloads still
         // use the immediate hook below. BGTaskScheduler chooses the actual wake time.
@@ -199,7 +374,7 @@ struct StrandiOSApp: App {
             let succeeded = await bridge.writeBackAfterNewData()
             // A person can revoke every write type in Settings while NOOP is closed. Stop requesting
             // wakes once the cold-launched bridge can no longer resume a prior share grant.
-            if bridge.auth != .authorized {
+            if await !bridge.hasWriteAuthorization() {
                 HealthWritebackBackgroundScheduler.cancel()
             }
             return succeeded
@@ -208,92 +383,107 @@ struct StrandiOSApp: App {
         // scenePhase pass below starts the offload and wrote to Health in parallel with it, so a night
         // synced on open only reached Health at the next launch. Weak so the scene owns the bridge's
         // lifetime; the bridge no-ops unless Health was authorized.
-        model.healthWriteBack = { [weak bridge] in
-            _ = await bridge?.writeBackAfterNewData()
+        // Self-hosted push (Experimental, off by default): reads the same store, runs after an offload, on open
+        // and from its own best-effort background refresh. It does nothing while push is not set up.
+        SelfHostedPushRunner.shared.storeProvider = { [weak model] in await model?.repo.storeHandle() }
+        // Food blocks from the agent inbox join the Food page's queue (`FoodBlockInbox`, the app group's defaults),
+        // which the shortcut fills too; the page opens each in the preview. Installing hands over any waiting ones.
+        // A text the queue could not keep (no app-group defaults) stays in the push inbox's own queue (`deferred`).
+        PushFoodInbox.shared.install { text in
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .rejected(reason: "empty") }
+            return FoodBlockInbox.put(text) ? .accepted : .deferred
         }
-    }
-
-    /// The Shortcut-import alert's presentation binding, hoisted OUT of the `.alert` chain.
-    ///
-    /// An inline `Binding(get:set:)` is two untyped closures the solver must infer in place, on a
-    /// modifier chain that had already blown the type-check budget. Declaring it as a `Binding<Bool>`
-    /// property replaces all of that with one known type. Hoisting the message alone was not enough —
-    /// the build failed again at the same modifier, which is why this one is here too.
-    private var healthImportAlertPresented: Binding<Bool> {
-        Binding(
-            get: { model.pendingShortcutHealthImport != nil },
-            set: { showing in
-                if !showing { model.cancelPendingHealthImport() }
-            }
-        )
-    }
-
-    /// The Shortcut-import alert's buttons, hoisted for the same reason as the binding above.
-    @ViewBuilder
-    private var healthImportAlertButtons: some View {
-        Button("Import") { model.confirmPendingHealthImport() }
-        Button("Cancel", role: .cancel) { model.cancelPendingHealthImport() }
-    }
-
-    /// The Shortcut-import alert's message, hoisted OUT of the `.alert` chain.
-    ///
-    /// Not a style preference. This closure — an `if let` around two interpolated `Text`s — sits on a
-    /// modifier chain that grew past the Swift type-checker's budget, and the build failed with
-    /// "unable to type-check this expression in reasonable time" pointing at `} message: {`. The
-    /// expression did not change; the chain around it did. Hoisting a sub-expression into its own
-    /// declaration gives the solver a fixed type to work from instead of one more unknown in a chain
-    /// it is already struggling with.
-    @ViewBuilder
-    private var healthImportAlertMessage: some View {
-        if let pending = model.pendingShortcutHealthImport {
-            Text("A Shortcut wants to add \(pending.daysCount) days and \(pending.workoutsCount) workouts to the Apple Health import source.")
-        } else {
-            Text("A Shortcut wants to add data to the Apple Health import source.")
+        SelfHostedPushBackgroundScheduler.register()
+        model.healthWriteBack = { [weak bridge, weak model] in
+            _ = await bridge?.writeBackAfterNewData()
+            await SelfHostedPushRunner.shared.runIfReady()
+            // New data is also the moment a workout note or the evening recap may be due (new design only).
+            await model?.coach.runForgeNotesInBackground()
+            // A night that just arrived takes "last night is missing" back off the page.
+            await model?.checkMissingNight()
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            iOSRootView()
+            iOSRootView(model: model)
                 .environmentObject(model)
+                .environmentObject(model.liveHR)
                 .environmentObject(model.ble)   // #334: Today pull-to-sync reads BLEManager (no HR churn)
                 .environmentObject(model.live)
                 .environmentObject(model.repo)
+                .environmentObject(model.session)
+                .dashboardPresentationScope(model: model)
                 .environmentObject(model.profile)
                 .environmentObject(model.behavior)
+                .environmentObject(watch)
                 .environmentObject(model.intelligence)
                 .environmentObject(model.coach)
                 .environmentObject(health)
                 .environmentObject(router)
                 .environmentObject(UpdateStore.shared)
-                .environmentObject(liftSession)
                 // v5 L3: the shared stress check-in nudge surface, so the Breathe screen's passive
                 // card observes the SAME instance the central detector (AppModel.evaluateStress) posts to.
                 .environment(\.stressNudgeCenter, model.stressNudgeCenter)
-                .preferredColorScheme(AppearanceMode.resolve(appearanceRaw).colorScheme)
+                .preferredColorScheme(forgeProfileRaw == NoopVisualStyle.ForgeColorProfile.ember.rawValue ? .light : AppearanceMode.resolve(appearanceRaw).colorScheme)
                 // Match SwiftUI format styles to the localization selected by the app's bundles. Language
                 // changes are process-wide on Apple and are applied after the documented reopen.
                 .environment(\.locale, AppLanguage.activeLocale)
                 .chartStyle(chartStyleRaw)
+                // "Health always wins" (user decision): every successful sync pulls the profile onto
+                // the freshest reading, not just once when unset.
+                //
+                // Driven off the sync COMPLETING, not off `latestImportedWeightKg`. That value is the
+                // newest weight inside the window just synced, so a weigh-in older than the window —
+                // a fortnight, ordinarily — was nil and the profile never moved. The reconciler asks
+                // the canonical series, which has no window. `latestImportedWeightKg` keeps its other
+                // job: the echo reference that stops this write bouncing back into Health.
+                .onReceive(health.$lastSync.compactMap { $0 }) { _ in
+                    Task { await model.repo.reconcileProfileWeight(model.profile) }
+                }
+                .onReceive(health.$lastSync.compactMap { $0 }) { _ in
+                    // Health sync has just refreshed the time-aligned Watch reference buckets. Refit
+                    // only when the user opted in; the repository always refreshes WHOOP's own row. At most
+                    // once an hour: a history repair runs one Health sync per 31-day chunk.
+                    Task {
+                        await model.repo.refreshWhoopEnergyModelAfterHealthSync(
+                            profile: Repository.analyticsProfile(model.profile))
+                        await WidgetSnapshot.publish(from: model)
+                    }
+                }
+                // The reverse direction: a genuine user edit to the profile weight writes back to Health.
+                // Both ping-pong arms (the "Health always wins" echo above, and a weigh-in NOOP itself
+                // logged) live in `shouldWriteProfileWeight`, which the iOS test target pins.
+                .onReceive(model.profile.$weightKg.dropFirst()) { kg in
+                    guard HealthKitBridge.shouldWriteProfileWeight(
+                        kg,
+                        lastImported: health.latestImportedWeightKg,
+                        lastSelfWritten: health.lastSelfWrittenWeightKg) else { return }
+                    Task { await health.writeWeightReportingFailure(kg: kg) }
+                }
+                // A weigh-in recorded anywhere in the app mirrors into Health under its own day.
+                // One observer rather than a call at each write
+                // site: `Repository` is shared and `HealthKitBridge` is iOS-only, so a per-call-site hook
+                // is exactly the wiring someone forgets on the next write path.
+                .onReceive(NotificationCenter.default.publisher(for: .noopWeightLogged)) { note in
+                    guard let logged = WeightLogNotification(note) else { return }
+                    // A weigh-in today takes today's reminder back.
+                    if logged.day == Repository.localDayKey(Date()) { BodyMeasurementReminder.noteWeighIn(day: logged.day) }
+                    Task {
+                        await health.writeWeightReportingFailure(kg: logged.kg, day: logged.day)
+                        // …and the profile follows the series, wherever the weigh-in was made. A
+                        // back-dated entry moves nothing: the reconciler takes the NEWEST reading,
+                        // not the one just written.
+                        await model.repo.reconcileProfileWeight(model.profile)
+                        await WeightWidgetPublisher.refresh(repo: model.repo)
+                    }
+                }
                 .noopAccent(accentRaw, customHex: accentCustomHex)
+                .noopForgeProfile(forgeProfileRaw)
                 // Dynamic Type now scales the prose/label roles (StrandFont). Cap the upper end so the
                 // fixed-geometry tiles/gauges stay legible at the largest accessibility sizes rather than
                 // clipping; the common Larger-Text range still scales fully.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                // `hr` is the value being written: this runs in willSet, when `live.heartRate` still holds the old one.
-                .onReceive(model.live.$heartRate) { hr in
-                    // The gym banner's own cheap path: no presentation is built here, and a heart rate moves
-                    // the banner only when `LiftBannerPushPolicy` says it is worth a push. Everything else
-                    // about the session pushes through `pushLiftActivity` below, carrying the current number.
-                    liftActivity.updateHeartRate(model.live.connected ? (model.bpm ?? hr) : nil)
-                }
-                // The gym session's own banner follows each change to the session once it has landed —
-                // a stage, typed numbers, a rest's end — and the heart rate above; the controller decides
-                // what is worth pushing, and the banner's clocks tick on their own. A strap step is pushed
-                // at once, with its light-up alert, below.
-                .onReceive(liftSession.changesSettled) { _ in pushLiftActivity() }
-                // A strap double-tap lights the Lock Screen on the step it took.
-                .onReceive(liftSession.strapStepTaken) { _ in pushLiftActivity(alert: true) }
                 // #911/#759: republish the Home/Lock-Screen widget whenever the dashboard caches actually
                 // change mid-session. The only other publish site is the scenePhase .active handler, so
                 // during a long foreground session the widget froze at the last-foreground snapshot while
@@ -309,11 +499,24 @@ struct StrandiOSApp: App {
                 // by the .active republish on return.
                 .onReceive(model.repo.$refreshSeq.dropFirst()) { _ in
                     guard scenePhase == .active else { return }
+                    // The watch rides the same active-only hook, AFTER the publish: its bundle carries the
+                    // fitness and goal payloads the widget publishers have just stored. The bridge gates
+                    // itself (an unchanged bundle at most every five minutes, complication transfers only
+                    // when a complication's values moved, see WatchSessionBridge), so a refresh storm
+                    // can't burn the ~50/day complication transfer budget.
+                    Task {
+                        await WidgetSnapshot.publish(from: model)
+                        await watch.pushLatest(from: model)
+                    }
+                }
+                // Energy is stored outside the daily caches, so a re-price (a body-data or basal-formula
+                // change, a workout edit) bumps only `energyPresentationRevision` and never `refreshSeq`:
+                // the widget kept the old calories until the next sync. Same foreground gate as above;
+                // debounced because one re-price can bump the revision more than once.
+                .onReceive(model.repo.$energyPresentationRevision.dropFirst()
+                    .debounce(for: .seconds(1), scheduler: RunLoop.main)) { _ in
+                    guard scenePhase == .active else { return }
                     Task { await WidgetSnapshot.publish(from: model) }
-                    // The watch rides the same active-only hook because the bridge now SELF-THROTTLES
-                    // (30-minute spacing + headline-change dedup, both must pass, see WatchSessionBridge),
-                    // so a refresh storm can't burn the ~50/day complication transfer budget.
-                    Task { await watch.pushLatest(from: model) }
                 }
                 // #114: strap battery % and connection are LIVE (model.live), not repo-cache, so they never
                 // bump refreshSeq — the widget's battery would otherwise never move while the app is open
@@ -337,7 +540,7 @@ struct StrandiOSApp: App {
                 // `HRPublishThrottle` (60 s, mirroring Android's PushGate HR cadence). `publishLive` then
                 // updates the saved live fields without re-reading the full Rest series, while the throttle
                 // still bounds the App-Group writes + WidgetKit timeline reloads.
-                .onReceive(model.$bpm.dropFirst()) { _ in
+                .onReceive(model.liveHR.$bpm.dropFirst()) { _ in
                     guard scenePhase == .active else { return }
                     guard WidgetSnapshot.HRPublishThrottle.admit() else { return }
                     Task { await WidgetSnapshot.publishLive(from: model) }
@@ -346,32 +549,80 @@ struct StrandiOSApp: App {
                     guard scenePhase == .active else { return }
                     Task { await WidgetSnapshot.publish(from: model) }
                 }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication.didReceiveMemoryWarningNotification
+                )) { _ in
+                    // Short of memory: every run stops, a wearer-started build included, and the model goes.
+                    Task { await model.coach.unloadSemanticMemory() }
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: ProcessInfo.thermalStateDidChangeNotification
+                )) { _ in
+                    let state = ProcessInfo.processInfo.thermalState
+                    if state == .serious || state == .critical {
+                        Task { await model.coach.unloadSemanticMemory() }
+                    }
+                }
                 // Apple Health is explicitly opt-in. Once any write type is authorized, keep one
                 // best-effort BGAppRefresh request armed; revoking all write access cancels it.
-                .onChange(of: health.auth) { _, auth in
+                .onReceive(health.$auth.removeDuplicates()) { auth in
                     HealthWritebackBackgroundScheduler.updateSchedule(isAuthorized: auth == .authorized)
                 }
                 // #581: the `noop://import-health` deep link the iOS Shortcut opens after building the
                 // HealthKit-free payload. Filter on the host so other future schemes don't trip the
                 // importer; macOS never registers the scheme so this stays iOS-only.
                 .onOpenURL { url in
-                    if url.host == "import-health" {
+                    if url.scheme == "noop", url.host == "workout" {
+                        // Tapping the workout Live Activity or Dynamic Island returns to the running session;
+                        // its End control (`noop://workout/end`) opens it with the end confirmation up.
+                        router.openActiveWorkout()
+                        if url.lastPathComponent == "end" { model.session.requestEnd() }
+                    } else if url.host == "import-health" {
                         model.handleHealthImportURL(url)
+                    } else if url.scheme == "noop", url.host == "energy" {
+                        router.openEnergy()
+                    } else if url.scheme == "noop", url.host == "food" {
+                        router.openFood()
+                    } else if url.scheme == "noop", url.host == "coach" {
+                        router.openCoach()
+                    } else if url.scheme == "noop", url.host == "goals" {
+                        // noop://goals or noop://goals/<uuid> from the goal widget and accessories.
+                        router.openGoals(goalId: UUID(uuidString: url.lastPathComponent))
+                    } else if url.scheme == "noop", let link = FitnessWidgetLink(url: url) {
+                        // The fitness widgets: noop://sleep, noop://metric/<key>, noop://weight, …
+                        switch link {
+                        case .sleep: router.openSleep()
+                        case .detail(let route): router.openTodayDetail(route)
+                        case .healthTab: router.requestedDestination = .healthTab
+                        }
                     }
                 }
-                .alert("Import Apple Health data?", isPresented: healthImportAlertPresented) {
-                    healthImportAlertButtons
-                } message: {
-                    healthImportAlertMessage
-                }
+                // AppModel publishes smoothed HR frequently. Keep the alert observer in a zero-sized leaf
+                // so those publishes never invalidate the WindowGroup's full navigation hierarchy.
+                .overlay { ShortcutHealthImportAlertHost(model: model) }
+                // The first launch after an update that copies the raw streams: progress, and the screen kept on.
+                .overlay { StoreMigrationOverlay() }
                 // Bring the watch link up once at launch (WCSession ignores a redundant activate), then
                 // push the first snapshot so a watch that's already on-wrist gets current scores without
                 // waiting for the next foreground. activate() is idempotent + a no-op where WC isn't
                 // supported, so this is safe on every device/simulator combination.
+                // The running workout drives the Lock Screen / Dynamic Island. Wired here rather than in `init`
+                // because the controller is `@State`, which only has storage once the body is installed.
+                .task {
+                    model.liveWorkoutActivitySink = { snapshot in
+                        liveActivity.updateWorkout(snapshot)
+                        // A goal notification never interrupts a running workout (plan §17h, Q17).
+                        GoalEventNotifier.workoutInProgress = snapshot != nil
+                    }
+                    model.session.publishActivity()
+                }
                 .task {
                     watch.activate()
                     await watch.pushLatest(from: model)
                 }
+                #if DEBUG
+                .task { await health.debugSeedIfRequested() }
+                #endif
         }
         // HealthKit authorization is intentionally NOT requested on launch. The system permission
         // dialog without prior in-app rationale violates Apple HIG / App Review guidance — the user
@@ -382,16 +633,57 @@ struct StrandiOSApp: App {
         // HealthKitBridge.sync guards on `auth == .authorized`, so the scenePhase trigger stays a
         // safe no-op until the user opts in.
         .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .background { model.saveStressState() }
+            // An entry made in the app shows on the Log widget too, and a new medication in its choices.
+            if phase != .background { Task { @MainActor in await QuickLogWidgetBridge.refresh(repo: model.repo) } }
             if phase == .active {
-                CoachBriefScheduler.activateIfEnabled { await model.coach.generateBrief() }
+                model.traceAppState("foreground")
+                // The weight widgets' dates count down and a weigh-in may have arrived from Apple Health.
+                Task { @MainActor in await WeightWidgetPublisher.refresh(repo: model.repo) }
+                model.session.publishActivity()
                 model.drainPendingIntents(router: router)
-                // iOS starts a Lift Log banner only for an app on screen, so a banner lost while NOOP was in
-                // the background comes back now, whether or not the strap is sending anything.
-                pushLiftActivity()
+                // A reported problem that moved. Looks at most every six hours and only at this
+                // device's own reports; with none stored it reads nothing and builds no client.
+                Task { @MainActor in
+                    let changes = await ProjectReportWatcher.checkIfDue(service: {
+                        let page = await ProjectPageStore(directory: RoadmapModel.cacheDirectory)
+                            .cached()
+                        return ProjectService(service: page.service)
+                    })
+                    await ProjectReportWatcher.announce(changes)
+                }
+                // iOS grants a background refresh when it feels like it, and often not at all. Catch up
+                // on foreground so an enabled brief still lands on the day it was due instead of
+                // silently skipping whenever the system declined the wake. `catchUpIfDue` owns the
+                // once-a-day gate; this is a no-op when the brief is off, already generated, or not yet
+                // due. It also re-arms the next request, which a system reboot would otherwise drop.
+                Task { @MainActor in
+                    _ = await CoachBriefScheduler.catchUpIfDue { await model.coach.generateBriefText() }
+                    CoachBriefScheduler.activateIfEnabled { await model.coach.generateBriefText() }
+                    // A brief generated while the app was away is surfaced into the transcript here, so
+                    // opening Coach shows the brief the notification quoted rather than nothing. A
+                    // process kept alive overnight still holds yesterday's chat, which would swallow it.
+                    model.coach.retireStaleConversationIfNeeded()
+                    if let stored = CoachBriefScheduler.consumeStoredBrief() {
+                        model.coach.surfaceScheduledBrief(stored)
+                    }
+                }
+                // The automatic Hevy import: background refresh is the system's to grant, so the foreground
+                // catches up on a due run and re-arms the next wake. A no-op while the import is off.
+                Task { @MainActor in
+                    await HevyAutoImportRunner.runIfDue(repo: model.repo)
+                    HevyAutoImportBackgroundScheduler.schedule()
+                }
                 // Only the foreground may start the live heart rate banner: offer it now.
                 liveActivity.appBecameActive()
                 // End a "Connecting…" sync island whose sync never came, rather than leave it greyed.
                 SyncLiveActivityController.shared.reconcile(live: model.live)
+                // NOOP is running again: a "strap not synced" reminder already shown is over, and the next
+                // one is three hours from now unless a sync moves it further.
+                SyncReminder.clearDelivered()
+                model.rearmSyncReminder()
+                // Last night missing, or a strap left off for days: one look per return to the app.
+                Task { @MainActor in await model.checkMissingNight() }
                 // Re-arm the strap's smart alarm on foreground: the firmware alarm is a single instant
                 // and iOS can't re-arm it while suspended, so it would otherwise fire once and stop.
                 model.applySmartAlarm()
@@ -399,6 +691,21 @@ struct StrandiOSApp: App {
                 // timer or an incidental reconnect. Floored at 90s and never clock/empty-streak-suppressed
                 // (BackfillPolicy.shouldRun's .foreground case), so this is a safe no-op on rapid re-opens.
                 model.ble.requestSync(.foreground)
+                // Re-learn the wake-time-tracking check-in from fresh sleep on foreground. No-op unless
+                // the check-in is on and set to .afterWake; keeps the repeating trigger in step with the
+                // user's actual wake time rather than a clock time that drifts out of sync.
+                Task { await CoachCheckIn.refreshDynamicScheduleIfNeeded(repo: model.repo) }
+                // The dial "How much should Forge say?" governs every notification (decision 3): read it, plan the
+                // reminders again when it changed, and count the planned ones that arrived while the app was away.
+                Task { await VoiceGate.refresh() }
+                // The food reminders are single notifications planned with their words; plan them again from
+                // the log as it now stands, so they keep coming without the Nutrition tab being opened.
+                Task { await FoodReminders.replan(repo: model.repo, profile: Repository.analyticsProfile(model.profile)) }
+                // The Studio's session notes likewise: the plan's rows may have moved while the app was away.
+                Task { await StudioReminderScheduler.replan(repo: model.repo) }
+                // The coach memory works its backlog at the daily-use pace while the app is open (IndexingPace), and
+                // with "always ready" loads its model now; the nightly task on the charger does the bulk.
+                Task { await model.coach.semanticMemoryAppBecameActive() }
                 // #1538: settle a re-score an earlier background attempt could not finish, rather than
                 // waiting on the 15-minute idle tick now that there is a foreground with no suspension
                 // deadline. A no-op unless one is genuinely outstanding.
@@ -411,9 +718,13 @@ struct StrandiOSApp: App {
                 // serialises itself, so overlapping with the sync this foreground also kicks off is safe.
                 Task { await model.runDeferredRescoreIfOwed() }
                 Task {
-                    health.refreshAuthIfPreviouslyGranted()
+                    // Heal a stale current-day row before the longer Health/reconciliation pipeline. The
+                    // update is field-scoped to steps/Effort and coalesces with a simultaneous BLE
+                    // backfill or workout-finish request.
+                    await model.refreshCurrentDayActivity()
+                    await health.refreshAuthIfPreviouslyGranted()
                     HealthWritebackBackgroundScheduler.updateSchedule(
-                        isAuthorized: health.auth == .authorized)
+                        isAuthorized: await health.hasWriteAuthorization())
                     await HealthSyncRefreshCoordinator.run(
                         sync: { await health.sync() },
                         refresh: {
@@ -421,6 +732,9 @@ struct StrandiOSApp: App {
                                 authorized: health.auth == .authorized)
                         }
                     )
+                    await PlanReconciliationCoordinator.reconcile(repo: model.repo)
+                    await SelfHostedPushRunner.shared.runIfReady()
+                    await GoalTrackingStore.shared.refresh(repo: model.repo)
                     await WidgetSnapshot.publish(from: model)
                     // Push the wrist on the SAME refresh as the Home-screen widget so the watch, the
                     // widget and Today never disagree about which day they describe. Without this the
@@ -428,9 +742,23 @@ struct StrandiOSApp: App {
                     await watch.pushLatest(from: model)
                 }
             } else if phase == .background {
+                // Leaving the app never loses a running session's latest state.
+                model.traceAppState("background")
+                model.persistActiveWorkoutNow()
+                model.session.strength?.appMovedToBackground()
+                SemanticMemoryBackgroundTask.schedule()
+                // A build the wearer started goes on behind the app (iOS 26); everything else stops and unloads.
+                Task { await model.coach.semanticMemoryAppWentToBackground() }
+                // Leaving the screen is the last moment NOOP is sure to be running: a swipe away ends it from
+                // here. Three hours on, with no sync since, the reminder shows.
+                model.rearmSyncReminder()
+                // A dial changed on the way out (a pause, "quiet") reaches the reminders planned ahead now.
+                Task { await VoiceGate.refresh() }
                 // Re-submit on every transition because iOS may discard an old best-effort request.
-                HealthWritebackBackgroundScheduler.updateSchedule(
-                    isAuthorized: health.auth == .authorized)
+                Task {
+                    HealthWritebackBackgroundScheduler.updateSchedule(
+                        isAuthorized: await health.hasWriteAuthorization())
+                }
                 // #1538: same reasoning for the re-score continuation, plus one case of its own. A pass
                 // can be left owed with NOTHING scheduled — a foreground pass killed by a force-quit
                 // never runs the deferral path that submits the request, and iOS can discard a request
@@ -438,6 +766,7 @@ struct StrandiOSApp: App {
                 // or the next launch to drain it. Re-submitting on the way out costs nothing when
                 // nothing is owed, because it is skipped entirely.
                 if RescoreBackgroundScheduler.isRescoreOwed { RescoreBackgroundScheduler.schedule() }
+                SelfHostedPushBackgroundScheduler.schedule()
                 // #114: capture the LAST in-app live state on the way out so the Home widget matches what
                 // the user just saw — its battery/HR/score otherwise lag to the last FOREGROUND refreshSeq
                 // bump. One reload per app-exit is low-frequency and well within WidgetKit's daily budget.
@@ -455,34 +784,37 @@ struct StrandiOSApp: App {
             }
         }
     }
+}
 
-    /// Map the running session onto the Lock Screen banner.
-    ///
-    /// The wording and the numbers come from `LiftSessionController.presentation`, the same
-    /// resolution the in-app minimised bar renders, so the two surfaces cannot disagree. The heart
-    /// rate is the app's smoothed value, and only while the strap is actually connected — a frozen
-    /// last-known bpm on a Lock Screen reads as live and is not. `alert` lights the Lock Screen for this
-    /// push — see `LiftLiveActivityController.update`.
-    @MainActor
-    private func pushLiftActivity(alert: Bool = false) {
-        let system = UnitSystem(rawValue: unitSystemRaw) ?? .metric
-        guard let p = liftSession.presentation(system: system) else {
-            liftActivity.update(state: nil)
-            return
-        }
-        let lightUp = liftActivity.update(
-            state: LiftActivityAttributes.ContentState(
-                isResting: p.isResting,
-                exercise: p.exercise,
-                status: p.status,
-                detail: p.detail,
-                bpm: model.live.connected ? (model.bpm ?? model.live.heartRate) : nil,
-                next: p.next,
-                stageStartedAt: p.stageStartedAt,
-                restEndsAt: p.restEndsAt),
-            alert: alert)
-        // One line per strap step into NOOP's strap log: whether the Lock Screen was asked to light.
-        if let lightUp { model.live.append(log: AppModel.stamped(lightUp.logLine)) }
+/// Isolates the only UI presentation that depends on a broad AppModel publication. AppModel also owns
+/// smoothed live HR, so observing it on the WindowGroup would rebuild the full tab/navigation hierarchy
+/// several times per second. Re-evaluating this zero-sized alert host is cheap and leaves that hierarchy
+/// untouched while preserving immediate Shortcut-import presentation.
+private struct ShortcutHealthImportAlertHost: View {
+    @ObservedObject var model: AppModel
+
+    private var isPresented: Binding<Bool> {
+        Binding(
+            get: { model.pendingShortcutHealthImport != nil },
+            set: { showing in
+                if !showing { model.cancelPendingHealthImport() }
+            }
+        )
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .alert("Import Apple Health data?", isPresented: isPresented) {
+                Button("Import") { model.confirmPendingHealthImport() }
+                Button("Cancel", role: .cancel) { model.cancelPendingHealthImport() }
+            } message: {
+                if let pending = model.pendingShortcutHealthImport {
+                    Text("A Shortcut wants to add \(pending.daysCount) days and \(pending.workoutsCount) workouts to the Apple Health import source.")
+                } else {
+                    Text("A Shortcut wants to add data to the Apple Health import source.")
+                }
+            }
     }
 }
 
@@ -494,6 +826,7 @@ struct StrandiOSApp: App {
 /// excluded `RootView()` sidebar for `RootTabView()`. The shared `OnboardingWizard`, `TermsGateView`,
 /// `WhatsNewView`, `AppChangelog`, and `Terms` symbols all compile into the iOS target unchanged.
 private struct iOSRootView: View {
+    let model: AppModel
     @AppStorage("noop.onboarded") private var onboarded = false
     @AppStorage("noop.lastSeenChangelogVersion") private var lastSeenChangelog = ""
     @AppStorage("noop.acceptedTermsVersion") private var acceptedTerms = ""
@@ -524,12 +857,14 @@ private struct iOSRootView: View {
 
     private var shell: some View {
         ZStack {
-            RootTabView(homeScreenQuickActionsEnabled:
+            RootTabView(model: model, homeScreenQuickActionsEnabled:
                 demoBypass || (onboarded && acceptedTerms == Terms.currentVersion
                     && automaticLaunchSheetResolved))
             if !onboarded && !demoBypass {
                 OnboardingWizard(onFinished: {
                     onboarded = true
+                    // The watch chosen in setup is the device from now on, not only after the first Health import.
+                    Task { await model.applySetupDeviceChoice() }
                     // A brand-new user just saw the expectations in onboarding — don't also pop the
                     // changelog at them; mark them current.
                     lastSeenChangelog = AppChangelog.currentVersion
@@ -562,10 +897,15 @@ private struct iOSRootView: View {
         // combined terms+version update. Gate on terms being current, and re-check when they're
         // accepted (onAppear already fired before acceptance), so What's New shows right after.
         .onAppear {
+            #if DEBUG
+            IOSDemoProfileSeeder.seedIfRequested(model.profile)
+            IOSDemoActivitySeeder.seedIfRequested(model.repo)
+            #endif
             showWhatsNewIfDue()
             // Seed the current What's New into the Updates inbox (idempotent per version) so the bell
             // collects it even if the user dismisses the auto sheet.
             UpdateStore.shared.seedWhatsNewIfNeeded()
+            UpdateStore.shared.seedFeatureIntrosIfNeeded()
             // #1659: iOS cannot auto-update a sideloaded build - no API lets an app install or re-sign an
             // .ipa - so the most NOOP can do is NOTICE a release and say so.
             //
@@ -580,11 +920,14 @@ private struct iOSRootView: View {
         .onChange(of: acceptedTerms) { _, _ in showWhatsNewIfDue() }
     }
 
-    /// DEBUG: launched with --demo-seed, skip the first-run gates (onboarding / terms / What's New) so the
+    /// DEBUG: launched with --demo-seed or --demo-data (the shared demo account Android seeds), skip the first-run gates (onboarding / terms / What's New) so the
     /// FULL shell with the tab bar renders populated for verification + screenshots. No-op in Release.
+    /// `--demo-fresh` skips the same gates and seeds nothing (every seeder keys on the other two arguments), so a fresh
+    /// install shows each page's empty state (docs/fork/demo-capture.md).
     private var demoBypass: Bool {
         #if DEBUG
-        return CommandLine.arguments.contains("--demo-seed")
+        let args = CommandLine.arguments
+        return args.contains("--demo-seed") || args.contains("--demo-data") || args.contains("--demo-fresh")
         #else
         return false
         #endif
@@ -607,6 +950,54 @@ private struct iOSRootView: View {
 }
 
 #if DEBUG
+/// Adds presentation-only profile data to the deterministic iOS demo. It never replaces a profile
+/// someone has already configured, and the whole path is stripped from Release builds.
+/// Analysis migration required: no. This only seeds local demo presentation data.
+@MainActor
+private enum IOSDemoProfileSeeder {
+    static func seedIfRequested(_ profile: ProfileStore) {
+        guard CommandLine.arguments.contains("--demo-seed") else { return }
+        if profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            profile.name = "Mika"
+        }
+        if profile.avatarImageData == nil,
+           let image = UIImage(named: "demo-profile-avatar"),
+           let data = image.pngData() {
+            profile.setAvatar(data)
+        }
+    }
+}
+
+/// `--demo-activity`: today's strap streams get a walk (36 min, about 106 steps a minute) and a strength
+/// session (48 min of sets and rests) an hour or more ago, and detection is switched on, so the Today prompt,
+/// the inbox rows and the logging sheet show what the real tracks find. DEBUG only, demo store only.
+@MainActor
+private enum IOSDemoActivitySeeder {
+    static func seedIfRequested(_ repo: Repository) {
+        guard CommandLine.arguments.contains("--demo-activity") else { return }
+        UserDefaults.standard.set(true, forKey: ActivitySuggestions.enabledKey)
+        UserDefaults.standard.set(false, forKey: ActivitySuggestions.notificationsKey)
+        Task {
+            guard let store = await repo.storeHandle() else { return }
+            let now = Int(Date().timeIntervalSince1970)
+            let lift = (now - 3 * 3_600) / 60 * 60, walk = (now - 100 * 60) / 60 * 60
+            var hr: [HRSample] = [], steps: [StepSample] = []
+            var counter = 50_000
+            for t in stride(from: lift - 3_600, to: now - 600, by: 1) {
+                let inLift = t >= lift && t < lift + 48 * 60
+                let inWalk = t >= walk && t < walk + 36 * 60
+                let set = inLift && ((t - lift) / 60) % 7 < 4
+                hr.append(HRSample(ts: t, bpm: inWalk ? 104 + (t / 30) % 5 : set ? 134 + (t / 20) % 9 : inLift ? 108 : 66))
+                if inWalk, t % 60 < 53 { counter += 2 }
+                steps.append(StepSample(ts: t, counter: counter, activityClass: inWalk ? 1 : 0))
+            }
+            _ = try? await store.insert(Streams(hr: hr, steps: steps), deviceId: repo.deviceId)
+            ActivitySuggestionCenter.shared.attach(repo)
+            await repo.refreshActivitySuggestions(hrMax: 185)
+        }
+    }
+}
+
 /// DEBUG-only screenshot harness. Maps `--demo-screen <name>` to a single screen so a seeded
 /// simulator build can be captured deterministically (verification + marketing). Stripped from Release.
 enum DemoScreens {
@@ -616,22 +1007,77 @@ enum DemoScreens {
         guard let i = args.firstIndex(of: "--demo-screen"), i + 1 < args.count else { return nil }
         switch args[i + 1].lowercased() {
         case "today":    return AnyView(TodayView())
+        case "startworkout": return AnyView(DemoStartWorkoutHost())
+        case "explainers": return AnyView(ScrollView { VStack(spacing: 12) {
+            ExplainerScoreInputs.charge; ExplainerScoreInputs.effort; ExplainerScoreInputs.rest
+            ExplainerHeartbeats(); ExplainerStressHearts(); ExplainerLoadBand(tint: StrandPalette.effortColor)
+            ExplainerWeightedSets(); ExplainerNightStages(); ExplainerBodyTape(showsHips: true)
+            ExplainerBreathShapes(); ExplainerEnergyBars(); ExplainerClaspFingers()
+        }.padding(16) })
+        case "addworkout": return AnyView(ManualWorkoutSheet(onSave: { _, _ in }))
+        case "onboarding": return AnyView(OnboardingWizard(onFinished: {}))
+        case "longtermsetup": return AnyView(NavigationStack { LongTermGoalSetupView() })
+        case "weighin": return AnyView(WeightLogSheet(draft: WeightLogDraft(seedKg: 96.4), unitSystem: .metric, onSave: { _, _, _, _ in }, onDelete: nil))
+        case "library": return AnyView(DemoExerciseLibraryHost())
         // The DEFAULT iOS Today (`noop.liquidTodayEnabled` ships true), so it needs its own entry — plain
         // "today" renders the CLASSIC screen, which is exactly the screen whose behaviour Liquid was found
         // to have diverged from. Without this, the default Today was the one screen the harness could not
         // capture.
         case "liquidtoday": return AnyView(LiquidTodayView())
+        case "trendsdashboard":  return AnyView(TrendsDashboardView())
+        case "overviewdashboard": return AnyView(OverviewDashboardView())
         case "trends":   return AnyView(TrendsView())
         case "sleep":    return AnyView(SleepView())
+        // The NEW design's Sleep page, which `sleep` does not reach: that route renders the full Sleep
+        // screen in whatever skin is on, and the Forge page is a different view. Without this the nap
+        // card added for #49 could not be captured on the page most wearers see.
+        case "forgesleep": return AnyView(ForgeSleepView(onProfile: {}))
+        // The new design's Today, which `today` does not reach: that route renders the classic screen.
+        // Needed to put the two platforms' Today pages side by side, which is how the nap defects on
+        // Android were found at all.
+        case "forgetoday": return AnyView(DemoForgeTodayHost())
         case "live":     return AnyView(LiveView())
         case "stress":   return AnyView(StressView())
         case "crossdevicehrv": return AnyView(CrossDeviceHRVView())
         case "workouts": return AnyView(WorkoutsView())
-        case "health":   return AnyView(HealthView())
+        case "strength": return AnyView(StrengthView())
+        case "strengthdetails": return AnyView(GenericStrengthDetailsDemoHost())
+        case "cardio": return AnyView(CardioView())
+        case "trainingload": return AnyView(TrainingLoadView())
+        case "traininghistory": return AnyView(TrainingHistoryView())
+        case "body": return AnyView(BodyView())
+        case "bodysite": return AnyView(BodySiteDemoHost())
+        case "strengthsession": return AnyView(StrengthSessionDemoHost())
+        case "energyplan": return AnyView(EnergyPlanView())
         case "insights": return AnyView(InsightsView())
         case "explore":  return AnyView(MetricExplorerView())
+        // One metric's detail page on its own: "metric-<key>", e.g. metric-sleep_total_min. The explorer
+        // reaches that page by a push, which this harness has no shell for, so the readings table and the
+        // correlation list were the one part of the explorer no screenshot could reach.
+        case let route where route.hasPrefix("metric-"):
+            let key = String(route.dropFirst("metric-".count))
+            guard let metric = MetricCatalog.all.first(where: { $0.key.lowercased() == key }) else { return nil }
+            return AnyView(NavigationStack { MetricDetailView(metric: metric) })
         case "compare":  return AnyView(CompareView())
         case "settings": return AnyView(SettingsView())
+        // The new design's Settings overview, Strap page and data sources, which sit in a sheet over Today.
+        case "forgesettings": return AnyView(NavigationStack { ForgeSettingsView { EmptyView() } })
+        case "forgestrap": return AnyView(NavigationStack { ForgeStrapSettingsView { EmptyView() } })
+        case "forgesources": return AnyView(NavigationStack { ForgeDevicesSourcesView() })
+        case "project": return AnyView(NavigationStack { ProjectHubView() })
+        // Analysis migration required: no. This DEBUG-only route only makes the existing filtered
+        // Training settings state directly screenshot-able; it changes no stored data or analysis.
+        case "trainingsettings": return AnyView(SettingsView(initialPage: .training))
+        // One screenshot route per Settings page: "settings-<page rawValue>", e.g. settings-calculations.
+        // Routed through `SettingsPageDestination` like every other entry point.
+        case let route where route.hasPrefix("settings-"):
+            // The route arrives lowercased, the raw values are camelCase.
+            let name = String(route.dropFirst("settings-".count))
+            guard let page = SettingsPage.allCases.first(where: { $0.rawValue.lowercased() == name }) else { return nil }
+            return AnyView(SettingsPageDestination(page: page))
+        case "moreanalysis": return AnyView(MoreCategoryView(category: .analysis))
+        case "morehealth": return AnyView(MoreCategoryView(category: .healthBody))
+        case "moretools": return AnyView(MoreCategoryView(category: .tools))
         case "chargebreakdown": return AnyView(ChargeBreakdownDemoHost())
         case "devices":  return AnyView(DevicesView())
         case "devicescatalog": return AnyView(DeviceCardCatalog())
@@ -649,6 +1095,8 @@ enum DemoScreens {
         // + self-service pairing guidance, screenshot-able WITHOUT reproducing the bond refusal on real
         // hardware.
         case "bondrefused": return AnyView(BondRefusedDemoScreen())
+        // The four card kinds side by side, so the quiet edges and the tinted state rim can be captured.
+        case "cardkinds": return AnyView(CardKindsDemoScreen())
         default:         return nil
         }
     }
@@ -657,6 +1105,29 @@ enum DemoScreens {
 #endif
 
 #if DEBUG
+/// DEBUG-only host so `--demo-screen startworkout` can render the one start screen.
+private struct DemoStartWorkoutHost: View {
+    @EnvironmentObject private var session: ActiveSessionController
+    var body: some View { StartWorkoutSheet(session: session) }
+}
+
+/// DEBUG-only host so `--demo-screen forgetoday` can render the new design's Today with the app's own
+/// model and coach, which it takes as parameters rather than from the environment.
+private struct DemoForgeTodayHost: View {
+    @EnvironmentObject private var model: AppModel
+    var body: some View {
+        ForgeTodayView(coach: model.coach, model: model, onProfile: {}, onLog: {}, onWorkout: {},
+                       onCoach: {}, onSleep: {}, onCoachSettings: {}, onAsk: { _ in })
+    }
+}
+
+/// DEBUG-only host so `--demo-screen library` can render the exercise library.
+private struct DemoExerciseLibraryHost: View {
+    var body: some View {
+        NavigationStack { TrainingExerciseLibraryView(exercises: TrainingStarterCatalog.exercises) }
+    }
+}
+
 /// DEBUG-only host so `--demo-screen addwizard` can render the multi-step Add-a-device wizard.
 /// A SwiftUI View body is main-actor, so it can pull the injected LiveState and hand it to the
 /// wizard's `init(live:)` (the nonisolated DemoScreens switch can't construct a LiveState itself).
@@ -674,6 +1145,73 @@ private struct OuraOnboardingDemoHost: View {
     var body: some View {
         AddDeviceWizard(live: live, onClose: {}, startAt: (.oura, .prep))
     }
+}
 
+/// DEBUG-only host for the same-site circumference history the Body overview links to.
+private struct BodySiteDemoHost: View {
+    @EnvironmentObject private var repo: Repository
+    @StateObject private var model = BodyModel()
+
+    var body: some View {
+        NavigationStack {
+            if model.loaded {
+                BodySiteDetailView(siteKey: "biceps_l", model: model)
+            } else {
+                ProgressView()
+            }
+        }
+        .task { await model.load(repo: repo) }
+    }
+}
+
+/// DEBUG-only host for the complete latest seeded strength session, including its Session RPE card.
+private struct StrengthSessionDemoHost: View {
+    @EnvironmentObject private var repo: Repository
+    @StateObject private var model = StrengthModel()
+
+    var body: some View {
+        Group {
+            if let summary = model.summaries.first,
+               let breakdown = model.breakdown(for: summary.workoutId) {
+                StrengthSessionDetailView(
+                    breakdown: breakdown,
+                    matchedRow: model.matchedRow(for: breakdown.summary),
+                    source: model.source(for: breakdown.workoutId))
+            } else {
+                ProgressView()
+            }
+        }
+        .task { await model.load(repo: repo) }
+    }
+}
+#endif
+
+#if DEBUG
+/// DEBUG-only: one card of each kind on a plain page, for `--demo-screen cardkinds`.
+struct CardKindsDemoScreen: View {
+    var body: some View {
+        ScreenScaffold(title: "Card kinds", subtitle: "Navigation, data, hero and state.") {
+            NoopCard(kind: .navigation) {
+                label("Navigation card")
+            }
+            NoopCard(kind: .data) {
+                label("Data card")
+            }
+            NoopCard(kind: .hero) {
+                label("Hero card")
+            }
+            NoopCard(tint: StrandPalette.statusWarning, kind: .state) {
+                label("State card, warning")
+            }
+            NoopCard(tint: StrandPalette.statusCritical, kind: .state) {
+                label("State card, critical")
+            }
+        }
+    }
+
+    /// Developer-only copy, kept out of the catalog on purpose.
+    private func label(_ text: String) -> some View {
+        Text(verbatim: text).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+    }
 }
 #endif

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">使用手机闹钟</string>
+    <string name="phone_alarm_follow_help">手机的下一个闹钟响起时，手环会振动，因此只需设置一个闹钟。如果手机上没有闹钟，手环不会振动。</string>
+    <string name="phone_alarm_follow_next">下次振动：%1$s，来自手机闹钟。</string>
+    <string name="phone_alarm_follow_none">手机上没有设置闹钟，因此手环不会振动。</string>
+</resources>

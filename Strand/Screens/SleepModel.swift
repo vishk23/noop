@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import StrandDesign
 import StrandAnalytics
+import StrandCore
 import WhoopStore
 
 // MARK: - Shared sleep model
@@ -13,7 +14,7 @@ import WhoopStore
 // the fields below; only the DATA-BUILDING moved here. Behaviour is byte-identical to the previous
 // `SleepView.buildModel()` — see that call site's history for the per-line rationale.
 
-struct Stages {
+struct Stages: Sendable {
     var awake: Double
     var light: Double
     var deep: Double
@@ -24,7 +25,56 @@ struct Stages {
     var asleep: Double { light + deep + rem }
 }
 
-struct Night {
+extension Stages {
+    /// The core's stage minutes (`SleepNight.Minutes`) as the Sleep tab's value type.
+    init(_ m: SleepNight.Minutes) { self.init(awake: m.awake, light: m.light, deep: m.deep, rem: m.rem) }
+
+    /// One stage's share of the night in whole percent, through the ONE apportionment every stage readout
+    /// reads (`StagePercentages.wholePercentages`, largest remainder, so the four shares sum to 100).
+    ///
+    /// Rounding each share on its own instead let two cards on one screen state different numbers for the
+    /// same stage of the same night — Light 54 % in the breakdown and 53 % in "Stages vs typical".
+    /// (Refs ryanbr/noop#2927)
+    func sharePercent(_ stage: SleepStage) -> Int {
+        guard let p = StagePercentages.wholePercentages([awake, light, deep, rem]) else { return 0 }
+        switch stage {
+        case .awake: return p[0]
+        case .light: return p[1]
+        case .deep:  return p[2]
+        case .rem:   return p[3]
+        }
+    }
+}
+
+extension SleepInterval {
+    /// One of the core's stage stretches; nil for a stage name the tab does not draw.
+    init?(_ iv: SleepNight.Interval) {
+        guard let stage = SleepStage(rawValue: iv.stage) else { return nil }
+        self.init(stage: stage, start: iv.start, end: iv.end)
+    }
+}
+
+struct Night: Sendable {
+    struct Prepared: Sendable {
+        let editGroup: [CachedSleepSession]
+        let editTarget: CachedSleepSession?
+        let mainGroupStarts: Set<Int>
+        let intervals: [SleepInterval]
+    }
+    var prepared: Prepared? = nil
+
+    /// Cache selector/JSON work before this value crosses to a rendering view.
+    func preparingForDisplay() -> Night {
+        var result = self
+        let full = SleepView.mainNightGroup(sourceBlocks, habitualMidsleepSec: habitualMidsleepSec)
+        let onset = SleepModel.nightOnsetTs(full)
+        let edits = full.filter { $0.effectiveStartTs >= onset }
+        result.prepared = Prepared(editGroup: edits,
+            editTarget: SleepView.mainNightSession(edits, habitualMidsleepSec: habitualMidsleepSec),
+            mainGroupStarts: Set(full.map(\.startTs)), intervals: intervals)
+        return result
+    }
+
     let session: CachedSleepSession
     let stages: Stages
     /// The REAL per-segment timeline for on-device computed nights (nil for imported nights,
@@ -54,7 +104,18 @@ struct Night {
     /// `applySleepEdit` matches. nil when there's no underlying block (a synthetic stub) — the edit
     /// affordance is then hidden. (#318, #518, #547)
     var editTarget: CachedSleepSession? {
-        SleepView.mainNightSession(sourceBlocks, habitualMidsleepSec: habitualMidsleepSec)
+        if let prepared { return prepared.editTarget }
+        return SleepView.mainNightSession(editGroup, habitualMidsleepSec: habitualMidsleepSec)
+    }
+
+    /// The exact stored fragments represented by the hero's visible bed/wake window. The main-night
+    /// selector first bridges the group; the onset-stub rule then removes any leading fragment the hero
+    /// deliberately does not show. Editing this group therefore changes the same object the user sees.
+    var editGroup: [CachedSleepSession] {
+        if let prepared { return prepared.editGroup }
+        let full = SleepView.mainNightGroup(sourceBlocks, habitualMidsleepSec: habitualMidsleepSec)
+        let onset = SleepModel.nightOnsetTs(full)
+        return full.filter { $0.effectiveStartTs >= onset }
     }
 
     /// The `startTs` of every block in the day's bridged MAIN-night GROUP (the winning block plus the
@@ -62,11 +123,26 @@ struct Night {
     /// group are naps. Without this the tab treated every block except the single winner as a nap and a
     /// biphasic night rendered as phantom naps. (#555)
     var mainGroupStarts: Set<Int> {
-        Set(SleepView.mainNightGroup(sourceBlocks, habitualMidsleepSec: habitualMidsleepSec).map { $0.startTs })
+        if let prepared { return prepared.mainGroupStarts }
+        return Set(SleepView.mainNightGroup(sourceBlocks, habitualMidsleepSec: habitualMidsleepSec).map { $0.startTs })
     }
 
     /// Total time in bed in minutes (from reconstructed stages).
     var timeInBed: Double { stages.total }
+
+    /// This night's efficiency in percent, or nil when it has none: the ONE place the Sleep screens
+    /// resolve the figure, so the stage breakdown, the hero line and the Night-detail tile cannot state
+    /// different numbers for the same night (#2930). The stage minutes already carry the wake gap between
+    /// bridged fragments (`SleepNight.main`), so this equals what the day row stores.
+    var efficiencyPct: Double? {
+        NightSummaryFacts.efficiencyPct(asleepMin: stages.asleep, inBedMin: timeInBed,
+                                        stored: session.efficiency)
+    }
+
+    /// Where every chart of the night starts, in the seconds its `intervals` are counted in: the onset. The heart
+    /// rate and the clock under the lanes count from there, so the lanes must too; they used to start at the first
+    /// stage, which comes later when the wearer moved the bedtime back. Android counts from the onset as well.
+    static let chartOrigin: TimeInterval = 0
 
     /// The wall-clock start of the night (for the Hypnogram's clock labels).
     var onsetDate: Date { Date(timeIntervalSince1970: TimeInterval(session.effectiveStartTs)) }
@@ -75,6 +151,7 @@ struct Night {
     /// On-device computed nights use their REAL timeline; imported nights are reconstructed
     /// from durations only (the export has no per-epoch timeline).
     var intervals: [SleepInterval] {
+        if let prepared { return prepared.intervals }
         if let real = realSegments, real.count >= 2 { return real }
         var t: TimeInterval = 0
         var out: [SleepInterval] = []
@@ -147,7 +224,7 @@ struct Night {
 /// Memoized result of every expensive SleepView derivation. Built once per data change in
 /// `SleepModel.build(_:)` and read by the subviews, so full passes over the day rows / sleep sessions
 /// and the Night.intervals reconstruction no longer run on every render.
-struct SleepModel {
+struct SleepModel: Sendable {
     /// (latest, latestDay, typical mean, full history) per metric — mirrors SleepView's per-tile series.
     /// `latestDay` is the yyyy-MM-dd the `latest` value was carried from (nil when there is no latest
     /// value, or when the latest value IS today's). #1946: a carried prior-day value is stamped with its
@@ -178,14 +255,17 @@ struct SleepModel {
         return f
     }()
 
+    /// UTC, the zone `dayKeyParser` reads the key in: midnight UTC is still the day before in every zone west
+    /// of it.
     private static let shortDayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = AppLanguage.activeLocale
+        f.timeZone = TimeZone(identifier: "UTC")
         f.setLocalizedDateFormatFromTemplate("dMMM")
         return f
     }()
 
-    let night: Night
+    var night: Night
     /// Stage intervals for the hypnogram — computed once (Night.intervals is a computed
     /// property; it was previously re-derived on each access during render).
     let intervals: [SleepInterval]
@@ -217,12 +297,16 @@ struct SleepModel {
     /// Recency-weighted sleep-debt estimate across the latest 14 usable nights, with
     /// raw per-night deltas for context. Computed once per data change.
     let sleepDebtLedger: SleepDebtLedger
+
+    /// Asleep minutes outside each day's main night (`napSleepMinutesByDay`), the credit the ledger counted. Kept
+    /// so the sleep-debt page opens on the same map without decoding every day again.
+    let napSleepMinByDay: [String: Double]
 }
 
 /// Explicit inputs for `SleepModel.build(_:)` — a snapshot of the repository state the builder reads.
 /// The Sleep tab fills these from its `Repository` + loaded session/motion state; another host can
 /// supply the same fields to get a byte-identical model.
-struct SleepModelInputs {
+struct SleepModelInputs: Sendable {
     /// The cached per-day metric rows (`Repository.days`).
     let days: [DailyMetric]
     /// One-per-night sessions (`Repository.sleeps`) — the `navSessions` fallback and the
@@ -237,6 +321,8 @@ struct SleepModelInputs {
     let habitualMidsleepSec: Int?
     /// Per-epoch motion keyed by detected block start (`SleepView.motionByStart`).
     let motionByStart: [Int: [Double]]
+    /// The stored traits each night's Rest was scored with (`Repository.restTraits`, AI-34).
+    let restTraits: RestTraitLookup
 }
 
 // MARK: - Pure derivation pipeline
@@ -253,28 +339,14 @@ extension SleepModel {
     /// dashboard's per-night merge), newest day first, blocks within a day oldest→newest. Each day
     /// is ONE ◀/▶ stop. Mirrors the former `SleepView.navDays`. (#170)
     static func navDays(navSessions: [CachedSleepSession]) -> [[CachedSleepSession]] {
-        let cal = Calendar.current
-        func endDay(_ s: CachedSleepSession) -> Date {
-            cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(s.endTs)))
-        }
-        let groups = Dictionary(grouping: navSessions, by: endDay)
-        return groups.keys.sorted(by: >).map { key in
-            (groups[key] ?? []).sorted { $0.effectiveStartTs < $1.effectiveStartTs }
-        }
+        SleepNight.days(navSessions)
     }
 
     /// The night's DISPLAYED onset (bedtime): the first fragment that is NOT a spurious leading
     /// pre-onset awake stub, falling back to the earliest onset when the whole group is stub-like.
     /// Mirrors the former `SleepView.nightOnsetTs`. (#736, #259)
     static func nightOnsetTs(_ group: [CachedSleepSession]) -> Int {
-        guard let first = group.first else { return 0 }
-        let refAsleepMin = group.map {
-            SleepView.decodedAsleepMinutes($0.stagesJSON, effectiveStartTs: $0.effectiveStartTs)
-        }.max() ?? 0
-        for frag in group {
-            if !isPreOnsetAwakeStub(frag, refAsleepMin: refAsleepMin) { return frag.effectiveStartTs }
-        }
-        return first.effectiveStartTs
+        SleepNight.onsetTs(group)
     }
 
     /// Fragment-level spurious-stub test, decoding the fragment's span + asleep minutes and delegating
@@ -286,46 +358,47 @@ extension SleepModel {
         return SleepView.isPreOnsetAwakeStub(spanMin: spanMin, asleepMin: asleepMin, refAsleepMin: refAsleepMin)
     }
 
+    /// A fragment's persisted motion, trimmed to the window the night now shows.
+    ///
+    /// `motionJSON` is gridded from the DETECTED start at the time of staging, and a sleep edit keeps it
+    /// as-is while moving `effectiveStartTs` / `endTs`. Appended untrimmed, a later onset or an earlier wake
+    /// left the trace wider than the stage timeline above it, so restless bursts drew under the wrong
+    /// stages. Drops the epochs before the corrected onset and after the corrected wake. An onset moved
+    /// EARLIER is left unpadded: there is no motion for that time, and zeros would draw a still sleeper.
+    nonisolated static func alignedMotion(_ epochs: [Double], detectedStartTs: Int, effectiveStartTs: Int,
+                                          endTs: Int) -> [Double] {
+        let epochS = Int(SleepStager.epochS)
+        let lead = max(0, effectiveStartTs - detectedStartTs) / epochS
+        guard lead < epochs.count, endTs > effectiveStartTs else { return [] }
+        let span = Int((Double(endTs - max(effectiveStartTs, detectedStartTs)) / Double(epochS)).rounded(.up))
+        return Array(epochs[lead ..< min(epochs.count, lead + span)])
+    }
+
     /// Build the hero `Night` for a day around its MAIN-night GROUP, bridged the way
     /// `AnalyticsEngine.analyzeDay` bridges it. Mirrors the former `SleepView.mergeDay`. Returns nil
     /// if the group decodes to no usable stages. (#170, #318, #518, #555, #561, #736, #364, #407)
     static func mergeDay(_ sessions: [CachedSleepSession],
                          habitualMidsleepSec: Int?,
                          motionByStart: [Int: [Double]]) -> Night? {
-        let fullGroup = SleepView.mainNightGroup(sessions, habitualMidsleepSec: habitualMidsleepSec)
-        guard let last = fullGroup.last else { return nil }
-        let onset = nightOnsetTs(fullGroup), wake = last.endTs
-        let group = fullGroup.drop { $0.effectiveStartTs < onset }
-        var stages = Stages(awake: 0, light: 0, deep: 0, rem: 0)
-        var segs: [SleepInterval] = []
+        // Onset, wake, stage minutes and the timeline come from the core (`SleepNight.main`), so the Android
+        // Sleep screen merges the same night; only the motion trace is laid here.
+        guard let main = SleepNight.main(sessions, offsetSec: SleepView.tzOffsetSec,
+                                         habitualMidsleepSec: habitualMidsleepSec) else { return nil }
         var motion: [Double] = []
-        for frag in group {
-            if let seg = SleepView.decodeSegments(frag.stagesJSON, sessionStart: frag.effectiveStartTs), seg.stages.total > 0 {
-                stages.awake += seg.stages.awake; stages.light += seg.stages.light
-                stages.deep  += seg.stages.deep;  stages.rem   += seg.stages.rem
-                let shift = TimeInterval(frag.effectiveStartTs - onset)
-                for iv in seg.intervals {
-                    segs.append(SleepInterval(stage: iv.stage, start: iv.start + shift, end: iv.end + shift))
-                }
-            } else if let st = SleepView.decodeStages(frag.stagesJSON), st.total > 0 {
-                stages.awake += st.awake; stages.light += st.light
-                stages.deep  += st.deep;  stages.rem   += st.rem
+        for frag in main.shown {
+            if let m = motionByStart[frag.startTs] {
+                motion.append(contentsOf: alignedMotion(m, detectedStartTs: frag.startTs,
+                                                        effectiveStartTs: frag.effectiveStartTs, endTs: frag.endTs))
             }
-            if let m = motionByStart[frag.startTs] { motion.append(contentsOf: m) }
         }
-        let orderedFrags = Array(group)
-        for (prev, next) in zip(orderedFrags, orderedFrags.dropFirst()) {
-            let gapStart = prev.endTs, gapEnd = next.effectiveStartTs
-            guard gapEnd > gapStart else { continue }
-            segs.append(SleepInterval(stage: .awake,
-                                      start: TimeInterval(gapStart - onset),
-                                      end: TimeInterval(gapEnd - onset)))
-        }
-        guard stages.asleep > 0 else { return nil }
-        let eff = stages.total > 0 ? stages.asleep / stages.total : nil
-        let synth = CachedSleepSession(startTs: onset, endTs: wake, efficiency: eff,
+        let stages = Stages(main.minutes)
+        // The night's own efficiency, through the core's one resolver (#2930): the stage sums already carry
+        // the inter-fragment wake gap, so this is the figure the day row stores for the same night.
+        let eff = main.efficiency
+        let synth = CachedSleepSession(startTs: main.onset, endTs: main.wake, efficiency: eff,
                                        restingHr: nil, avgHrv: nil, stagesJSON: nil)
-        let realSegs = segs.count >= 2 ? segs.sorted { $0.start < $1.start } : nil
+        let segs = main.intervals.compactMap(SleepInterval.init)
+        let realSegs = segs.count >= 2 ? segs : nil
         return Night(session: synth, stages: stages, realSegments: realSegs, sourceBlocks: sessions,
                      motionEpochs: motion, habitualMidsleepSec: habitualMidsleepSec)
     }
@@ -367,25 +440,29 @@ extension SleepModel {
         mean(days.compactMap { $0[keyPath: key] }.filter { $0 > 0 })
     }
 
-    /// The personal sleep need (minutes): mean asleep, but never below a 7.5h floor so
-    /// debt/performance read sensibly even for a chronically short sleeper.
-    static func sleepNeedMin(days: [DailyMetric]) -> Double {
-        Swift.max(450, typicalTotalMin(days: days) ?? 450)   // 450 min = 7.5h
-    }
-
     /// The NORMATIVE per-user sleep need (minutes) the DEBT surfaces measure against — the
     /// population-anchored, age-floored, upper-quartile `personalizedNeedHours`, the SAME estimator
     /// Rest/Intelligence score against. Deliberately NOT the descriptive `sleepNeedMin` (mean total
     /// sleep): the mean drifts DOWN toward a chronic under-sleeper's own deficit and quietly erases
     /// their debt, whereas the upper-quartile floored at the ~8 h adult target only adjusts UP for
     /// genuine long sleepers. Age isn't plumbed to this screen (age: nil → adult target); wiring it
-    /// would only raise it for under-18s. One need across every debt surface, agreeing with the engine.
-    /// (#242; need-unification from #464 by @vishk23. The descriptive `sleepNeedMin` still drives the
-    /// non-debt "hours vs needed" performance tile.)
-    static func debtNeedMin(days: [DailyMetric]) -> Double {
-        AnalyticsEngine.Rest.personalizedNeedHours(
-            nightlyHours: days.compactMap { $0.totalSleepMin.map { $0 / 60.0 } },
-            age: nil) * 60.0
+    /// would only raise it for under-18s. One need across every surface that shows one, agreeing with the
+    /// engine: the debt ledger, "hours vs needed", the night's breakdown, the Sleep tab and the weekly
+    /// report all read it, so no two cards name different needs for the same night. (#242;
+    /// need-unification from #464 by @vishk23.)
+    ///
+    /// AI-34: the need is the one the daily pass scored the night's Rest with and stored beside it
+    /// (`RestTraitLookup`): learned from the nights BEFORE that night, with the wearer's age. Before AI-34
+    /// this screen re-derived it from whatever days it had loaded, without the age, so it could name a
+    /// different need than the Rest score beside it was computed with.
+    static func needMin(forDay day: String, restTraits: RestTraitLookup) -> Double {
+        restTraits.needMin(forDay: day)
+    }
+
+    /// The need tonight is measured against: the newest loaded night's (the debt ledger, the Sleep tab's
+    /// headline). The cold-start population need when nothing is loaded.
+    static func currentNeedMin(days: [DailyMetric], restTraits: RestTraitLookup) -> Double {
+        restTraits.currentNeedMin(days: days.map(\.day))
     }
 
     // MARK: Per-tile series (latest, typical mean, sparkline history)
@@ -419,12 +496,17 @@ extension SleepModel {
 
     /// Sleep performance %: the imported WHOOP figure when the export carried one for that day;
     /// else the REAL resolved Rest composite for that day. (#614 follow-up)
-    static func performanceSeries(days: [DailyMetric], importedSleep: [String: ImportedSleepFigures]) -> Metric {
-        let imported = importedSleep
-        return metric(days: days) { d in
-            if let p = imported[d.day]?.performancePct { return p }   // export-verbatim
-            return AnalyticsEngine.Rest.composite(daily: d)            // real resolved Rest composite
-        }
+    static func performanceSeries(days: [DailyMetric], importedSleep: [String: ImportedSleepFigures],
+                                  restTraits: RestTraitLookup) -> Metric {
+        metric(days: days) { performanceValue($0, importedSleep: importedSleep, restTraits: restTraits) }
+    }
+
+    /// One day's Rest, as `performanceSeries` reads it, for a chart that names each day.
+    static func performanceValue(_ d: DailyMetric, importedSleep: [String: ImportedSleepFigures],
+                                 restTraits: RestTraitLookup) -> Double? {
+        if let p = importedSleep[d.day]?.performancePct { return p }   // export-verbatim
+        // The real resolved Rest composite, with the night's own stored traits (AI-34).
+        return AnalyticsEngine.Rest.composite(daily: d, inputs: restTraits.inputs(forDay: d.day))
     }
 
     static func efficiencySeries(days: [DailyMetric]) -> Metric {
@@ -466,14 +548,14 @@ extension SleepModel {
         return (scores.last, nil, mean(scores), scores)
     }
 
-    /// Hours vs needed % = asleep / need. The imported sleep_need_min wins per day; else the
-    /// APPROXIMATE personal-mean need.
-    static func hoursVsNeededSeries(days: [DailyMetric], importedSleep: [String: ImportedSleepFigures]) -> Metric {
+    /// Hours vs needed % = asleep / need. The imported sleep_need_min wins per day; else the night's own
+    /// stored need (AI-34), the one its Rest score was computed with.
+    static func hoursVsNeededSeries(days: [DailyMetric], importedSleep: [String: ImportedSleepFigures],
+                                    restTraits: RestTraitLookup) -> Metric {
         let imported = importedSleep
-        let fallbackNeed = sleepNeedMin(days: days)
         return metric(days: days) { d in
             guard let asleep = d.totalSleepMin, asleep > 0 else { return nil }
-            let need = imported[d.day]?.needMin ?? fallbackNeed
+            let need = imported[d.day]?.needMin ?? needMin(forDay: d.day, restTraits: restTraits)
             guard need > 0 else { return nil }
             return asleep / need * 100
         }
@@ -495,8 +577,8 @@ extension SleepModel {
     /// Sleep debt (minutes): imported `sleep_debt_min` remains export-verbatim. Otherwise use
     /// the same recency-weighted ledger as the card, including nap credit and its 14-night window.
     static func sleepDebtSeries(days: [DailyMetric], importedSleep: [String: ImportedSleepFigures],
-                                napSleepMinByDay: [String: Double]) -> Metric {
-        let need = debtNeedMin(days: days)   // #242: normative need, not the self-referential mean
+                                napSleepMinByDay: [String: Double], restTraits: RestTraitLookup) -> Metric {
+        let need = currentNeedMin(days: days, restTraits: restTraits)   // #242 normative need, AI-34 stored
         let credited = days.map { d in
             (day: d.day, totalSleepMin: SleepDebt.creditedSleepMin(
                 mainSleepMin: d.totalSleepMin,
@@ -524,14 +606,15 @@ extension SleepModel {
     /// The 14-night recency-weighted estimate from cached daily metrics. It measures against the
     /// normative `debtNeedMin` (the engine's `personalizedNeedHours`) — the SAME need and recurrence
     /// the local "Sleep Debt" tile uses — and credits actual asleep minutes from separate naps. (#242)
-    static func debtLedger(days: [DailyMetric], napSleepMinByDay: [String: Double]) -> SleepDebtLedger {
+    static func debtLedger(days: [DailyMetric], napSleepMinByDay: [String: Double],
+                           restTraits: RestTraitLookup) -> SleepDebtLedger {
         SleepDebt.ledger(
             series: days.map { day in
                 (day: day.day, totalSleepMin: SleepDebt.creditedSleepMin(
                     mainSleepMin: day.totalSleepMin,
                     napSleepMin: napSleepMinByDay[day.day] ?? 0))
             },
-            needHours: debtNeedMin(days: days) / 60.0)
+            needHours: currentNeedMin(days: days, restTraits: restTraits) / 60.0)
     }
 
     // MARK: - Build
@@ -548,7 +631,7 @@ extension SleepModel {
         // #940: ONE un-mergeable newest day must not blank the whole tab. Degrade to the SAME honest
         // stage-less stub the ◀/▶ browse shows, keeping the edit/delete affordances reachable. nil
         // only when there is genuinely no day to show.
-        let night: Night
+        var night: Night
         let isStub: Bool
         if let merged = decodedNight(at: 0, navDays: dayGroups,
                                      habitualMidsleepSec: habitual, motionByStart: inputs.motionByStart) {
@@ -571,18 +654,23 @@ extension SleepModel {
             intervals: night.intervals,
             isPersistedHypnogram: (night.realSegments?.count ?? 0) >= 2,
             isStubNight: isStub,
-            performance: performanceSeries(days: inputs.days, importedSleep: inputs.importedSleep),
+            performance: performanceSeries(days: inputs.days, importedSleep: inputs.importedSleep,
+                                           restTraits: inputs.restTraits),
             efficiency: efficiencySeries(days: inputs.days),
             consistency: consistencySeries(days: inputs.days, sleeps: inputs.sleeps, importedSleep: inputs.importedSleep),
-            hoursVsNeeded: hoursVsNeededSeries(days: inputs.days, importedSleep: inputs.importedSleep),
+            hoursVsNeeded: hoursVsNeededSeries(days: inputs.days, importedSleep: inputs.importedSleep,
+                                               restTraits: inputs.restTraits),
             restorative: restorativeSeries(days: inputs.days),
             respiratory: respiratorySeries(days: inputs.days),
-            sleepDebt: sleepDebtSeries(days: inputs.days, importedSleep: inputs.importedSleep, napSleepMinByDay: napSleepMinByDay),
+            sleepDebt: sleepDebtSeries(days: inputs.days, importedSleep: inputs.importedSleep,
+                                       napSleepMinByDay: napSleepMinByDay, restTraits: inputs.restTraits),
             typicalTotalMin: typicalTotalMin(days: inputs.days),
             typicalDeepMin: typicalStageMin(days: inputs.days, \.deepMin),
             typicalRemMin: typicalStageMin(days: inputs.days, \.remMin),
             typicalLightMin: typicalStageMin(days: inputs.days, \.lightMin),
             trendPoints: durationTrendPoints(days: inputs.days),
-            sleepDebtLedger: debtLedger(days: inputs.days, napSleepMinByDay: napSleepMinByDay))
+            sleepDebtLedger: debtLedger(days: inputs.days, napSleepMinByDay: napSleepMinByDay,
+                                        restTraits: inputs.restTraits),
+            napSleepMinByDay: napSleepMinByDay)
     }
 }

@@ -28,14 +28,26 @@ public enum BackupSettings {
     /// as a number, nested objects) is dropped rather than guessed at.
     public enum Kind: Sendable {
         case int, double, string
+        /// A switch, written as a JSON `true`/`false`. Only a real JSON boolean decodes: a number is never
+        /// read as a switch, the mirror of `true` never becoming age 1 for the numeric kinds.
+        case bool
     }
 
     /// THE whitelist — the only keys `settings.json` may carry, keyed by their CANONICAL
     /// (platform-neutral) names. Mirrored exactly by Android's `BackupSettingsCodec.WHITELIST`.
     ///
     /// Profile: the body metrics that power HR zones / calories / recovery baselines, plus the manual
-    /// HR-max override (`profile.hrMax`, 0 = auto/Tanaka). Display: the body and exercise-distance
-    /// systems, separate temperature override ("" = follow body), and Effort axis (#268). Deliberately EXCLUDED:
+    /// HR-max override (`profile.hrMax`, 0 = auto/Tanaka) and the user's own HR zone BANDS
+    /// (`profile.zoneMode` + the two bound sets, absent/"auto" = the conventional 50/60/70/80/90). The
+    /// bands qualify on the same grounds as HR-max: hand-set by the user, about the person rather than
+    /// the device, and painful to reconstruct from memory after a restore. Their wire form is
+    /// deliberately locale-independent (see `HRZoneEdges`), because a backup written on one device is
+    /// restored on another. Both bound sets travel even though only one is live, for the same reason
+    /// the app keeps both: a restore should return the wearer to exactly where they were, including the
+    /// mode they were not using at the time.
+    /// Display: the body and the exercise-distance system (split
+    /// upstream so a lifter can weigh in kg and still run in miles), the separate temperature override
+    /// ("" = follow body), and the Effort axis (#268). Deliberately EXCLUDED:
     /// step calibration (per-strap, not per-person), the avatar blob (bulky, and not "settings"),
     /// steps-engine fitted outputs (derived), and every noop.* toggle that is device- or
     /// install-specific — INCLUDING the Today/Sleep section order, Key-Metrics and dashboard-card
@@ -53,13 +65,27 @@ public enum BackupSettings {
         "profile.heightCm": .double,
         "profile.waistCm": .double,
         "profile.hrMax": .int,
+        "profile.zoneMode": .string,
+        "profile.zonePercentEdges": .string,
+        "profile.zoneBpmEdges": .string,
+        // Upstream ryanbr/noop stores its (bpm-only) custom zones under this one key. This fork's
+        // zones are richer and live in the three keys above, but the key stays whitelisted so a
+        // backup written by upstream — or by a user migrating from it — still carries its bands
+        // across; `ProfileStore` imports it when this fork's own keys are absent. Keys are additive
+        // and never repurposed, which is exactly the case this rule exists for.
         "profile.hrZoneThresholds": .string,
         "units.system": .string,
         "units.distance": .string,
         "units.temperature": .string,
+        "training.weightUnit": .string,
         "effort.scale": .string,
         "dayCycle.mode": .string,
+        "sleep.stagerMethod": .string,
+        "sleep.stagingRecipe": .string,
         "today.hostedCards": .string,
+        // User-authored workout templates and their selected plan; active capture stays in SQLite.
+        "workout.guidance.plan": .string,
+        "workout.guidance.templates": .string,
         // #1361: the user's own custom journal BEHAVIOURS (newline-joined names). Deliberately NOT in
         // `appleDefaultsKey` below — it isn't a flat UserDefaults key (customs are derived from the
         // catalog items blob), so the app layer (`DataBackup`) bridges this one on export and restore.
@@ -67,6 +93,88 @@ public enum BackupSettings {
         // SCOPE: NAMES only — the wire carries no kind/group, so a numeric custom behaviour restores as a
         // plain .bool toggle (identical on both platforms; historical entries keep their DB numericValue).
         "journal.customBehaviors": .string,
+        // The dated basal-formula log, as JSON (the wire carries scalars only, no objects). Without it a
+        // restore silently reverts to Harris-Benedict and the energy curve steps a second time with
+        // nobody having changed anything — the wearer would be looking at a bug that is really a lost
+        // setting. Append-only data, so a restore can only ever bring back what was already true.
+        "energy.bmrFormulaLog": .string,
+        // A measured resting rate (2026-11-27), as JSON: its value, day and ratio to Mifflin–St Jeor. Lost in
+        // a restore, the "measured" formula would fall back to Mifflin–St Jeor and every day would step.
+        "energy.measuredBMR": .string,
+        // The scale's correction of the strap's burn (2026-11-27), as JSON: its state, factor and day of agreement.
+        "energy.scaleCorrection": .string,
+        // A VO₂max the wearer entered (a lab test, another device), the day it was entered and the
+        // weight it was per kilogram of. The energy model scales confirmed workouts to it for 183 days;
+        // lost in a restore, the day totals would silently fall back to an estimate. Plus the activity
+        // category override for that estimate (0 = measured from the strap).
+        "profile.vo2maxManual": .double,
+        "profile.vo2maxManualDay": .string,
+        "profile.vo2maxManualWeightKg": .double,
+        "profile.activityLevelOverride": .int,
+        // The goals system (long-term, weekly and monthly goals, daily goals, counting corrections,
+        // frozen period results and goal preferences) as one JSON string. Like `journal.customBehaviors`
+        // it is deliberately NOT in `appleDefaultsKey`: the goal state lives in several UserDefaults
+        // blobs, so the app layer (`GoalBackupBundle`) packs and unpacks it. Apple-only fork state with no
+        // Android twin; a reader that does not know the key ignores it, so older builds restore cleanly.
+        "goals.bundle": .string,
+        // The diet plan (its JSON, as both platforms store it under `food.plan`) and the Food page's own goal:
+        // a fixed calorie goal (0 follows the energy plan) and its split. Lost in a restore, the Food page fell
+        // back to the energy plan's figures and the plan the wearer built was gone (found 2026-11-28).
+        "food.plan": .string,
+        // The fixed calorie goal lives in the core's database since v123 (`CalorieGoal`); this key is its echo, kept
+        // so a backup still restores into an older app, and handed to the core once when the database holds no goal.
+        "food.goal.kcal": .double,
+        "food.goal.proteinPercent": .double,
+        "food.goal.carbsPercent": .double,
+        "food.goal.fatPercent": .double,
+        // #1846: Android has carried it since then; the iPhone stores it under the same key.
+        "units.skinTempDisplay": .string,
+        // Training plan phase 3 (2026-11-30): how many training notifications the wearer chose ("essentials",
+        // "normal", "stayOnIt"), whether quiet hours follow the sleep window ("sleep") or their own times
+        // ("custom"), and the cycle context that switches every phase reading off ("hormonal", "menopause",
+        // "irregular"; "" for none). Strings on both platforms, under the same storage keys.
+        "notif.training.mode": .string,
+        "notif.quietTimes": .string,
+        // Food blocks from a cooking chat (plan "Topf aus Zutaten", N7): whether a block whose every line is sure is
+        // logged without its preview. Off by default; the same key on both platforms.
+        "food.blockSkipPreview": .bool,
+        "cycle.context": .string,
+        // The safety record (`TrainingSafety`, Q67, Q68) as one JSON string: open warning signs, pregnancy or the
+        // postpartum period, the health check and the pulse-medication answer (never a medication's name).
+        "training.safety": .string,
+        // The walking and the running plan (`LadderPlan`) as JSON strings: kind, tier, weekdays, start day and step.
+        "training.walkPlan": .string,
+        "training.runPlan": .string,
+        // The training view the wearer chose (simple, detailed) and the body parts spared (`BodyCare`, JSON).
+        "training.detailMode": .string,
+        "training.bodyCare": .string,
+        // The fitness tests with the strap (`FitnessFieldTests`, Q78) as a JSON list of kind, day and VO2max.
+        "fitness.fieldTests": .string,
+        "training.jointPainReports": .string,
+        "fitness.selfTests": .string,
+        "training.equipmentProfiles": .string,
+        // The second strength round's settings, each one JSON string: own warm-up steps, the rest timer's rules, the
+        // weights the wearer owns and what they accepted on top of their plan.
+        "training.warmupSteps": .string,
+        "training.restRules": .string,
+        "training.ownedWeights": .string,
+        "training.strengthAdjustments": .string,
+        // The exercises the wearer starred, one id per line, so a new phone keeps the short list.
+        "training.favoriteExerciseIds": .string,
+        // The wearer's own weekly goal for "Enough this week" (`OwnWeeklyGoal`, Q33) as one JSON string.
+        "trainingLoad.ownWeeklyGoal": .string,
+        // The weekdays the wearer has off (`FreeDaySleep.settingsKey`), for people whose weekend is not theirs.
+        "sleep.freeDays": .string,
+        // A new wearer's two AgeLess answers (`StudioAgeLess.Answers`, round 2 C.P2.4) as one JSON string.
+        "studio.agelessAnswers": .string,
+        // Activity detection (`ActivitySuggestions`): whether it runs, whether walks are asked about and how often
+        // to ask. Off unless the wearer turned it on, and per install, so a restore onto a new phone left it off
+        // and that phone never detected the activities the other device did (tester report 2026-12-15: soccer
+        // found on the Mac, nothing on the iPhone after a restore). The notification switch stays per device: it
+        // needs that device's own permission.
+        "activity.detect": .bool,
+        "activity.walks": .bool,
+        "activity.level": .string,
     ]
 
     /// Canonical JSON key → this platform's UserDefaults key. Identity everywhere except
@@ -79,13 +187,59 @@ public enum BackupSettings {
         "profile.heightCm": "profile.heightCm",
         "profile.waistCm": "profile.waistCm",
         "profile.hrMax": "profile.hrMaxOverride",
+        "profile.zoneMode": "profile.zoneMode",
+        "profile.zonePercentEdges": "profile.zonePercentEdges",
+        "profile.zoneBpmEdges": "profile.zoneBpmEdges",
         "profile.hrZoneThresholds": "profile.hrZoneThresholds",
         "units.system": "units.system",
         "units.distance": "units.distance",
         "units.temperature": "units.temperature",
+        "training.weightUnit": "training.weightUnit",
         "effort.scale": "effort.scale",
         "dayCycle.mode": "noop.dayCycleMode",
+        "sleep.stagerMethod": "noopSleepStagerMethod",
+        "sleep.stagingRecipe": "noopSleepStagingRecipe",
         "today.hostedCards": "today.hostedCards",
+        "workout.guidance.plan": "workout.guidance.plan",
+        "workout.guidance.templates": "workout.guidance.templates",
+        "energy.bmrFormulaLog": "energy.bmrFormulaLog",
+        "energy.measuredBMR": "energy.measuredBMR",
+        "energy.scaleCorrection": "energy.scaleCorrection",
+        "profile.vo2maxManual": "profile.vo2maxManual",
+        "profile.vo2maxManualDay": "profile.vo2maxManualDay",
+        "profile.vo2maxManualWeightKg": "profile.vo2maxManualWeightKg",
+        "profile.activityLevelOverride": "profile.activityLevelOverride",
+        "food.plan": "food.plan",
+        "food.goal.kcal": "food.goal.kcal",
+        "food.goal.proteinPercent": "food.goal.proteinPercent",
+        "food.goal.carbsPercent": "food.goal.carbsPercent",
+        "food.goal.fatPercent": "food.goal.fatPercent",
+        "units.skinTempDisplay": "units.skinTempDisplay",
+        "notif.training.mode": "notif.training.mode",
+        "notif.quietTimes": "notif.quietTimes",
+        "food.blockSkipPreview": "food.blockSkipPreview",
+        "cycle.context": "cycle.context",
+        "training.safety": "training.safety",
+        "training.walkPlan": "training.walkPlan",
+        "training.runPlan": "training.runPlan",
+        "training.detailMode": "training.detailMode",
+        "training.bodyCare": "training.bodyCare",
+        "fitness.fieldTests": "fitness.fieldTests",
+        "training.jointPainReports": "training.jointPainReports",
+        "fitness.selfTests": "fitness.selfTests",
+        "training.equipmentProfiles": "training.equipmentProfiles",
+        "training.warmupSteps": "training.warmupSteps",
+        "training.restRules": "training.restRules",
+        "training.ownedWeights": "training.ownedWeights",
+        "training.strengthAdjustments": "training.strengthAdjustments",
+        "training.favoriteExerciseIds": "training.favoriteExerciseIds",
+        "studio.agelessAnswers": "studio.agelessAnswers",
+        "trainingLoad.ownWeeklyGoal": "trainingLoad.ownWeeklyGoal",
+        "sleep.freeDays": "sleep.freeDays",
+        // Spelled out rather than read from `ActivitySuggestions`, which lives in StrandCore above this package.
+        "activity.detect": "noopAutoDetectWorkouts",
+        "activity.walks": "noop.activityDetection.walks",
+        "activity.level": "noop.activityDetection.level",
     ]
 
     // MARK: - Snapshot / apply (UserDefaults boundary)
@@ -128,7 +282,7 @@ public enum BackupSettings {
     }
 
     /// UserDefaults key `ProfileStore` stores the #146 date of birth under. Not a whitelisted backup
-    /// key (a Date can't ride the Int/Double/String JSON contract) — only cleared on restore so the
+    /// key (a Date can't ride the scalar JSON contract) — only cleared on restore so the
     /// restored Int age re-derives it. Must match `ProfileStore.K.dateOfBirth`.
     static let dobDefaultsKey = "profile.dateOfBirth"
 
@@ -176,6 +330,9 @@ public enum BackupSettings {
         case .double:
             guard let n = value as? NSNumber, !isBoolean(n) else { return nil }
             return n.doubleValue
+        case .bool:
+            if let n = value as? NSNumber { return isBoolean(n) ? n.boolValue : nil }
+            return value as? Bool
         }
     }
 

@@ -99,6 +99,17 @@ public enum LiftMetrics {
         return w * (1.0 + Double(r) / 30.0)
     }
 
+    /// Whether a set just logged beats every earlier set of the same exercise on estimated 1RM, so the
+    /// logger can say "Record" at the set itself. Needs at least one earlier set with an estimate: the
+    /// first time an exercise is logged sets a baseline, not a record. A tie is not a record.
+    public static func isEstimatedRecord(weightKg: Double?, reps: Int?,
+                                         earlier: [(weightKg: Double?, reps: Int?)]) -> Bool {
+        guard let current = estimatedOneRepMaxKg(weightKg: weightKg, reps: reps) else { return false }
+        let best = earlier.compactMap { estimatedOneRepMaxKg(weightKg: $0.weightKg, reps: $0.reps) }.max()
+        guard let best else { return false }
+        return current > best + 0.000_1
+    }
+
     // MARK: - Per-exercise summary
 
     public struct ExerciseSummary: Equatable {

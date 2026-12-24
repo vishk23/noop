@@ -162,8 +162,11 @@ class StressWidgetRefreshWorker(
             WidgetSnapshotStore.noteStressScored(applicationContext, nowMs)
             return Result.success()
         }
-        val curve = StressWidgetProducer.todayCurve(app.repository, deviceId)
-            ?: return Result.success()
+        // The wearer's lens, so the widget reads the stress the Stress screen and Today read.
+        val curve = StressWidgetProducer.todayCurve(
+            app.repository, deviceId,
+            personalBaseline = com.noop.ui.NoopPrefs.stressPersonalBaseline(applicationContext),
+        ) ?: return Result.success()
         WidgetSnapshotStore.noteStressScored(applicationContext, nowMs)
         if (fingerprint != null) WidgetSnapshotStore.noteStressFingerprint(applicationContext, fingerprint)
         // An EMPTY curve is still published: it is a real answer about today, and the day rollover

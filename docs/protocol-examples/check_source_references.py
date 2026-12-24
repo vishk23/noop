@@ -55,6 +55,20 @@ def resolve_target(doc: Path, raw_target: str) -> tuple[Path, str] | None:
     return (doc.parent / target).resolve(), target
 
 
+def target_is_retired_platform_source(target: Path) -> bool:
+    """Whether a reference names Android in an Apple-only checkout.
+
+    The protocol document stays mergeable with upstream and therefore keeps both implementations in
+    its matrix. This fork intentionally removes the complete Android tree; absence there is a scope
+    decision rather than a stale link. Every retained Apple/Python reference remains strict.
+    """
+    try:
+        relative = target.relative_to(REPO_ROOT)
+    except ValueError:
+        return False
+    return bool(relative.parts) and relative.parts[0] == "android" and not (REPO_ROOT / "android").is_dir()
+
+
 def check_doc(doc: Path) -> tuple[int, set[Path], list[str]]:
     text = doc.read_text(encoding="utf-8")
     checked = 0
@@ -69,6 +83,8 @@ def check_doc(doc: Path) -> tuple[int, set[Path], list[str]]:
             continue
         target, target_text = resolved
         if target.suffix.lower() not in SOURCE_LINK_SUFFIXES:
+            continue
+        if target_is_retired_platform_source(target):
             continue
         checked += 1
         files.add(target)
@@ -96,6 +112,8 @@ def check_doc(doc: Path) -> tuple[int, set[Path], list[str]]:
         if resolved is None:
             continue
         target, target_text = resolved
+        if target_is_retired_platform_source(target):
+            continue
         checked += 1
         files.add(target)
         line = line_number(text, match.start())

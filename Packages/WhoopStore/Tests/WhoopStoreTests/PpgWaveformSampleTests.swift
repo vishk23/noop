@@ -59,6 +59,18 @@ final class PpgWaveformSampleTests: XCTestCase {
         XCTAssertEqual(n2, 1)
     }
 
+    /// The base is signed (#2019), so a code below zero must come back as written.
+    func testANegativeBaseSurvivesTheRoundTrip() async throws {
+        let store = try await WhoopStore.inMemory()
+        let rows = [-21_587, -524_288].enumerated().map {
+            PpgWaveformSample(ts: 1_780_917_232 + $0.offset, samples: realSamples, baseCode: $0.element)
+        }
+        _ = try await store.insert(Streams(ppgWaveform: rows), deviceId: "my-whoop")
+        let read = try await store.ppgWaveformSamples(deviceId: "my-whoop",
+                                                      from: 1_780_917_232, to: 1_780_917_233)
+        XCTAssertEqual(read.map(\.baseCode), [-21_587, -524_288])
+    }
+
     /// Multiple consecutive-second records for the same device round-trip in ts order and stay scoped
     /// to their own device (mirrors the range/scope discipline the other per-second readers follow).
     func testPpgWaveformReadRespectsRangeAndDeviceScope() async throws {

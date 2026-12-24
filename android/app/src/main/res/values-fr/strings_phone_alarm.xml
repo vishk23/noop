@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Utiliser le réveil du téléphone</string>
+    <string name="phone_alarm_follow_help">Le bracelet vibre quand le prochain réveil de votre téléphone sonne : vous ne réglez qu\'un seul réveil. Sans réveil sur le téléphone, le bracelet reste silencieux.</string>
+    <string name="phone_alarm_follow_next">Prochaine vibration : %1$s, d\'après le réveil de votre téléphone.</string>
+    <string name="phone_alarm_follow_none">Aucun réveil n\'est réglé sur votre téléphone, le bracelet reste donc silencieux.</string>
+</resources>

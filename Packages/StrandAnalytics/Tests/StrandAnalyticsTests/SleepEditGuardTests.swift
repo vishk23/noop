@@ -20,6 +20,24 @@ final class SleepEditGuardTests: XCTestCase {
 
     // MARK: - Rule 1: cross-midnight bed auto-correct
 
+    /// Why BOTH editors stand this rule down once a day was chosen by hand (2026-11-21). It judges a
+    /// candidate against the night's RECORDED wake, so on a night the wearer has moved to a later day an
+    /// ordinary nudge of the bed time still satisfies rule 1a, and the answer is a bed one day earlier
+    /// than the date they just picked. The rule is right for what it was written for; it simply cannot
+    /// see a deliberate move, so the screens that CAN see one keep it out of the way.
+    /// Kotlin twin: `aNightMovedToAnotherDayIsStillPulledBackByRuleOneA`.
+    func testMovedNightIsStillPulledBackByRuleOneA() {
+        // Recorded 15 Nov 23:00 -> 16 Nov 07:19; the wearer moved the bed to the 16th, then nudged it.
+        let recordedWake = date(2026, 11, 16, 7, 19)
+        let previous = date(2026, 11, 16, 23, 0)
+        let candidate = date(2026, 11, 16, 22, 45)
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: recordedWake,
+            now: date(2026, 11, 21, 12, 0), calendar: cal)
+        XCTAssertEqual(corrected, date(2026, 11, 15, 22, 45),
+                       "the rule answers with the day before, which is not what the wearer set")
+    }
+
     /// THE #940 SHAPE: night tracked late (bed 01:06, wake 05:00 on 2 Jul), user rolls the bed TIME
     /// back to 23:00 at 05:03 the same morning. The picker kept the date on 2 Jul, so the candidate
     /// is tonight (future, and past the wake). The guard snaps it to 1 Jul 23:00: the evening the
@@ -112,6 +130,73 @@ final class SleepEditGuardTests: XCTestCase {
         XCTAssertEqual(corrected, candidate)
     }
 
+    // MARK: - Rule 1b: the mirror roll (bed corrected FORWARD across midnight)
+
+    /// THE REPORTED SHAPE: night 23:34 Mon -> 10:15 Tue. The picker seeds the bed on MONDAY; the user
+    /// rolls the TIME to 00:30 meaning Tuesday morning, and the date stays Monday -> a ~34 h window that
+    /// `clampedEditWindow` refuses, which showed up as a dead Save button. The guard snaps it forward.
+    func testCrossMidnightRollForwardIncrementsDate() {
+        let previous = date(2026, 8, 3, 23, 34)     // seeded onset, Monday evening
+        let candidate = date(2026, 8, 3, 0, 30)     // rolled to 00:30, date left on Monday
+        let wake = date(2026, 8, 4, 10, 15)
+        let now = date(2026, 8, 4, 11, 0)
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: wake, now: now,
+            currentWake: wake, calendar: cal)
+        XCTAssertEqual(corrected, date(2026, 8, 4, 0, 30))
+    }
+
+    /// A long-but-plausible night (14 h, inside `maxAutoCorrectNightSec`) is NOT nudged forward: the
+    /// implausibility test and the rescue share the same bound, so only impossible spans move.
+    func testLongButPlausibleNightIsNotIncremented() {
+        let previous = date(2026, 8, 3, 21, 0)
+        let candidate = date(2026, 8, 3, 20, 0)
+        let wake = date(2026, 8, 4, 10, 0)          // 14 h window
+        let now = date(2026, 8, 4, 11, 0)
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: wake, now: now,
+            currentWake: wake, calendar: cal)
+        XCTAssertEqual(corrected, candidate)
+    }
+
+    /// Without `currentWake` (the "Add a nap" sheet, and every pre-existing caller) the new rule is
+    /// inert — the same impossible span stays verbatim.
+    func testIncrementNeedsCurrentWakeAndIsOtherwiseInert() {
+        let previous = date(2026, 8, 3, 23, 34)
+        let candidate = date(2026, 8, 3, 0, 30)
+        let now = date(2026, 8, 4, 11, 0)
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: date(2026, 8, 4, 10, 15),
+            now: now, calendar: cal)
+        XCTAssertEqual(corrected, candidate)
+    }
+
+    /// Decrement keeps precedence: a candidate that is BOTH in the future and impossibly far from the
+    /// wake resolves the #940 way (back a day), never forward into a future-dated night.
+    func testDecrementWinsOverIncrement() {
+        let previous = date(2026, 7, 2, 1, 6)
+        let candidate = date(2026, 7, 2, 23, 0)     // future at 05:03, and at/after the wake
+        let wake = date(2026, 7, 2, 5, 0)
+        let now = date(2026, 7, 2, 5, 3)
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: wake, now: now,
+            currentWake: wake, calendar: cal)
+        XCTAssertEqual(corrected, date(2026, 7, 1, 23, 0))
+    }
+
+    /// An increment that would land in the FUTURE is refused — the clamp behind it must never be handed
+    /// a future-dated bed.
+    func testIncrementThatLandsInTheFutureIsNotApplied() {
+        let previous = date(2026, 8, 4, 23, 30)
+        let candidate = date(2026, 8, 4, 2, 0)
+        let wake = date(2026, 8, 5, 23, 0)
+        let now = date(2026, 8, 4, 12, 0)           // incremented bed (5 Aug 02:00) is still ahead of now
+        let corrected = SleepEditGuard.autoCorrectedBed(
+            previousBed: previous, candidateBed: candidate, originalWake: wake, now: now,
+            currentWake: wake, calendar: cal)
+        XCTAssertEqual(corrected, candidate)
+    }
+
     // MARK: - Rule 2: disjoint-from-coverage detection
 
     func testOverlappingWindowIsNotDisjoint() {
@@ -179,5 +264,41 @@ final class SleepEditGuardTests: XCTestCase {
             start: Int(date(2026, 7, 16, 23, 0).timeIntervalSince1970),
             end: Int(date(2026, 7, 18, 7, 0).timeIntervalSince1970),
             now: Int(date(2026, 7, 18, 8, 0).timeIntervalSince1970)))
+    }
+
+    // MARK: Rule 4 - a hand-added window on top of a stored sleep (2026-11-20)
+
+    func testAFreeWindowIsNotBlocked() {
+        let night = SleepEditGuard.Span(start: 1_000, end: 2_000)
+        XCTAssertNil(SleepEditGuard.overlapping(start: 3_000, end: 4_000, existing: [night]))
+    }
+
+    func testTouchingEdgesAreTwoSleepsNotAConflict() {
+        let night = SleepEditGuard.Span(start: 1_000, end: 2_000)
+        XCTAssertNil(SleepEditGuard.overlapping(start: 2_000, end: 3_000, existing: [night]))
+        XCTAssertNil(SleepEditGuard.overlapping(start: 0, end: 1_000, existing: [night]))
+    }
+
+    /// The reported case: "I slept from midnight to 4:30" on a night the detector found from 00:15 to
+    /// 04:00. The insert alone would store both, because only an identical onset second is refused.
+    func testAWindowAroundAStoredNightIsBlocked() {
+        let detected = SleepEditGuard.Span(start: 900, end: 15_600)
+        let hit = SleepEditGuard.overlapping(start: 0, end: 16_200, existing: [detected])
+        XCTAssertEqual(hit, detected)
+    }
+
+    func testPartialOverlapsAtEitherEndAreBlocked() {
+        let night = SleepEditGuard.Span(start: 1_000, end: 2_000)
+        XCTAssertEqual(SleepEditGuard.overlapping(start: 1_500, end: 2_500, existing: [night]), night)
+        XCTAssertEqual(SleepEditGuard.overlapping(start: 500, end: 1_500, existing: [night]), night)
+        XCTAssertEqual(SleepEditGuard.overlapping(start: 1_200, end: 1_300, existing: [night]), night)
+    }
+
+    /// With several in the way the earliest is named, so the message does not change between two runs
+    /// over the same data.
+    func testTheEarliestBlockerIsNamed() {
+        let late = SleepEditGuard.Span(start: 5_000, end: 6_000)
+        let early = SleepEditGuard.Span(start: 1_000, end: 2_000)
+        XCTAssertEqual(SleepEditGuard.overlapping(start: 0, end: 9_000, existing: [late, early]), early)
     }
 }

@@ -129,8 +129,9 @@ public enum AutoWorkoutDetector {
     ///     bpm >= floor.
     ///  2. Grow a contiguous span across elevated samples. A run of NON-elevated samples is tolerated
     ///     (does not end the span) ONLY while the dip's wall-clock duration (from the first sub-threshold
-    ///     sample) stays <= `maxDipS`; a longer dip closes the span. The span's [start, end] are the
-    ///     first/last ELEVATED sample timestamps.
+    ///     sample) stays <= `maxDipS`; a longer dip closes the span, and so does a stretch with no samples
+    ///     at all longer than `maxDipS` (the strap was off). The span's [start, end] are the first/last
+    ///     ELEVATED sample timestamps.
     ///  3. Keep a span only when it lasts >= `minimumSustainedMinutes` (applied per-span, BEFORE merge).
     ///  4. Merge two kept spans when the gap between them is strictly < `mergeGapS`.
     ///  5. If a motion series is supplied, drop a window unless its mean motion intensity over the
@@ -171,7 +172,13 @@ public enum AutoWorkoutDetector {
             dipStart = nil
         }
 
+        var lastTs: Int? = nil
         for sample in seg {
+            // A stretch with no samples at all (the strap off the wrist, charging) longer than a tolerated
+            // dip closes the span: nothing shows the effort went on, and bridging it joined two sessions
+            // hours apart into one.
+            if spanStart != nil, let last = lastTs, sample.ts - last > maxDipS { closeSpan() }
+            lastTs = sample.ts
             if sample.bpm >= floor {
                 if spanStart == nil { spanStart = sample.ts }
                 spanEnd = sample.ts

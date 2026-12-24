@@ -1,7 +1,9 @@
 # Self-hosted push protocol
 
 This document specifies the wire contract for NOOP's **Experimental**, default-off export to a
-user-owned HTTP(S) endpoint. Protocol version **1.0** covers the Android-first client. It is a
+user-owned HTTP(S) endpoint. Protocol version **1.0** covers the Android-first client; version **1.1**
+(2026-12-16) adds the `food` and `foodScore` streams and an optional agent inbox, all described in
+[AGENT_BRIDGE.md](AGENT_BRIDGE.md), and is spoken by Android and iOS. The streams are a
 one-way export protocol: the on-device database is authoritative, the receiver acknowledges writes
 and may advertise only which fixed v1 streams it accepts. NOOP never reads health data, commands,
 URLs, field names, or other configuration back from the receiver.
@@ -19,7 +21,7 @@ does not open the health database or send a batch.
 GET /the/user-configured-path HTTP/1.1
 Accept: application/json
 Authorization: Bearer <user-supplied-token>
-NOOP-Push-Accept-Version: 1.0
+NOOP-Push-Accept-Version: 1.1,1.0
 ```
 
 A successful capability response has these required members:
@@ -65,8 +67,10 @@ Content-Encoding: gzip
 ```
 
 - HTTPS endpoints may be public. Plain HTTP is accepted only when the URL uses a numeric loopback,
-  RFC 1918 private IPv4, IPv4/IPv6 link-local, or IPv6 ULA address. Cleartext hostnames (including
-  `.local`) and public cleartext destinations are rejected, eliminating a DNS-rebinding boundary. A
+  RFC 1918 private IPv4, IPv4/IPv6 link-local, or IPv6 ULA address, and since 1.1 a Tailscale address
+  (`100.64.0.0/10`; `fd7a:115c:a1e0::/48` is inside the ULA range). Cleartext hostnames (including
+  `.local` and MagicDNS names under `.ts.net`, owner 2026-12-16, [AGENT_BRIDGE.md](AGENT_BRIDGE.md)) and
+  public cleartext destinations are rejected, eliminating a DNS-rebinding boundary. A
   bearer token sent over allowed local HTTP is still visible locally, so HTTPS remains preferable.
 - The token and endpoint are supplied by the user. Neither identifies a NOOP account; no such account
   exists.
@@ -82,7 +86,8 @@ Content-Encoding: gzip
   the same endpoint, authorization, `batchId`, and byte-identical decoded NDJSON entity. Redirects,
   transient failures, and every other status never trigger this fallback.
 - A sender run also caps one mutable-window snapshot at **1,000 records / 2 MiB encoded record
-  data**. Larger local windows fail visibly before the first HTTP request instead of growing memory
+  data**; the `food` stream (1.1) at **14,000 records / 16 MiB** and **1,000 records per day**, a day over
+  it failing as `LOCAL_DAY_TOO_LARGE`. Larger local windows fail visibly before the first HTTP request instead of growing memory
   without bound or sending an incomplete authoritative replacement.
 - Before reading an append page (at most 5,001 queried rows) or mutable snapshot (at most 1,001
   queried rows), Android performs a length preflight over that exact ordered, limited selection in
@@ -146,8 +151,8 @@ Header members are:
 | `stream` | A name in the versioned stream registry below. |
 | `delivery` | `"append"` or `"replace_window"`, as fixed by the registry. |
 | `recordCount` | Number of record lines, `0...5000`. |
-| `startCursor` | Exclusive append insertion highwater, or `null` for the first append batch and replace-window parts. |
-| `endCursor` | Inclusive insertion highwater of the final append record, or `null` for replace-window parts. |
+| `startCursor` | Exclusive append delivery highwater, or `null` for the first append batch and replace-window parts. |
+| `endCursor` | Inclusive delivery highwater of the final append record, or `null` for replace-window parts. |
 | `window` | Required only for `replace_window` delivery; absent for append delivery. |
 
 All UUIDs are lowercase canonical UUID strings. JSON object member order is not semantically
@@ -163,30 +168,51 @@ and real values are JSON numbers, text is a JSON string, and database booleans a
 Text columns whose names end in `JSON` remain strings; their contents are not promoted into nested
 wire objects.
 
-Keys must contain exactly the registry columns. Append records are ordered by their local insertion
-position; replace-window records are sorted by natural key. Natural-key integer components compare
+Keys must contain exactly the registry columns. Append records are ordered by their local delivery
+position (since core v104, natural-key order within the changed buckets of a sweep); replace-window
+records are sorted by natural key. Natural-key integer components compare
 numerically and text components use unsigned UTF-8 byte order (SQLite `BINARY` order). A receiver
 must reject duplicate keys within a batch or complete replacement window.
 
 ## Append delivery and cursors
 
 Each append highwater is local state scoped by `(sourceId, deviceId, stream)` inside the destination
-namespace above. It is an opaque receiver value carrying the sender's persistent monotonic insertion
+namespace above. It is an opaque receiver value carrying the sender's persistent monotonic delivery
 position, not a measurement timestamp or natural primary key. The v1 member is named `rowId` because
-NOOP's Android and Apple SQLite stores both map it to SQLite insertion `rowid`; a conforming non-SQLite
-sender may supply an equivalent durable insertion sequence. Receivers validate and echo it but must not
-interpret it as receiver state.
-The sender selects rows for that device whose `rowid` is greater than `startCursor.rowId`, orders by
-`rowid ASC`, and sets `endCursor.rowId` to the final row's insertion position. This matters because a
-later offload can insert old measurement timestamps; a timestamp or lexicographic natural-key
-highwater would permanently strand that backfill.
+NOOP first mapped it to SQLite's insertion `rowid`; the name is kept for v1 compatibility. Receivers
+validate and echo it but must not interpret it as receiver state, and must not assume it is a database
+row id.
+
+A plain timestamp or natural-key highwater would permanently strand backfill: a later offload can insert
+old measurement timestamps. NOOP therefore selects rows by insertion, not by key:
+
+- **Since core migrations v104 to v111 (2026-12-08)** the raw stream tables are stored `WITHOUT ROWID`
+  and have no rowid. The store keeps an insert log, `rawStreamBucket`: per stream, device and
+  4096-second bucket (`ts >> 12`), the insert sequence of the latest row that landed there (an insert
+  counter that continues the old rowid numbering). The sender runs a *sweep* over the buckets changed
+  since its last completed sweep, in natural-key order, and remembers locally `doneSeq` (every row in a
+  bucket whose sequence is at or below it was delivered), `targetSeq` (the counter when the sweep
+  started; completing the sweep sets `doneSeq` to it, so a row landing behind a running sweep is picked
+  up by the next one) and the natural key of the last delivered row. The algorithm and its tests are
+  `RawPushCursor` in `Packages/WhoopStore`. A changed bucket is sent again whole, so a receiver can see
+  a key again in a later batch (at most the bucket a live stream is still filling, or the buckets a
+  backfill touched); receiver primary-key upserts make that harmless.
+- The wire position is numbered by the sender: a batch's records take the consecutive positions after
+  `startCursor.rowId` (1 after a `null` start), and `endCursor.rowId = startCursor.rowId + recordCount`.
+  It stays positive and strictly increasing across the consecutive batches of a stream, exactly as the
+  rowid was, so protocol 1.0 framing, acknowledgements and receiver behaviour are unchanged.
+- **Carry-over.** A cursor saved by a NOOP version that paged by rowid (it had delivered every row up to
+  rowid R) continues as a sweep with `doneSeq = R`: the migrations seeded each bucket with the highest
+  rowid in it, so every undelivered row sits in a bucket above R and a bucket of delivered rows is not
+  sent again. The next batch's `startCursor` is the saved cursor and positions continue from R.
 
 Each non-null cursor also contains `keySha256`, the lowercase SHA-256 of the UTF-8 bytes formed by
 `stream`, LF, `deviceId`, LF, and the compact JSON natural-key object with members in registry order.
-Before using a saved cursor, the sender must read
-that row and verify the natural-key fingerprint. A missing row or mismatch means a restore, prune,
-`VACUUM`/rowid rewrite, or database replacement invalidated the insertion positions. The sender must
-reset that stream's cursor to null and replay it; receiver primary-key upserts make the replay safe.
+Before using a saved cursor, the sender checks it against the database: the insert counter must not be
+below the saved sweep and the last delivered row must still exist (the rowid version read the row at
+the saved rowid and compared this fingerprint). A failed check means a restore, prune, database
+replacement or other rewrite invalidated the saved position. The sender must reset that stream's cursor
+to null and replay it; receiver primary-key upserts make the replay safe.
 Changing `sourceId`, normalized endpoint, selected version, or `receiverStateId` selects a fresh
 progress namespace and sends a full baseline, avoiding acknowledgements being carried between
 destinations. Implementations may store additional local database-generation evidence, but it is not
@@ -199,7 +225,7 @@ an empty authoritative replacement instead of leaving stale receiver data behind
 An append batch must contain at least one record. Its keys must satisfy:
 
 ```text
-startCursor.rowId < first rowid < ... <= final rowid == endCursor.rowId
+startCursor.rowId < first position < ... <= final position == endCursor.rowId
 ```
 
 For an initial batch, `startCursor` is `null` and all insertion positions are eligible. Batches stop before either
@@ -305,6 +331,12 @@ are integers; metric and measurement fields are finite numbers. See [DATA_MODEL.
 and `android/app/src/main/java/com/noop/data/Entities.kt` for the local meanings and units. The wire
 registry, not automatic reflection over either database, determines what is sent.
 
+Protocol 1.1 adds two replace-window streams with the batch scope `deviceId: "food-log"`, specified in
+[AGENT_BRIDGE.md](AGENT_BRIDGE.md): `food` (key `day`, `id`; selector `day`), every food diary entry, and
+`foodScore` (key `day`; selector `day`; members `score`, `provisional`, `uncertain`, `placedShare`,
+`processedShare`, the two flags as booleans), the day's nutrition score as the Food page shows it. A
+receiver that selects 1.0 never receives either.
+
 Newer tables such as `ppgHrSample`, `stepSample`, `sleepStateSample`, `metricSeries`, raw waveform /
 IMU tables, and any future schema additions are not silently exported by v1. Adding a stream or an
 optional `data` member requires a documented registry update and protocol minor version.
@@ -385,6 +417,12 @@ It is not general negotiation: the receiver cannot add schemas, change delivery 
 endpoint, request diagnostics, set cadence, or otherwise control NOOP.
 
 ## Apple compatibility
+
+Since 1.1 the encoder, registry, cursors, acknowledgement checks and endpoint policy are one shared Swift
+package (`Packages/StrandPush`) used by both phones; Android keeps only WorkManager, OkHttp and its settings
+screen. The iPhone sends identity-encoded bodies (no `Content-Encoding`), which every receiver accepts, and
+pushes when the app opens, after a strap sync and when iOS grants a background refresh; iOS does not
+guarantee when or whether background refreshes run.
 
 The contract is platform-neutral. NOOP on iOS/macOS uses GRDB/SQLite with the same natural keys and
 logical v1 streams, but every implementation uses explicit registry projections rather than reflection

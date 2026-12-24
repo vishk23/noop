@@ -1,0 +1,1 @@
+../../../../../StrandiOS/AI/NomicTextEmbeddingProvider.swift

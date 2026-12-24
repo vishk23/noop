@@ -2,171 +2,38 @@ import WidgetKit
 import SwiftUI
 import StrandDesign
 
-// MARK: - NOOP watch-face complication
+// MARK: - NOOP Charge and Goal complications
 //
-// The headline feature of M3: Charge (recovery) on the wrist. The iPhone is the brain
-// (M1 computes Charge / Effort / Rest with confidence + provenance); this complication ONLY
-// displays the latest `WatchScoreSnapshot` the phone pushed into the shared app group. It never
+// Charge (recovery) on the wrist, the headline complication. The iPhone is the brain; this ONLY displays
+// the phone's latest scores (`ComplicationData`, the same App Group state the watch app shows). It never
 // recomputes a score.
 //
-// The honesty rule carries through from M1: a CALIBRATING score has a nil number plus its
-// Calibrating flag set, and we render a dash with a subtle "cal" marker, never a fabricated
-// number. When there is no snapshot at all we show a NEUTRAL placeholder (a dash + the NOOP
-// glyph), not a zero, so an empty face never reads as "your Charge is 0".
+// The honesty rule carries through: a CALIBRATING score has a nil number plus its Calibrating flag set,
+// and renders as a dash with a subtle "cal" marker, never a fabricated number. With no data at all the
+// face shows a NEUTRAL placeholder (a dash + a sync hint), not a zero, so an empty face never reads as
+// "your Charge is 0".
 //
 // Families: accessoryCircular (ring + number), accessoryCorner, accessoryInline (text), and
 // accessoryRectangular (a compact card with all three scores).
-
-// MARK: - Snapshot access
-//
-// We read the app group directly here rather than depending on a loader symbol from the bridge
-// lane, so this extension only needs the shared `WatchScoreSnapshot` type from StrandDesign. The
-// suite + key match the cross-lane contract: the phone-side bridge writes the latest snapshot under
-// `latestWatchSnapshot` to whatever app group `WatchScoreSnapshot.appGroupId` resolves to (the
-// extension's own AppGroupIdentifier Info.plist key, injected from $(APP_GROUP_ID)/$(BUNDLE_ID_PREFIX)
-// in project.yml, falling back to the canonical upstream group), and the watch app + this
-// complication read the same value.
-
-enum WatchSnapshotAccess {
-    /// `Bundle.main` is process-global, so this is exactly the lookup `WatchScoreSnapshot.appGroupId`
-    /// itself performs — deferring to it directly keeps the resolution in ONE place so the writer and
-    /// every reader can never desync on it.
-    static let suiteName: String = WatchScoreSnapshot.appGroupId
-
-    static let storageKey = WatchScoreSnapshot.storageKey
-
-    /// The last snapshot the phone pushed, or nil if nothing has synced yet.
-    static func load() -> WatchScoreSnapshot? {
-        guard let defaults = UserDefaults(suiteName: suiteName),
-              let data = defaults.data(forKey: storageKey),
-              let snap = try? JSONDecoder().decode(WatchScoreSnapshot.self, from: data) else { return nil }
-        return snap
-    }
-}
-
-// MARK: - Timeline
-
-/// One timeline entry, backed by the latest snapshot (or nil when nothing has synced).
-struct ChargeEntry: TimelineEntry {
-    let date: Date
-    let snapshot: WatchScoreSnapshot?
-}
-
-struct ChargeProvider: TimelineProvider {
-    /// A friendly stand-in for the gallery / first paint. Shows a real-looking Charge so the
-    /// complication previews well, but it is never persisted and the live view falls back to the
-    /// neutral placeholder when there is genuinely no snapshot.
-    func placeholder(in context: Context) -> ChargeEntry {
-        ChargeEntry(date: Date(), snapshot: .preview)
-    }
-
-    func getSnapshot(in context: Context, completion: @escaping (ChargeEntry) -> Void) {
-        // In the gallery (isPreview) show the friendly preview; on a real face show what synced.
-        let snap = context.isPreview ? WatchScoreSnapshot.preview : WatchSnapshotAccess.load()
-        completion(ChargeEntry(date: Date(), snapshot: snap))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping (Timeline<ChargeEntry>) -> Void) {
-        let snap = WatchSnapshotAccess.load()
-        // The phone forces a reload (WidgetCenter.reloadAllTimelines) whenever it pushes a fresh
-        // snapshot, so this periodic refresh is just a backstop. Roughly every 30 minutes keeps the
-        // "as of …" age honest without burning the watch's complication budget.
-        let next = Calendar.current.date(byAdding: .minute, value: 30, to: Date())
-            ?? Date().addingTimeInterval(1800)
-        completion(Timeline(entries: [ChargeEntry(date: Date(), snapshot: snap)], policy: .after(next)))
-    }
-}
-
-// MARK: - Preview snapshot
-
-private extension WatchScoreSnapshot {
-    /// A representative snapshot for the widget gallery: a primed Charge, a mid Effort, a calibrating
-    /// Rest (so the gallery also shows the cal marker), a live HR and a short sleep line.
-    static var preview: WatchScoreSnapshot {
-        WatchScoreSnapshot(
-            charge: 74, chargeCalibrating: false,
-            effort: 41, effortCalibrating: false,
-            rest: nil, restCalibrating: true,
-            hr: 58,
-            sleepSummary: "7h 12m",
-            asOf: Date()
-        )
-    }
-}
-
-// MARK: - Score read-out helpers
-//
-// One place decides how a (value, calibrating) pair renders, so the four family views can never
-// disagree and the honesty rule is enforced once.
-
-/// How a single score should be drawn: a real number, a calibrating dash, or simply absent.
-private enum ScoreReadout {
-    case value(Int)
-    case calibrating
-    case missing
-
-    /// Map the snapshot's (optional number + Calibrating flag) into a readout. A calibrating score
-    /// (number nil + flag true) is `.calibrating`; a present number is `.value`; everything else is
-    /// `.missing`. We never invent a number for a calibrating score.
-    init(value: Double?, calibrating: Bool) {
-        if let v = value {
-            self = .value(Int(v.rounded()))
-        } else if calibrating {
-            self = .calibrating
-        } else {
-            self = .missing
-        }
-    }
-
-    /// The fraction (0...1) to fill a ring/gauge with. Calibrating + missing read as an empty track.
-    var fraction: Double {
-        if case let .value(v) = self { return min(max(Double(v) / 100.0, 0), 1) }
-        return 0
-    }
-
-    /// The big number, or a dash for calibrating / missing.
-    var numberText: String {
-        if case let .value(v) = self { return "\(v)" }
-        return "–"
-    }
-}
 
 // MARK: - The complication view
 
 struct NOOPChargeView: View {
     @Environment(\.widgetFamily) private var family
-    let entry: ChargeEntry
+    let entry: NOOPEntry
 
     // MARK: One shared staleness decision
     //
-    // Every family routes through `isStale` so they stay consistent: a days-old snapshot must never
-    // read as live in ANY family. When stale we collapse each score to the SAME calibrating dash the
-    // missing/calibrating path already draws, rather than painting an old number. Mirrors how
-    // ScoreReadout centralises the calibrating/missing call so the four views can never disagree.
+    // Every family routes through `ComplicationData.readout`, which collapses each score of an aged-out
+    // snapshot to the same calibrating dash, so a days-old snapshot never reads as live in ANY family.
 
     /// True when we have a snapshot but it is too old to present as current. nil snapshot is handled
     /// separately as the neutral placeholder, so this is purely about an aged-out real snapshot.
-    private var isStale: Bool {
-        guard let snap = entry.snapshot else { return false }
-        return snap.isStale(now: entry.date)
-    }
+    private var isStale: Bool { entry.data.isStale(at: entry.date) }
 
-    /// Map one score, but force the calibrating dash when the whole snapshot is stale. Centralising it
-    /// here means circular / corner / inline / rectangular all degrade identically.
-    private func readout(_ value: Double?, _ calibrating: Bool) -> ScoreReadout {
-        if isStale { return .calibrating }
-        return ScoreReadout(value: value, calibrating: calibrating)
-    }
-
-    private var charge: ScoreReadout {
-        readout(entry.snapshot?.charge, entry.snapshot?.chargeCalibrating ?? false)
-    }
-    private var effort: ScoreReadout {
-        readout(entry.snapshot?.effort, entry.snapshot?.effortCalibrating ?? false)
-    }
-    private var rest: ScoreReadout {
-        readout(entry.snapshot?.rest, entry.snapshot?.restCalibrating ?? false)
-    }
+    private var charge: ScoreReadout { entry.data.readout(.charge, at: entry.date) }
+    private var effort: ScoreReadout { entry.data.readout(.effort, at: entry.date) }
+    private var rest: ScoreReadout { entry.data.readout(.rest, at: entry.date) }
 
     /// True when nothing has ever synced from the phone. Drives the neutral placeholder.
     private var noSnapshot: Bool { entry.snapshot == nil }
@@ -188,10 +55,11 @@ struct NOOPChargeView: View {
 
     var body: some View {
         switch family {
-        case .accessoryCircular:    circular
-        case .accessoryCorner:      corner
         case .accessoryInline:      Text(inlineText)
         case .accessoryRectangular: rectangular
+        #if os(watchOS)
+        case .accessoryCorner:      corner
+        #endif
         default:                    circular
         }
     }
@@ -202,8 +70,8 @@ struct NOOPChargeView: View {
     // Charge stays neutral so the empty ring never borrows a "good"/"bad" colour it did not earn.
 
     private var chargeTint: Color {
-        if case let .value(v) = charge { return StrandPalette.recoveryColor(Double(v)) }
-        return StrandPalette.textTertiary
+        if case let .value(v) = charge { return ForgeWatchPalette.charge(Double(v)) }
+        return ForgeWatchPalette.tertiaryText
     }
 
     // MARK: accessoryCircular — a ring + the Charge number
@@ -220,7 +88,7 @@ struct NOOPChargeView: View {
         } currentValueLabel: {
             VStack(spacing: 0) {
                 Text(charge.numberText)
-                    .font(StrandFont.rounded(15, weight: .semibold))
+                    .font(ForgeWatchPalette.Font.value)
                     .minimumScaleFactor(0.6)
                 if case .calibrating = charge {
                     calPip
@@ -250,7 +118,7 @@ struct NOOPChargeView: View {
 
     private var corner: some View {
         Text(charge.numberText)
-            .font(StrandFont.rounded(17, weight: .semibold))
+            .font(ForgeWatchPalette.Font.value)
             .foregroundStyle(chargeTint)
             .widgetAccentable()
             // The curved label rides the watch-face bezel. When calibrating we say so plainly rather
@@ -321,18 +189,19 @@ struct NOOPChargeView: View {
             // Header: the wordmark + the snapshot age (or a sync hint when empty).
             HStack(spacing: 4) {
                 Text("NOOP")
-                    .font(StrandFont.rounded(11, weight: .bold))
+                    .font(ForgeWatchPalette.Font.label)
                     .tracking(0.5)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                    .foregroundStyle(ForgeWatchPalette.secondaryText)
                 Spacer(minLength: 0)
                 Text(headerTrailing)
-                    .font(.system(size: 10))
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .font(ForgeWatchPalette.Font.caption)
+                    .foregroundStyle(ForgeWatchPalette.tertiaryText)
             }
             // The three scores, equal-width.
             HStack(alignment: .top, spacing: 0) {
                 scoreCell(String(localized: "Charge"), readout: charge, tint: chargeTint)
-                scoreCell(String(localized: "Effort"), readout: effort, tint: effortTint)
+                scoreCell(String(localized: "Effort"), readout: effort, tint: effortTint,
+                          shown: entry.snapshot?.effortShown)
                 scoreCell(String(localized: "Rest"), readout: rest, tint: restTint)
             }
         }
@@ -351,44 +220,41 @@ struct NOOPChargeView: View {
 
     /// One labelled score in the rectangular card. A real value tints to its colour world; a
     /// calibrating score shows a dash plus a tiny "cal" marker; missing shows a neutral dash.
-    private func scoreCell(_ label: String, readout: ScoreReadout, tint: Color) -> some View {
+    private func scoreCell(_ label: String, readout: ScoreReadout, tint: Color,
+                           shown: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(readout.numberText)
-                    .font(StrandFont.rounded(18, weight: .semibold))
-                    .foregroundStyle(readoutIsValue(readout) ? tint : StrandPalette.textTertiary)
+                Text(readout.isValue ? (shown ?? readout.numberText) : readout.numberText)
+                    .font(ForgeWatchPalette.Font.value)
+                    .foregroundStyle(readout.isValue ? tint : ForgeWatchPalette.tertiaryText)
                     .minimumScaleFactor(0.7)
                 if case .calibrating = readout {
                     Text("cal")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(StrandPalette.textTertiary)
+                        .font(ForgeWatchPalette.Font.caption)
+                        .foregroundStyle(ForgeWatchPalette.tertiaryText)
                         .padding(.horizontal, 2)
                         .background(
-                            Capsule().fill(StrandPalette.surfaceInset)
+                            Capsule().fill(ForgeWatchPalette.tileRaised)
                         )
                 }
             }
             Text(label)
-                .font(.system(size: 9))
-                .foregroundStyle(StrandPalette.textTertiary)
+                .font(ForgeWatchPalette.Font.caption)
+                .foregroundStyle(ForgeWatchPalette.tertiaryText)
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func readoutIsValue(_ r: ScoreReadout) -> Bool {
-        if case .value = r { return true }
-        return false
     }
 
     // MARK: Effort / Rest tints (rectangular only)
 
     private var effortTint: Color {
-        if case let .value(v) = effort { return StrandPalette.effortTint(fraction: Double(v) / 100) }
-        return StrandPalette.textTertiary
+        if effort.isValue { return ForgeWatchPalette.effort }
+        return ForgeWatchPalette.tertiaryText
     }
     private var restTint: Color {
-        if case let .value(v) = rest { return StrandPalette.recoveryColor(Double(v)) }
-        return StrandPalette.textTertiary
+        if rest.isValue { return ForgeWatchPalette.rest }
+        return ForgeWatchPalette.tertiaryText
     }
 
     // MARK: The "cal" marker
@@ -398,8 +264,9 @@ struct NOOPChargeView: View {
 
     private var calPip: some View {
         Text("cal")
-            .font(.system(size: 7, weight: .semibold))
-            .foregroundStyle(StrandPalette.textTertiary)
+            .font(ForgeWatchPalette.Font.caption)
+            .minimumScaleFactor(0.5)
+            .foregroundStyle(ForgeWatchPalette.tertiaryText)
     }
 
     // MARK: Accessibility
@@ -433,7 +300,12 @@ struct NOOPChargeView: View {
             }
         }
         let chargePhrase = phrase(String(localized: "Charge"), charge)
-        let effortPhrase = phrase(String(localized: "Effort"), effort)
+        let effortPhrase: String
+        if case .value = effort, let shown = entry.snapshot?.effortShown {
+            effortPhrase = String(localized: "Effort \(shown) out of 21")
+        } else {
+            effortPhrase = phrase(String(localized: "Effort"), effort)
+        }
         let restPhrase = phrase(String(localized: "Rest"), rest)
         return String(localized: "NOOP. \(chargePhrase), \(effortPhrase), \(restPhrase).")
     }
@@ -445,21 +317,95 @@ struct NOOPChargeView: View {
 
 // MARK: - Widget declaration
 
+/// The accessory families a complication offers. `accessoryCorner` exists only on watchOS; Xcode also
+/// type-checks the embedded watch extension in the iPhone compiler slice, where it is unavailable.
+enum NOOPFamilies {
+    static var all: [WidgetFamily] {
+        #if os(watchOS)
+        [.accessoryCircular, .accessoryCorner, .accessoryInline, .accessoryRectangular]
+        #else
+        [.accessoryCircular, .accessoryInline, .accessoryRectangular]
+        #endif
+    }
+}
+
 struct NOOPChargeComplication: Widget {
     let kind = "NOOPChargeComplication"
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: ChargeProvider()) { entry in
+        StaticConfiguration(kind: kind, provider: NOOPProvider()) { entry in
             NOOPChargeView(entry: entry)
-                .containerBackground(StrandPalette.surfaceBase, for: .widget)
+                .containerBackground(ForgeWatchPalette.canvas, for: .widget)
+                .widgetURL(ComplicationMetric.charge.link.url)
         }
         .configurationDisplayName("NOOP Charge")
         .description("Your Charge (recovery) on the watch face, with Effort and Rest in the rectangular card.")
-        .supportedFamilies([
-            .accessoryCircular,
-            .accessoryCorner,
-            .accessoryInline,
-            .accessoryRectangular
-        ])
+        .supportedFamilies(NOOPFamilies.all)
+    }
+}
+
+// MARK: - Goal complication
+
+/// The most important goal on the watch face: a capacity ring with "2/4", or the line "Runs: 2 to go".
+/// Worded and ordered by the phone (its goal list when the bundle carries one, else the snapshot's);
+/// nothing is computed here.
+struct NOOPGoalComplicationView: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: NOOPEntry
+
+    var body: some View {
+        Group {
+            if let goal = entry.data.goal {
+                switch family {
+                case .accessoryInline:
+                    Text("\(goal.name): \(goal.headline)")
+                case .accessoryRectangular:
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(entry.data.goalList.prefix(2).enumerated()), id: \.offset) { _, g in
+                            HStack {
+                                Text(g.name)
+                                    .font(ForgeWatchPalette.Font.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                Text(g.progress)
+                                    .font(ForgeWatchPalette.Font.caption)
+                                    .monospacedDigit()
+                            }
+                            Gauge(value: min(1, max(0, g.fraction))) { EmptyView() }
+                                .gaugeStyle(.accessoryLinearCapacity)
+                                .tint(ForgeWatchPalette.positive)
+                        }
+                    }
+                default:
+                    Gauge(value: min(1, max(0, goal.fraction))) {
+                        Image(systemName: goal.symbol)
+                    } currentValueLabel: {
+                        Text(goal.progress)
+                            .font(ForgeWatchPalette.Font.caption.weight(.semibold))
+                            .minimumScaleFactor(0.6)
+                    }
+                    .gaugeStyle(.accessoryCircularCapacity)
+                    .tint(ForgeWatchPalette.positive)
+                }
+            } else {
+                Image(systemName: "target")
+            }
+        }
+        .widgetAccentable()
+    }
+}
+
+struct NOOPGoalComplication: Widget {
+    let kind = "NOOPGoalComplication"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: NOOPProvider()) { entry in
+            NOOPGoalComplicationView(entry: entry)
+                .containerBackground(ForgeWatchPalette.canvas, for: .widget)
+                .widgetURL(ComplicationMetric.goal.link.url)
+        }
+        .configurationDisplayName("NOOP Goal")
+        .description("Your most important weekly goal on the watch face.")
+        .supportedFamilies([.accessoryCircular, .accessoryInline, .accessoryRectangular])
     }
 }

@@ -1,5 +1,7 @@
 # Contributing to NOOP
 
+> **DX23876 fork:** Android here is a shell around the shared Swift core (no Room, no Kotlin twins). The parity-ledger section and its Kotlin-twin steps below are upstream's text and do not apply; see [`docs/fork/AGENT_RULES.md`](fork/AGENT_RULES.md).
+
 NOOP is a standalone, fully **offline** companion app for WHOOP straps (4.0 and 5.0). It pairs
 directly with the strap over Bluetooth Low Energy, stores everything on-device in SQLite, imports
 WHOOP CSV exports and Apple Health exports, and computes recovery / strain / HRV / sleep locally —
@@ -43,14 +45,10 @@ non-negotiable (especially on the Bluetooth path).
 
 A few principles run through the whole codebase. Internalize them before opening a PR.
 
-1. **Offline by design.** There is no NOOP server, telemetry, or account, and **nothing about you
-   leaves the device unless you explicitly switch on a feature that sends it.** Strap data, imports,
-   and computed metrics live in a local SQLite database.
-   [Privacy & Security §1.1](PRIVACY_SECURITY.md#11-network-paths-canonical-inventory) owns the
-   network inventory: defaults, triggers, destinations, payloads and platform-service boundaries.
-   The update check is on by default and sends no health data. Any new network path needs a clear
-   justification, disclosure in that inventory and a way to disable it. New hosted services or
-   undisclosed network calls do not belong here; see [Scope](SCOPE.md).
+1. **Offline by default.** There is no NOOP server, telemetry, or account. The few explicit,
+   user-controlled network paths are documented in `docs/PRIVACY_SECURITY.md`; a change that adds
+   another one needs an explicit architecture and privacy discussion. Personal metrics otherwise
+   live in a local SQLite database.
 2. **Interoperability, not impersonation.** NOOP talks to a strap the user already owns. It does not
    log into a WHOOP account, bypass a paywall, or ship WHOOP's proprietary code/firmware/assets/logos.
    Keep contributions on the right side of that line, and keep all WHOOP references *nominative*
@@ -102,11 +100,12 @@ still the best way to avoid wasted work — it's just not an enforced gate.
 
 ## Repository layout
 
-The codebase is split into reusable, cross-platform Swift packages plus a thin platform-specific app
-layer. The **macOS app is the reference implementation**; **Android ships as a full app** under
-`android/`, and **iOS was folded into `main` in v1.94** and is a **build-from-source-only target**
-(`NOOPiOS` / `NOOPiOSWidgets`) — no App Store/TestFlight, to keep the project anonymous (see
-[`IOS.md`](IOS.md)). All reuse the same packages where they can.
+The codebase is split into reusable Swift packages plus Apple app targets. The **macOS app is the
+reference implementation**; iOS/iPadOS ships as an unsigned IPA and source target; the optional
+Watch companion ships in the Full IPA. Android (restored in this fork on 2026-10-25, in testing) is a
+Kotlin/Compose shell under `android/` around the same Swift core, reached through
+`Packages/NoopCoreJNI`; see [`fork/android/STATUS.md`](fork/android/STATUS.md) and
+[`fork/AGENT_RULES.md`](fork/AGENT_RULES.md).
 
 ```
 Strand/
@@ -115,25 +114,34 @@ Strand/
 ├── Strand/                     # macOS SwiftUI app target (product name: NOOP)
 │   ├── App/                    # StrandApp, AppModel, RootView, ContentView
 │   ├── BLE/                    # CoreBluetooth manager, frame router, command set, live state
-│   ├── Collect/                # Backfiller, Collector, clock correlation, prune/store paths
+│   ├── Collect/                # backfill drain, store paths (Collector/Backfiller live in StrandCore)
 │   ├── Data/                   # Repository, importers, MetricCatalog, profile, notification settings
 │   ├── Screens/                # SwiftUI screens (Today, Sleep, Trends, MetricExplorer, …)
 │   ├── MenuBar/                # MenuBarExtra content (glanceable live HR)
 │   ├── System/                 # MacActions (lock screen, run Shortcut), ProjectInfo
 │   └── Resources/              # Info.plist, Strand.entitlements, Assets.xcassets (AppIcon)
 ├── StrandTests/                # macOS app unit tests
+├── StrandiOS/                  # iOS, widgets/Live Activity and Watch-specific sources
 ├── Packages/
 │   ├── WhoopProtocol/          # BLE frame parsing, CRC, command/event/packet decode
 │   │                           #   (also builds the `whoop-decode` CLI — runs on Linux)
 │   ├── WhoopStore/             # GRDB/SQLite persistence (migrations, streams, caches)
 │   ├── StrandAnalytics/        # HRV / recovery / strain / sleep / correlation math
 │   ├── StrandImport/           # WHOOP CSV + Apple Health importers
-│   └── StrandDesign/           # SwiftUI design system (palette, components, charts)
+│   ├── StrandDesign/           # SwiftUI design system (palette, components, charts)
+│   ├── OuraProtocol/           # Oura BLE protocol/decode
+│   ├── PolarProtocol/          # Polar protocol/decode
+│   ├── StrandTraining/         # training catalogue, plans, workout engine
+│   ├── StrandCore/             # fork: shared app core (daily analysis, AnalysisRecipe, backup, …)
+│   ├── NoopCoreJNI/            # fork: Android JNI bridge (libNoopCore.so)
+│   ├── MuscleMap/              # SwiftUI muscle map (third-party, MIT)
+│   ├── SemanticMemory/         # local Coach memory index
+│   └── NoopLocalAccess/        # read-only local access (macOS)
+├── android/                    # fork: Android app (Kotlin/Compose shell over the shared core)
 ├── Tools/
 │   ├── Backfill/               # `swift run backfill` — re-runs importers into the on-device DB
 │   └── linux-capture/          # Headless Linux capture workbench (Python/bleak + whoop-decode)
-├── Fixtures/                   # Sample WHOOP export used by tests
-└── android/                    # Android client — full shipped app (Kotlin/Gradle, separate module)
+└── Fixtures/                   # Sample WHOOP export used by tests
 ```
 
 ### Where logic belongs
@@ -143,6 +151,7 @@ Strand/
 | Decoding strap bytes, CRC, framing, packet/event types | `Packages/WhoopProtocol` | **Platform-pure — no CoreBluetooth.** Runs in tests/CLI unchanged. |
 | Persisting decoded data, migrations, caches, reads | `Packages/WhoopStore` | GRDB/SQLite only. |
 | Computing recovery / strain / HRV / sleep / correlations | `Packages/StrandAnalytics` | Pure, database-free analyzers. |
+| The daily analysis pass, analysis recipe, collection/backfill, backup, logic Android also needs | `Packages/StrandCore` | Fork. No SwiftUI/Combine; must also build for Android. Never write a Kotlin version instead. |
 | Parsing WHOOP CSV or Apple Health `export.xml` | `Packages/StrandImport` | Header-name-driven CSV; streaming SAX XML. |
 | Colors, fonts, motion, cards, charts | `Packages/StrandDesign` | No external UI deps; bridges AppKit/UIKit. |
 | CoreBluetooth, bonding, offload, live state | `Strand/BLE`, `Strand/Collect` | macOS-app layer — wraps the pure packages. |
@@ -155,9 +164,9 @@ strap, or CoreBluetooth.
 
 ### Cross-platform discipline
 
-Every package declares **both** `.iOS(.v16)` and `.macOS(.v13)` so the protocol, storage, analytics,
-import, and design layers compile and run unmodified on iOS once an app target exists. Any
-framework-specific code must be guarded:
+The core protocol, store, analytics, import and design packages support both iOS and macOS.
+Package-specific floors and watchOS support are declared in each `Package.swift`; `SemanticMemory`
+uses iOS 17 and `NoopLocalAccess` is macOS-only. Framework-specific code must be guarded:
 
 ```swift
 #if canImport(AppKit)
@@ -169,11 +178,17 @@ let ui = UIColor(self)
 #endif
 ```
 
-Do **not** add `import AppKit`/`import UIKit`/`import CoreBluetooth` to any file under `Packages/` —
-that is what breaks the cross-platform contract. CoreBluetooth lives only in the macOS app's
-`Strand/BLE`.
+Do not add AppKit/UIKit/CoreBluetooth to a platform-pure package target. UI bridges belong in
+`StrandDesign`; Bluetooth transports live in `Strand/BLE`; genuine target-specific services belong
+under `StrandiOS/` or behind target membership in `project.yml`.
 
 ### The parity ledger (one-sided declarations)
+
+> **Fork note:** this fork does not carry the parity-governance tooling (`Tools/parity_ledger.py`,
+> `Tools/parity_ratchet.py`, `Tools/parity_dispositions.json`, `parity-governance.yml`); the Kotlin
+> parity contract is retired here (2026-07-23) and Android runs the shared Swift core. The section is
+> kept as upstream's description. In this fork, the core parity oracles in
+> `android/app/src/test/resources/core_parity/` check Android against the core instead.
 
 The discipline above is also enforced mechanically. `Tools/parity_ledger.py` pairs declarations across
 the two platforms and `Tools/parity_ratchet.py` refuses new **one-sided** ones that carry no typed
@@ -249,7 +264,7 @@ pairing, re-importing into the on-device DB).
 | Tool | Notes |
 |---|---|
 | macOS 13+ | Deployment target is macOS 13.0. |
-| Xcode 15+ (Swift 5.9 toolchain) | Provides `xcodebuild` + the macOS SDK. |
+| Xcode 26+ | Provides `xcodebuild`, Swift, and the current Apple SDKs used by the app targets. |
 | XcodeGen | Generates `Strand.xcodeproj` from `project.yml` (`brew install xcodegen`). |
 
 The packages themselves only need a Swift toolchain — they build and test with plain `swift build` /
@@ -321,28 +336,15 @@ NOOP runs a **deliberately lean CI**: fast, no-hardware checks guard the point o
 and hardware-dependent verification runs at release time or on demand. This is a choice for an
 anonymous, offline, sideloaded project — not a gap to fill with more gates.
 
-- **On every PR (required):** `source-hygiene`, `tools-python` and `i18n-coverage` have no path
-  filter, so all three run on everything. (`tools-python`'s Windows leg is a separate workflow and IS
-  filtered, to `Tools/linux-capture/**`: it re-runs only those tests under legacy console encodings,
-  and they read nothing outside their own package.) `swift-packages` (`swift test` for `Packages/**`) and
-  `android` (`assembleFullDebug` + `testFullDebugUnitTest`) are **path-filtered** — they run when you
-  touch what they cover, which is most substantive PRs. Between them these catch the regressions that
-  matter most (protocol/analytics math, storage, i18n) without a device or an app build. The check
-  names you see are JOB names and do not resemble the workflow names; the table in the root
-  [CONTRIBUTING.md](../CONTRIBUTING.md#what-ci-checks) maps them.
-- **On relevant PRs:** `app-build.yml` is active and path-filtered to the Apple app/test targets,
-  `Packages/**`, `project.yml` and its own workflow file. It compiles `Strand` on `macos-15` and
-  `NOOPiOS` on `macos-26` (for the iOS 26 SDK), and runs `StrandTests` on the macOS leg; the iOS leg
-  is compile-only. Before concluding an app-layer change is validated, build locally or verify the
-  corresponding app checks passed on the current PR head. Package tests alone do not compile Apple
-  app targets; Android's app compile and unit tests are covered by `android.yml`.
-- **Gated at release, not per PR:** Android release lint (`lintVitalFullRelease`) runs inside
-  `assembleFullRelease` in the staging/release builds, so lint-fatal issues (e.g. an
-  `ExtraTranslation` in a `values-<lang>` file) surface there. Run `./gradlew lintVitalFullRelease`
-  locally before a release if you touched `res/`.
-- **On demand:** `app-build.yml` also accepts a manual dispatch. It has no push trigger, so use this
-  for a direct non-release commit to `main` or an explicit PR build probe.
-- **Absent on purpose:** dependency/vuln scanning and Android instrumentation/connected tests. The
+- **On every PR (required):** `swift-packages` runs `swift test` for `Packages/**`; `i18n-coverage`
+  runs the string audit. These catch the regressions that matter most (protocol/analytics math,
+  storage, i18n) without a device or an Xcode app build.
+- **App builds are on demand/release-scoped:** `app-build.yml` compiles the Apple app targets when
+  dispatched. A package-only green check does not prove SwiftUI app code compiles, so build the
+  affected `Strand` and/or `NOOPiOS` scheme locally before pushing app-layer changes.
+- **On demand:** `app-build.yml` also runs the `StrandTests` macOS integration suite; dispatch it when
+  you change app-target Swift that no package test covers.
+- **Absent on purpose:** dependency/vulnerability scanning and connected-device automation. The
   dependency set is small and pinned, there is no server or telemetry, and BLE/offload behavior is
   validated **on a real strap** — compile-success proves nothing about connection behavior.
 
@@ -606,7 +608,7 @@ Only after re-reading [The BLE safety contract](#the-ble-safety-contract-read-th
 ### Add a database column or table
 
 Schema lives in `Packages/WhoopStore/Sources/WhoopStore/Database.swift` as a **versioned GRDB
-`DatabaseMigrator`** (currently through `v9`).
+`DatabaseMigrator`** (currently through `v40`).
 
 - **Never edit an existing migration.** They've already run on users' on-device databases. Add a
   **new** `migrator.registerMigration("vN") { db in … }` block.
@@ -615,17 +617,11 @@ Schema lives in `Packages/WhoopStore/Sources/WhoopStore/Database.swift` as a **v
   add metric caches (`sleepSession`, `dailyMetric`, `metricSeries`), cursors, and more. Follow the
   same shape and naming.
 - Add a `MigrationTests` case proving the migration applies cleanly on top of the prior version.
-- **Update `schema_oracle.json` in the same PR.** Room (Android) and GRDB (iOS) must agree on the
-  resulting schema, and that agreement is pinned by a shared fixture committed in two byte-identical
-  copies (`Packages/WhoopStore/Tests/WhoopStoreTests/Resources/` and `android/app/src/test/resources/`).
-  `SchemaOracleTests.swift` compares it to GRDB's `PRAGMA table_info`; `SchemaOracleTest.kt` compares it
-  to the schema Room's KSP processor exports. Both fail on a column added to one side only, a column
-  ORDER difference, a type/nullability/DEFAULT change, a primary-key change, an index change, or a new
-  unpinned table — so a migration cannot land until the twin lands with it. A divergence that is
-  deliberate must be written into the fixture's `divergenceReasons` with the reason and what closing it
-  would cost; the suites also fail on a ledger entry that has stopped being true, so the list can only
-  shrink on purpose. Extend the oracle rather than adding a parallel mechanism (same idiom as
-  `decoder_oracle.json`).
+- **Update `schema_oracle.json` in the same PR.** `SchemaOracleTests.swift` compares the committed
+  GRDB contract to `PRAGMA table_info`/indexes and catches column order, type, nullability, default,
+  primary-key, index and unpinned-table drift. Android-specific keys in that fixture are retained as
+  historical/upstream compatibility metadata: in this fork Android has no Room schema of its own and
+  runs these same GRDB migrations through the core.
 - **GRDB migration identifiers are `v<N>[-slug]`, strictly sequential.** GRDB keys migrations by NAME
   and applies them in registration order, so two open PRs that both add a `v31` produce two migrations
   claiming one number (and an exact name collision makes GRDB silently skip the second body). The
@@ -684,18 +680,6 @@ Schema lives in `Packages/WhoopStore/Sources/WhoopStore/Database.swift` as a **v
 - **No proprietary material.** Don't add WHOOP firmware, decompiled app code, logos, or assets, and
   don't introduce DRM circumvention. Keep contributions to clean-room interoperability with hardware
   the user owns.
-- **Facts vs code — the line that actually gets tested.** The rule above is about *code*: verbatim or
-  transcribed implementations, string literals, and assets stay out however correct they are. A
-  **protocol fact** — a byte offset, a field width, an enum value — is an observation about the wire,
-  and this project's practice is that it may be reimplemented, *provided* it is attributed and lands as an **unvalidated candidate**: decoded and
-  logged, never backing a shipped metric, until independent captures clear it. `spo2_candidate_82`
-  (v18 byte `@82`) is the worked example — sourced from a decompile, attributed as such in
-  `Interpreter.swift`, gated by a test that stops it ever writing `spo2Pct`, and still a candidate
-  because the cross-device evidence is split. See [`ATTRIBUTION.md`](../ATTRIBUTION.md).
-
-  This matters because third-party WHOOP projects are frequently decompile-derived. "It came from a
-  decompile" doesn't by itself rule a finding out; **copying their implementation does**, and so does
-  shipping a metric on an unvalidated one.
 - **Licensing.** By opening a pull request you agree your contribution is licensed under the same
   [PolyForm Noncommercial License 1.0.0](../LICENSE) as the rest of NOOP. Forks and personal,
   non-commercial use are welcome under those terms.
@@ -712,16 +696,16 @@ NOOP follows [Semantic Versioning](https://semver.org) — `MAJOR.MINOR.PATCH`:
 
 The three parts are independent counters, **not** decimals: `2.0.10` follows `2.0.9`, and there's no
 "next number after `1.99`" — a new feature line is `2.1.0`, not `1.100`. The marketing version lives
-in `project.yml` (`MARKETING_VERSION`) and `android/app/build.gradle.kts` (`versionName`); the build
-numbers (`CFBundleVersion` / `versionCode`) increment independently on every release.
+in `project.yml` (`MARKETING_VERSION`); `CURRENT_PROJECT_VERSION` is the Apple build number and must
+increase monotonically for releases.
 
 ---
 
 ## Roadmap
 
-NOOP's logic already lives in cross-platform packages, so most platform work is app-layer wiring
-rather than rewrites of the core. Today the **macOS app is the working reference implementation**
-and **Android ships as a full app**; the items below are planned, experimental, or deferred.
+NOOP's logic already lives in shared Swift packages, so most Apple-platform work is app-layer wiring
+rather than rewrites of the core. Today macOS and iOS/iPadOS ship from this fork; the optional Watch
+companion ships inside the Full IPA. Android runs the same core and is in testing.
 Contributions toward these are welcome — open an issue to coordinate first.
 
 ### Other platforms
@@ -730,21 +714,14 @@ Contributions toward these are welcome — open an issue to coordinate first.
   `WhoopProtocol/Resources/whoop_protocol.json` and the framing/CRC rules are language-agnostic, so
   the wire behavior is portable; the work is a Windows BLE stack + UI re-implementation that matches
   the shared packages' behavior.
-- **Android (shipped).** A full, native Kotlin/Gradle client lives under `android/`, re-implementing
-  the same wire protocol against Android's BLE stack — it pairs, offloads, persists and scores
-  on-device, and imports WHOOP / Apple Health / Health Connect. Pre-built APKs are in
-  [Releases](https://github.com/ryanbr/noop/releases). Continued real-hardware testing across more devices is always welcome
-  (an emulator can't reach a physical strap).
-- **iOS (build-from-source target on `main`).** iOS was folded into `main` in v1.94 as a first-class
-  build-from-source target — the `NOOPiOS` and `NOOPiOSWidgets` schemes (app target plus widgets, a
-  Live Activity, and HealthKit), built against current code in Xcode, with CI compiling both macOS and
-  iOS on every change. It is **build-it-yourself only, intentionally not shipped:** iOS has no
-  anonymous distribution path (the App Store and TestFlight both require a real Apple Developer
-  identity), which is at odds with NOOP staying anonymous, so there are no pre-built downloads. Every
-  package declares `.iOS(.v16)` and guards UI-framework code with `#if canImport(UIKit)/AppKit`, so
-  the shared core and analytics run unmodified — results match macOS. It is newer and less
-  battle-tested than macOS/Android (live BLE on a real iPhone isn't fully validated yet), so
-  on-hardware testing is especially welcome; [`IOS.md`](IOS.md) is the detailed guide.
+- **Android (testing).** A Kotlin/Compose shell around the shared Swift core (`Packages/StrandCore`
+  through `Packages/NoopCoreJNI`), restored 2026-10-25; Room is gone from the app since 2026-11-01. See
+  [`fork/android/STATUS.md`](fork/android/STATUS.md) and [`fork/android/TESTING.md`](fork/android/TESTING.md).
+- **iOS (unsigned release).** iOS is a first-class target — the `NOOPiOS` and
+  `NOOPiOSWidgets` schemes (app target plus widgets, a Live Activity, and HealthKit), built against
+  current code in Xcode. The fork publishes an intentionally unsigned IPA for AltStore and SideStore:
+  the sideloader signs it with each user's own Apple ID, keeping the project free of an App Store,
+  TestFlight, or project-owned Apple Developer identity. See [IOS.md](IOS.md) for the source URL.
 
 ### Deferred ideas
 

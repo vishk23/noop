@@ -1,6 +1,7 @@
 import SwiftUI
 import StrandDesign
 import WhoopStore
+import StrandCore
 
 /// iOS/macOS parity twin of Android's 5/MG Raw Data Collector screen.
 struct RawDataCollectorView: View {
@@ -29,7 +30,7 @@ struct RawDataCollectorView: View {
 
     var body: some View {
         ScreenScaffold(
-            title: "5/MG Raw Data Collector",
+            title: "Raw Data Collector",
             subtitle: "Record a bounded 100 Hz motion session and export its complete timeline."
         ) {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
@@ -166,7 +167,7 @@ struct RawDataCollectorView: View {
                 Text(session.active ? String(localized: "Export status: recording")
                      : String(localized: "IMU: \(coverageText)"))
                     .font(StrandFont.caption)
-                    .foregroundStyle(session.active ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(session.active ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
                 if let exportedAt = session.lastExportedAtMs {
                     Text(String(localized: "Last exported \(Self.time(exportedAt)) · export remains available"))
                         .font(StrandFont.caption)
@@ -250,6 +251,7 @@ struct RawDataCollectorView: View {
                         }
                     }
                 }
+                .forgeListBackground()
                 .navigationTitle(initial.markerId == nil ? "Add marker" : "Edit marker")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { markerDraft = nil } }

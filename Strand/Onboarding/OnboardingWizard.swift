@@ -1,7 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import StrandDesign
+import StrandCore
 import WhoopStore
+import StrandCore
 import UserNotifications
 
 // MARK: - OnboardingWizard
@@ -11,7 +13,7 @@ import UserNotifications
 // that fills as you advance, Back always available, and a forward CTA per step.
 //
 // Steps:
-//  1 Welcome           — NOOP + "all your data, none of the cloud"
+//  1 Welcome           — NOOP + "Forge your form, day by day."
 //  2 What it does      — 3 calm value slides
 //  3 Bluetooth priming — explain BEFORE the OS prompt
 //  4 Wear & wake       — put your strap on, make sure it's charged
@@ -38,13 +40,55 @@ public struct OnboardingWizard: View {
     // handles the bond→celebration transition without re-rendering the root.
 
     private enum Step: Int, CaseIterable {
-        case welcome, what, expectations, bluetooth, wear, scan, bonded, profile, importData, notifications, appearance, done
+        case welcome, what, expectations, device, watch, ring, bluetooth, wear, scan, bonded, profile, priorities, tiles,
+             importData, backup, memory, notifications, appearance, done
 
         var isFirst: Bool { self == .welcome }
         var isLast: Bool { self == .done }
+
+        /// The steps this platform walks for the chosen device. What matters to the wearer, the tiles it proposes
+        /// and the backup are the phone's (onboarding round 7): the Mac has no Forge Today and keeps its backup in
+        /// its own pane. The device choice is the phone's too (NOOP without a strap, 2026-12-09): an Apple Watch
+        /// skips Bluetooth, wearing and the scan, and gets its own step with Apple Health instead. An Oura ring
+        /// (2026-12-10) gets its own step too, which opens the ring takeover the Devices screen already has.
+        static func flow(_ device: OnboardingDevice) -> [Step] {
+            #if os(iOS)
+            switch device {
+            case .strap: return allCases.filter { ![.watch, .ring].contains($0) }
+            case .appleWatch: return allCases.filter { ![.ring, .bluetooth, .wear, .scan, .bonded].contains($0) }
+            case .oura: return allCases.filter { ![.watch, .bluetooth, .wear, .scan, .bonded].contains($0) }
+            }
+            #else
+            return allCases.filter { ![.device, .watch, .ring, .priorities, .tiles, .backup, .memory].contains($0) }
+            #endif
+        }
     }
 
-    @State private var step: Step = .welcome
+    /// The device the wearer sets up with, chosen on the device step.
+    @State private var device: OnboardingDevice = .strap
+    private var flow: [Step] { Step.flow(device) }
+    private var stepIndex: Int { flow.firstIndex(of: step) ?? 0 }
+
+    /// The packages picked on the priorities step, in the order they were tapped (onboarding round 7).
+    @State private var picked: [OnboardingPackage] = []
+    /// Tiles the wearer took off the proposal on the tiles step.
+    @State private var droppedTiles: Set<OnboardingTile> = []
+
+    @State private var step: Step = Self.initialStep
+    @ObservedObject private var ambience = OnboardingAmbience.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    /// `--onboarding-step <name>` in a DEBUG build opens the wizard on that step, for simulator checks.
+    private static var initialStep: Step {
+        #if DEBUG
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--onboarding-step"), i + 1 < args.count,
+           let match = Step.allCases.first(where: { "\($0)" == args[i + 1] }) {
+            return match
+        }
+        #endif
+        return .welcome
+    }
     @State private var glow = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Low Power Mode / "Reduce motion in NOOP" pose these looping glows still too. Onboarding is
@@ -55,6 +99,10 @@ public struct OnboardingWizard: View {
     public var body: some View {
         ZStack {
             background
+            #if os(iOS)
+            // The day the steps walk through (onboarding round 7): first light on the first page, the summit at the end.
+            OnboardingDayPicture(progress: progress, still: poseStill, hero: step == .welcome || step == .done)
+            #endif
 
             VStack(spacing: 0) {
                 // Top chrome: a small back affordance + a step counter.
@@ -68,13 +116,20 @@ public struct OnboardingWizard: View {
                     case .welcome:    WelcomeStep()
                     case .what:       WhatItDoesStep()
                     case .expectations: ExpectationsStep()
+                    case .device:     DeviceStep(device: $device)
+                    case .watch:      WatchSetupStep()
+                    case .ring:       RingSetupStep()
                     case .bluetooth:  BluetoothStep()
                     case .wear:       WearStep()
                     case .scan:       ScanStep(advance: advance)
                     case .bonded:     BondedStep()
                     case .profile:    ProfileStep()
+                    case .priorities: PrioritiesStep(picked: $picked)
+                    case .tiles:      TilesStep(tiles: OnboardingPackage.tiles(for: picked), dropped: $droppedTiles)
                     case .importData: ImportStep()
-                    case .notifications: NotificationsStep()
+                    case .backup:     BackupStep()
+                    case .memory:     MemoryStep()
+                    case .notifications: NotificationsStep(device: device)
                     case .appearance: AppearanceStep()
                     case .done:       DoneStep()
                     }
@@ -95,7 +150,18 @@ public struct OnboardingWizard: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(StrandPalette.surfaceBase.ignoresSafeArea())
         // Reduce Motion: leave the ambient bloom at its resting frame (no breathing).
-        .onAppear { if !poseStill { glow = true } }
+        .onAppear {
+            if !poseStill { glow = true }
+            ambience.follow(progress: progress)
+            ambience.resumeIfWanted()
+        }
+        // The sound walks through the day with the steps.
+        .onChangeCompat(of: step) { _ in ambience.follow(progress: progress) }
+        // The sound belongs to the onboarding on screen: quiet in the background, gone once the wizard is.
+        .onChangeCompat(of: scenePhase) { phase in
+            if phase == .active { ambience.resumeIfWanted() } else { ambience.pause() }
+        }
+        .onDisappear { ambience.finish() }
         // Isolated live observation — a hidden watcher slides Scan → celebration on bond
         // without subscribing the whole wizard to per-tick updates.
         .background(BondWatcher(onBonded: handleBond))
@@ -138,7 +204,7 @@ public struct OnboardingWizard: View {
     private var topBar: some View {
         HStack {
             if step.isFirst {
-                Color.clear.frame(width: 64, height: 28)
+                Color.clear.frame(width: 64, height: 44)
             } else {
                 Button(action: back) {
                     HStack(spacing: 6) {
@@ -147,6 +213,8 @@ public struct OnboardingWizard: View {
                     }
                     .font(StrandFont.subhead)
                     .foregroundStyle(StrandPalette.textSecondary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Back")
@@ -154,7 +222,19 @@ public struct OnboardingWizard: View {
 
             Spacer()
 
-            Text("\(step.rawValue + 1) / \(Step.allCases.count)")
+            // The calm sound, always one tap away (onboarding round 7); on from the start, switching it off is
+            // remembered. A full 44-point target.
+            Button { ambience.toggle(); ambience.follow(progress: progress) } label: {
+                Image(systemName: ambience.enabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(ambience.enabled ? StrandPalette.forgeEmber : StrandPalette.textTertiary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(ambience.enabled ? "Sound off" : "Calm sound"))
+
+            Text("\(stepIndex + 1) / \(flow.count)")
                 .font(StrandFont.captionNumber)
                 .foregroundStyle(StrandPalette.textTertiary)
         }
@@ -178,8 +258,8 @@ public struct OnboardingWizard: View {
     }
 
     private var progress: Double {
-        guard Step.allCases.count > 1 else { return 1 }
-        return Double(step.rawValue) / Double(Step.allCases.count - 1)
+        guard flow.count > 1 else { return 1 }
+        return Double(stepIndex) / Double(flow.count - 1)
     }
 
     private var ctaTitle: String {
@@ -187,15 +267,20 @@ public struct OnboardingWizard: View {
         case .welcome:    return String(localized: "Get Started")
         case .what:       return String(localized: "Continue")
         case .expectations: return String(localized: "I understand")
+        case .device, .watch, .ring: return String(localized: "Continue")
         case .bluetooth:  return String(localized: "Continue")
         case .wear:       return String(localized: "I'm wearing it")
         case .scan:       return String(localized: "Continue")
         case .bonded:     return String(localized: "Continue")
         case .profile:    return String(localized: "Save & Continue")
+        case .priorities: return picked.isEmpty ? String(localized: "Skip for now") : String(localized: "Continue")
+        case .tiles:      return String(localized: "Set up my Today")
         case .importData: return String(localized: "Continue")
+        case .backup:     return String(localized: "Continue")
+        case .memory:     return String(localized: "Continue")
         case .notifications: return String(localized: "Continue")
         case .appearance: return String(localized: "Continue")
-        case .done:       return String(localized: "Enter NOOP")
+        case .done:       return String(localized: "Enter NOOP Forge")
         }
     }
 
@@ -209,6 +294,18 @@ public struct OnboardingWizard: View {
 
     private func primaryAction() {
         if step.isLast {
+            rememberDeviceChoice()
+            ambience.finish()
+            #if os(iOS)
+            // The tour on Today starts as the onboarding ends (round 7): four things to do once, by hand.
+            HelpTour.start()
+            // Someone who chose no look gets Daylight, the one the concept settled on for a first start.
+            if UserDefaults.standard.object(forKey: NoopVisualStyle.ForgeColorProfile.storageKey) == nil {
+                ForgeLook.daylight.apply()
+                ForgeDesignPrefs.applyStoredProfile()
+            }
+            #endif
+            FirstWeekLine.markStart(todayKey: LogicalDay.key(Date()))
             onFinished()
         } else {
             advance()
@@ -241,14 +338,40 @@ public struct OnboardingWizard: View {
         advanceStep()
     }
 
+    /// The presenter stores the choice as the device (`AppModel.applySetupDeviceChoice`) once setup is closed.
+    private func rememberDeviceChoice() {
+        UserDefaults.standard.set(device.rawValue, forKey: OnboardingDevice.storageKey)
+    }
+
     private func advanceStep() {
-        guard let next = Step(rawValue: step.rawValue + 1) else { onFinished(); return }
-        withAnimation(StrandMotion.gentle) { step = next }
+        if step == .tiles { applyTiles() }
+        let flow = self.flow
+        guard stepIndex + 1 < flow.count else {
+            rememberDeviceChoice()
+            ambience.finish()
+            // The first week starts now; an import of older nights later does not end it (`FirstWeekLine`).
+            FirstWeekLine.markStart(todayKey: LogicalDay.key(Date()))
+            onFinished()
+            return
+        }
+        withAnimation(StrandMotion.gentle) { step = flow[stepIndex + 1] }
     }
 
     private func back() {
-        guard let prev = Step(rawValue: step.rawValue - 1) else { return }
-        withAnimation(StrandMotion.gentle) { step = prev }
+        guard stepIndex > 0 else { return }
+        withAnimation(StrandMotion.gentle) { step = flow[stepIndex - 1] }
+    }
+
+    /// Leaving the tiles step sets Today up: the kept tiles in their proposed order replace the first set, and
+    /// the picks are kept so the app knows what matters to the wearer.
+    private func applyTiles() {
+        OnboardingPriorities.save(picked)
+        #if os(iOS)
+        let kept = OnboardingPackage.tiles(for: picked).filter { !droppedTiles.contains($0) }
+        // Every tile dropped leaves Today's default layout rather than an empty page.
+        let widgets = kept.compactMap(ForgeTodayWidget.init(onboarding:))
+        if !widgets.isEmpty { ForgeTodayWidgetStore.shared.replace(with: widgets) }
+        #endif
     }
 
     private var stepTransition: AnyTransition {
@@ -272,32 +395,138 @@ private struct BondWatcher: View {
 
 // MARK: - Step 1 · Welcome
 
+/// The NOOP Forge mark the onboarding opens and closes with (owner 2026-11-28): the app icon itself, as it sits on
+/// the home screen, in its light or dark form.
+private struct ForgeWelcomeMark: View {
+    var size: CGFloat = 120
+    var body: some View {
+        #if os(iOS)
+        let shape = RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+        Image("forge-welcome-icon")
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size, height: size)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+            .shadow(color: StrandPalette.forgeEmber.opacity(0.35), radius: 16, y: 6)
+            .accessibilityHidden(true)
+        #else
+        ForgeMark(size: size * 0.8)
+        #endif
+    }
+}
+
 private struct WelcomeStep: View {
     @State private var appear = false
+    private var welcomeMark: some View { ForgeWelcomeMark() }
+
     var body: some View {
         StepShell {
             VStack(spacing: 24) {
                 Spacer()
-                // The hero mark — the Engraved titanium BrandMark (open gold ring +
-                // core dot on a brushed-titanium tile). Clean and flat; it draws in
-                // with a calm scale + fade, no glow.
-                BrandMark(size: 120)
+                // The NOOP Forge mark (owner 2026-11-28): the app icon itself, as it sits on the home screen, in its
+                // light or dark form. It draws in with a calm scale and fade.
+                welcomeMark
                     .scaleEffect(appear ? 1 : 0.92)
                     .opacity(appear ? 1 : 0)
-                Text("all your data, none of the cloud")
-                    .font(StrandFont.title2)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                // The Forge line (owner 2026-11-28: "einen motivierenden Satz"): the promise of the name, said once
+                // and big, with the privacy promise in the sentence under it.
+                Text("Forge your form, day by day.")
+                    .font(StrandFont.title1)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                    .multilineTextAlignment(.center)
                     .opacity(appear ? 1 : 0)
-                Text("A private window into your recovery, sleep and strain. Read straight from your strap, kept only on \(Platform.deviceNounPhrase).")
+                Text("Your strap or watch measures, NOOP Forge shows what to do with it. Everything stays on \(Platform.deviceNounPhrase).")
                     .font(StrandFont.body)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
                     .opacity(appear ? 1 : 0)
+                // The calm sound plays from the start; this says so and turns it off with one tap.
+                WelcomeSoundInvite()
+                    .opacity(appear ? 1 : 0)
                 Spacer()
+                // A new phone with a backup from the old one starts from that backup instead of from nothing
+                // (package E).
+                WelcomeRestore()
+                    .opacity(appear ? 1 : 0)
             }
         }
         .onAppear { withAnimation(StrandMotion.hero) { appear = true } }
+    }
+}
+
+/// "Restore from a backup" on the first page (package E, decision 4 of 2026-12-17): a new phone picks the backup file
+/// from the old one, NOOP restores it and starts again, and setup is skipped because the backup brings the history
+/// and the settings. A new install has nothing to protect, so no safety copy is written first.
+private struct WelcomeRestore: View {
+    @State private var busy = false
+    @State private var restored = false
+    @State private var problem: String?
+    @State private var oversize: String?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button { run(allowOversize: false) } label: {
+                if busy {
+                    ProgressView()
+                } else {
+                    Label(String(localized: "Restore from a backup"), systemImage: "arrow.counterclockwise")
+                        .font(StrandFont.subhead)
+                }
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(StrandPalette.textSecondary)
+            .disabled(busy)
+            Text("Moving to a new device? Pick the backup file you made on the old one.")
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textTertiary)
+                .multilineTextAlignment(.center)
+        }
+        .alert(String(localized: "Backup restored"), isPresented: $restored) {
+            Button { finish(); AppRestart.now() } label: { AppRestart.buttonTitle }
+            Button("Later", role: .cancel) { finish() }
+        } message: {
+            AppRestart.explanation
+        }
+        .alert(String(localized: "Backup problem"), isPresented: Binding(
+            get: { problem != nil }, set: { if !$0 { problem = nil } }
+        )) {
+            Button("OK", role: .cancel) { problem = nil }
+        } message: { Text(problem ?? "") }
+        .alert(String(localized: "Backup problem"), isPresented: Binding(
+            get: { oversize != nil }, set: { if !$0 { oversize = nil } }
+        )) {
+            Button("Restore") { oversize = nil; run(allowOversize: true) }
+            Button("Cancel", role: .cancel) { oversize = nil }
+        } message: { Text(oversize ?? "") }
+    }
+
+    private func run(allowOversize: Bool) {
+        busy = true
+        Task {
+            let result = await DataBackup.runImport(allowOversize: allowOversize)
+            busy = false
+            switch result {
+            case .imported:
+                restored = true
+            case .cancelled:
+                break
+            case .failure(let message):
+                problem = message
+            case .restoreTooLarge(let name, let limit):
+                let cap = ByteCountFormatter.string(fromByteCount: limit, countStyle: .file)
+                oversize = String(localized: "\(name) is larger than the \(cap) NOOP restores without asking. That limit guards against a malicious archive expanding to fill this \(Platform.deviceNoun) — a backup you exported yourself is not that. Restoring it needs the space the database will take. You'll be asked to choose the file again.")
+            case .exported, .exportedOversize:
+                break
+            }
+        }
+    }
+
+    /// The backup brought the history and the settings: setup is done, and What's New does not follow it.
+    private func finish() {
+        UserDefaults.standard.set(true, forKey: "noop.onboarded")
+        UserDefaults.standard.set(AppChangelog.currentVersion, forKey: "noop.lastSeenChangelogVersion")
     }
 }
 
@@ -307,33 +536,51 @@ private struct WhatItDoesStep: View {
     private struct Slide: Identifiable {
         let id = UUID()
         let icon: String
-        let tint: Color
+        /// Its colour as an `AppleInspiredColorRole`, drawn as the onboarding's own symbol tile.
+        let role: String
         let title: String
         let body: String
     }
 
     private let slides: [Slide] = [
         .init(icon: "circle.dashed.inset.filled",
-              tint: StrandPalette.accent,
-              title: String(localized: "See recovery, beautifully"),
-              body: String(localized: "A signature ring distils HRV, resting heart rate and sleep into one calm read on whether to push or rest.")),
+              role: "green",
+              title: String(localized: "Your day in three numbers"),
+              body: String(localized: "Charge, Effort and Rest show how ready you are, how much you did and how well you slept.")),
         .init(icon: "waveform.path.ecg",
-              tint: StrandPalette.accent,
-              title: String(localized: "Watch your heart, live"),
-              body: String(localized: "Connect a WHOOP, a heart-rate strap or a gym machine and watch each beat in real time: heart rate, variability and zones as they happen. Already have history elsewhere? Import it from WHOOP, Apple Health, Oura, Fitbit or Garmin.")),
+              role: "red",
+              title: String(localized: "Your pulse, live"),
+              body: String(localized: "Connect a WHOOP, a chest strap or a gym machine and see every beat as it happens. No strap? A watch works too. Your history from WHOOP, Apple Health, Oura, Fitbit or Garmin comes along.")),
         .init(icon: "lock.shield",
-              tint: StrandPalette.statusPositive,
-              title: String(localized: "Own your data, offline"),
-              body: String(localized: "Everything lives on \(Platform.deviceNounPhrase). No account, no sync, no cloud. Your thread is yours alone.")),
+              role: "blue",
+              title: String(localized: "Your data stays with you"),
+              body: String(localized: "Everything is stored on \(Platform.deviceNounPhrase). No account, no cloud, nobody reading along.")),
     ]
 
+    /// "How accurate is this?": the scores are introduced here, so what they rest on is one tap away.
+    @State private var showsAccuracy = false
+
     var body: some View {
-        StepShell(title: String(localized: "What NOOP does"), subtitle: String(localized: "Three quiet promises.")) {
+        StepShell(title: String(localized: "What NOOP does"), subtitle: String(localized: "Three things up front.")) {
             VStack(spacing: 14) {
                 ForEach(Array(slides.enumerated()), id: \.element.id) { index, slide in
                     SlideRow(slide: slide, index: index)
                 }
+                Button { showsAccuracy = true } label: {
+                    Text(AccuracyText.onboardingLink)
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.accent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
+        }
+        .sheet(isPresented: $showsAccuracy) {
+            NavigationStack { AccuracyView(onClose: { showsAccuracy = false }) }
+                #if os(macOS)
+                .frame(minWidth: 480, minHeight: 560)
+                #endif
         }
     }
 
@@ -344,14 +591,7 @@ private struct WhatItDoesStep: View {
         var body: some View {
             StrandCard {
                 HStack(spacing: 16) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(slide.tint.opacity(0.14))
-                            .frame(width: 46, height: 46)
-                        Image(systemName: slide.icon)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(slide.tint)
-                    }
+                    OnboardingIcon(symbol: slide.icon, role: slide.role, size: 44)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(slide.title)
                             .font(StrandFont.headline)
@@ -377,17 +617,15 @@ private struct WhatItDoesStep: View {
 
 private struct ExpectationsStep: View {
     @State private var shown = false
+    /// The rows' colours in turn, so each reads as its own point, as the choices later in the flow do.
+    static let roles = ["purple", "blue", "orange", "teal", "pink"]
     var body: some View {
         StepShell(title: String(localized: "What to expect"),
-                  subtitle: String(localized: "A few honest words, so nothing's a surprise.")) {
+                  subtitle: String(localized: "So nothing surprises you later.")) {
             VStack(spacing: 12) {
                 ForEach(Array(AppChangelog.expectations.enumerated()), id: \.element.id) { index, e in
                     HStack(alignment: .top, spacing: 14) {
-                        Image(systemName: e.icon)
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(StrandPalette.accent)
-                            .frame(width: 26)
-                            .padding(.top, 2)
+                        OnboardingIcon(symbol: e.icon, role: Self.roles[index % Self.roles.count], size: 32)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(e.title).font(StrandFont.headline)
                                 .foregroundStyle(StrandPalette.textPrimary)
@@ -426,11 +664,7 @@ private struct ExpectationsStep: View {
     /// identical to the rest of the list.
     private func expectationRow(icon: String, title: String, body: String) -> some View {
         HStack(alignment: .top, spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(StrandPalette.accent)
-                .frame(width: 26)
-                .padding(.top, 2)
+            OnboardingIcon(symbol: icon, role: "indigo", size: 32)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(StrandFont.headline)
                     .foregroundStyle(StrandPalette.textPrimary)
@@ -456,7 +690,7 @@ private struct BluetoothStep: View {
     @ObservedObject private var motion = NoopMotionState.shared
     private var poseStill: Bool { motion.poseStill(reduceMotion) }
     var body: some View {
-        StepShell(title: String(localized: "A quick word before we connect"),
+        StepShell(title: String(localized: "Before we connect"),
                   subtitle: String(localized: "\(Platform.deviceNoun) will ask for Bluetooth in a moment.")) {
             VStack(spacing: 24) {
                 ZStack {
@@ -476,14 +710,14 @@ private struct BluetoothStep: View {
 
                 InfoCard(
                     icon: "lock.fill",
-                    tint: StrandPalette.statusPositive,
+                    role: "green",
                     title: String(localized: "Nothing leaves your \(Platform.deviceNoun)"),
-                    message: String(localized: "NOOP talks to your strap directly over Bluetooth Low Energy. There's no server in the middle. The connection is local, and so is every reading it pulls in.")
+                    message: String(localized: "NOOP talks to your strap directly over Bluetooth. No server in between: every reading stays on this device.")
                 )
 
                 Text("When the system prompt appears, choose Allow so NOOP can find your strap.")
                     .font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 460)
             }
@@ -537,9 +771,9 @@ private struct ScanStep: View {
 
     var body: some View {
         StepShell(title: String(localized: "Find your strap"),
-                  subtitle: live.bonded ? String(localized: "Bonded. You're set.") : String(localized: "Pick your strap below, then tap Scan. NOOP will find it.")) {
+                  subtitle: live.bonded ? String(localized: "Connected. Let's go.") : String(localized: "Pick your strap below, then tap Scan. NOOP will find it.")) {
             VStack(spacing: 24) {
-                RadarSweep(active: scanning && !live.bonded, bonded: live.bonded)
+                RadarSweep(active: scanning && !live.bonded && !live.strapRadio.isProblem, bonded: live.bonded)
                     .frame(width: 220, height: 220)
 
                 statusLine
@@ -561,7 +795,7 @@ private struct ScanStep: View {
                     // Proactive 5/MG guidance (#130): the strap bonds to one host at a time, so a scan
                     // here finds nothing while it's still paired in the official WHOOP app.
                     if selectedModel == .whoop5mg {
-                        Text("WHOOP 5.0/MG pairs with one app at a time. If nothing's found, unpair it in the official WHOOP app and fully close that app, then Scan.")
+                        Text("WHOOP 5.0/MG pairs with one app at a time. If nothing is found, make sure no other phone or app is connected to it, then Scan. Keep the strap away from the official WHOOP app: it can install firmware that locks the strap for NOOP.")
                             .font(StrandFont.footnote)
                             .foregroundStyle(StrandPalette.textSecondary)
                             .multilineTextAlignment(.center)
@@ -569,22 +803,29 @@ private struct ScanStep: View {
                             .frame(maxWidth: 360)
                     }
 
-                    Button(action: { startScan() }) {
-                        Label(scanning ? "Scanning…" : "Scan", systemImage: "dot.radiowaves.left.and.right")
+                    if live.strapRadio.isProblem {
+                        // The system named the reason, so the search and its "that's normal" would be wrong here.
+                        StrapRadioNotice(radio: live.strapRadio)
+                            .frame(maxWidth: 480)
+                            .transition(.opacity)
+                    } else {
+                        Button(action: { startScan() }) {
+                            Label(scanning ? "Scanning…" : "Scan", systemImage: "dot.radiowaves.left.and.right")
+                        }
+                        .buttonStyle(SecondaryButtonStyle())
+                        .disabled(scanning)
+
+                        DisclosureToggle(open: $showHelp, label: String(localized: "Don't see it?"))
+
+                        if showHelp { reassurance }
                     }
-                    .buttonStyle(SecondaryButtonStyle())
-                    .disabled(scanning)
-
-                    DisclosureToggle(open: $showHelp, label: String(localized: "Don't see it?"))
-
-                    if showHelp { reassurance }
 
                     // WHOOP is NOOP's primary band, so onboarding leads with it — but it isn't required.
                     // Make that obvious so a non-WHOOP user doesn't feel stuck here: they can continue now
                     // and pair a heart-rate strap or import data afterwards (in Devices / Data Sources).
                     Text("No WHOOP? You can still continue. Pair a heart-rate strap (Polar, Wahoo, Coospo, Garmin HRM…) or a gym machine under Devices, or import from WHOOP, Apple Health, Oura, Fitbit, Garmin and more under Data Sources. You can do either any time.")
                         .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
+                        .foregroundStyle(StrandPalette.textSecondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: 360)
@@ -600,6 +841,8 @@ private struct ScanStep: View {
                 StatePill("Connected", tone: .positive)
             } else if live.connected {
                 StatePill("Connecting…", tone: .warning, pulsing: true)
+            } else if live.strapRadio.isProblem {
+                StatePill("Not connected", tone: .warning, showsDot: false)
             } else if scanning {
                 StatePill("Searching", tone: .accent, pulsing: true)
             } else {
@@ -635,7 +878,7 @@ private struct ScanStep: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     Image(systemName: "info.circle.fill")
-                        .foregroundStyle(StrandPalette.statusWarning)
+                        .foregroundStyle(StrandPalette.statusWarningForeground)
                     Text("Don't see it? That's normal.")
                         .font(StrandFont.headline)
                         .foregroundStyle(StrandPalette.textPrimary)
@@ -706,8 +949,28 @@ private struct BondedStep: View {
                     Text(batteryLine)
                         .font(StrandFont.body)
                         .foregroundStyle(StrandPalette.textSecondary)
+                    // The first real moment (onboarding round 7): the wearer's own heart, live, before anything else.
+                    if let bpm = live.heartRate {
+                        Label(String(localized: "Your heart right now: \(bpm) beats a minute."), systemImage: "heart.fill")
+                            .font(StrandFont.headline)
+                            .foregroundStyle(StrandPalette.statusPositive)
+                            .contentTransition(.numericText())
+                            .padding(.top, 6)
+                    }
                 }
                 .opacity(bloom ? 1 : 0)
+                // Said at pairing, from the strap's own hello: a locked strap keeps its history, and the wearer
+                // should know before the first morning shows a thin night. The firmware major 50 is the 5/MG.
+                let access = StrapHistoryAccess.current(
+                    live, isWhoop5: live.strapLockState != nil || (live.strapFirmware?.hasPrefix("50.") ?? false))
+                if access != .open {
+                    StrapHistoryAccessNote(access: access)
+                        .padding(NoopMetrics.cardPadding)
+                        .frame(maxWidth: 460, alignment: .leading)
+                        .background(StrandPalette.surfaceRaised,
+                                    in: RoundedRectangle(cornerRadius: NoopMetrics.groupedRadius, style: .continuous))
+                        .transition(.opacity)
+                }
                 Spacer()
             }
         }
@@ -747,10 +1010,20 @@ private struct ProfileStep: View {
 
     var body: some View {
         StepShell(title: String(localized: "About you"),
-                  subtitle: String(localized: "So your zones, calories and baselines are accurate.")) {
+                  subtitle: String(localized: "So zones, calories and your usual values fit you.")) {
             VStack(spacing: 16) {
                 StrandCard {
                     VStack(spacing: 18) {
+                        // The name the app and the coach call the wearer by (owner 2026-12-13), as Android's setup.
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Your name").strandOverline()
+                            TextField("Your name", text: $profile.name)
+                                .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled()
+                        }
+
+                        Divider().overlay(StrandPalette.hairline)
+
                         // #146: capture a date of birth so age advances on its own instead of going stale.
                         DatePicker(selection: $profile.dateOfBirth,
                                    in: ProfileStore.dateOfBirthRange,
@@ -758,7 +1031,7 @@ private struct ProfileStep: View {
                             FieldRow(label: String(localized: "Date of birth"),
                                      value: String(localized: "\(profile.age) yrs"))
                         }
-                        .tint(StrandPalette.accent)
+                        .appleInspiredTint("health")
 
                         Divider().overlay(StrandPalette.hairline)
 
@@ -852,10 +1125,15 @@ private struct ImportStep: View {
 
                 InfoCard(
                     icon: "clock.arrow.circlepath",
-                    tint: StrandPalette.accent,
-                    title: String(localized: "History fills the dashboard immediately"),
+                    role: "blue",
+                    title: String(localized: "Your history shows up right away"),
                     message: String(localized: "A WHOOP export backfills recovery, strain, sleep and workouts. Apple Health can add HR, HRV, sleep, SpO₂, steps, workouts and weight.")
                 )
+
+                #if os(iOS)
+                OnboardingAppleHealthConnect()
+                    .frame(maxWidth: 480)
+                #endif
 
                 StrandCard {
                     VStack(spacing: 10) {
@@ -880,7 +1158,7 @@ private struct ImportStep: View {
                 if model.hasActiveImport {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(StrandPalette.accent)
+                        .appleInspiredTint("health")
                 }
 
                 // Show the summary for the source the user last imported, styled off the typed
@@ -888,7 +1166,7 @@ private struct ImportStep: View {
                 if let summary = lastSummary {
                     Text(summary)
                         .font(StrandFont.subhead)
-                        .foregroundStyle(model.importFailed(importKind) ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                        .foregroundStyle(model.importFailed(importKind) ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 460)
                 }
@@ -925,7 +1203,15 @@ private struct ImportStep: View {
     }
 
     private func handleImportResult(_ result: Result<[URL], Error>, for target: ImportTarget) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
+        let url: URL
+        switch result {
+        case .success(let urls):
+            guard let first = urls.first else { return }
+            url = first
+        case .failure(let error):
+            model.failImport(target == .whoop ? .whoop : .appleHealth, error: error)
+            return
+        }
         switch target {
         case .whoop:
             model.importWhoop(url: url)
@@ -963,6 +1249,9 @@ private struct ImportStep: View {
 // MARK: - Step 9 · Notifications (wrist alerts priming)
 
 private struct NotificationsStep: View {
+    /// The device chosen earlier. An Apple Watch has no strap to tap: NOOP's alerts reach it as any iPhone
+    /// notification does, so the step says that instead of promising a strap buzz.
+    var device: OnboardingDevice = .strap
     @State private var pulse = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Low Power Mode / "Reduce motion in NOOP" pose these looping glows still too. Onboarding is
@@ -989,13 +1278,38 @@ private struct NotificationsStep: View {
                 .frame(height: 130)
 
                 #if os(iOS)
+                if device == .appleWatch {
+                    InfoCard(
+                        icon: "applewatch.radiowaves.left.and.right",
+                        role: "green",
+                        title: String(localized: "On your wrist"),
+                        message: String(localized: "NOOP's reminders reach your Apple Watch like any notification from \(Platform.deviceNounPhrase). No need to reach for it.")
+                    )
+                    VStack(spacing: 12) {
+                        Checkline(text: String(localized: "Strain nudges and reminders show on your watch the moment they fire."))
+                        Checkline(text: String(localized: "Everything stays on \(Platform.deviceNounPhrase): no account, no cloud."))
+                    }
+                    .frame(maxWidth: 460)
+                } else if device == .oura {
+                    InfoCard(
+                        icon: "iphone.radiowaves.left.and.right",
+                        role: "green",
+                        title: String(localized: "On your phone"),
+                        message: String(localized: "The ring cannot buzz, so NOOP's reminders arrive as notifications on \(Platform.deviceNounPhrase).")
+                    )
+                    VStack(spacing: 12) {
+                        Checkline(text: String(localized: "Strain nudges and reminders show the moment they fire."))
+                        Checkline(text: String(localized: "Everything stays on \(Platform.deviceNounPhrase): no account, no cloud."))
+                    }
+                    .frame(maxWidth: 460)
+                } else {
                 // iOS gives an app no way to observe *other* apps' notifications, and the per-app picker
                 // behind it is NSWorkspace-based (macOS-only). So drop the cross-app relay claim here and
                 // keep only what iOS genuinely does: NOOP's own strain nudges + smart alarm buzz the strap
                 // directly over BLE.
                 InfoCard(
                     icon: "applewatch.radiowaves.left.and.right",
-                    tint: StrandPalette.statusPositive,
+                    role: "green",
                     title: String(localized: "A buzz, not a banner"),
                     message: String(localized: "NOOP taps your strap so an alert lands on your wrist instead of your screen. No need to reach for it. Everything stays on \(Platform.deviceNounPhrase).")
                 )
@@ -1005,10 +1319,11 @@ private struct NotificationsStep: View {
                     Checkline(text: String(localized: "It all stays on your strap and \(Platform.deviceNounPhrase): no account, no cloud."))
                 }
                 .frame(maxWidth: 460)
+                }
                 #else
                 InfoCard(
                     icon: "applewatch.radiowaves.left.and.right",
-                    tint: StrandPalette.statusPositive,
+                    role: "green",
                     title: String(localized: "A buzz, not a banner"),
                     message: String(localized: "When the \(Platform.deviceNoun) apps you choose send a notification, NOOP taps your strap: Slack, Calendar, Messages, whatever matters. Everything stays on \(Platform.deviceNounPhrase).")
                 )
@@ -1033,29 +1348,18 @@ private struct DoneStep: View {
         StepShell {
             VStack(spacing: 22) {
                 Spacer()
-                ZStack {
-                    Circle()
-                        .fill(StrandPalette.recovery100)
-                        .frame(width: 120, height: 120)
-                        .blur(radius: 64)
-                        .opacity(appear ? 0.5 : 0)
-                        .blendMode(.plusLighter)
-                    Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                        .font(.system(size: 52, weight: .light))
-                        .foregroundStyle(
-                            LinearGradient(gradient: StrandPalette.recoveryGradient,
-                                           startPoint: .topLeading, endPoint: .bottomTrailing)
-                        )
-                        .scaleEffect(appear ? 1 : 0.8)
-                        .opacity(appear ? 1 : 0)
-                }
-                .frame(height: 130)
+                // The flow closes on the mark it opened with (owner 2026-11-28: "Forge wie der Anfang"), over the
+                // evening picture of the day it walked through.
+                ForgeWelcomeMark(size: 104)
+                    .scaleEffect(appear ? 1 : 0.92)
+                    .opacity(appear ? 1 : 0)
 
                 VStack(spacing: 10) {
-                    Text("Your thread starts here.")
+                    Text("Welcome to NOOP Forge")
                         .font(StrandFont.title1)
                         .foregroundStyle(StrandPalette.textPrimary)
-                    Text("Every beat, every night, every day, woven into one quiet picture of you. Welcome to NOOP.")
+                        .multilineTextAlignment(.center)
+                    Text("From now on NOOP Forge learns what is normal for you. Your first week builds the baseline.")
                         .font(StrandFont.body)
                         .foregroundStyle(StrandPalette.textSecondary)
                         .multilineTextAlignment(.center)
@@ -1081,19 +1385,58 @@ private struct AppearanceStep: View {
         Binding(get: { AppearanceMode(rawValue: appearanceRaw) ?? .system },
                 set: { appearanceRaw = $0.rawValue })
     }
+    /// The colour profile, observed so a look's new colours redraw this page at once.
+    @AppStorage(NoopVisualStyle.ForgeColorProfile.storageKey) private var profileRaw = ""
+    @State private var look = ForgeLook.current()
+
     var body: some View {
         StepShell(title: String(localized: "Make it yours"),
                   subtitle: String(localized: "Choose how NOOP looks. The whole app updates as you tap. You can change this any time in Settings → Appearance.")) {
             VStack(spacing: 28) {
+                #if os(iOS)
+                // Four ready looks (onboarding round 7); light or dark below, every detail later in Settings.
+                VStack(spacing: 10) {
+                    ForEach(ForgeLook.allCases, id: \.self) { option in
+                        Button {
+                            option.apply()
+                            ForgeDesignPrefs.applyStoredProfile()
+                            profileRaw = UserDefaults.standard.string(forKey: NoopVisualStyle.ForgeColorProfile.storageKey) ?? ""
+                            withAnimation(StrandMotion.gentle) { look = option }
+                        } label: {
+                            HStack(spacing: 12) {
+                                OnboardingIcon(symbol: option.symbol, role: option.colorRole, size: 40)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                                    Text(option.blurb).font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                                OnboardingCheck(on: look == option, color: OnboardingIcon.color(option.colorRole),
+                                                tick: OnboardingIcon.glyph(option.colorRole))
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(StrandPalette.surfaceRaised))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(look == option ? OnboardingIcon.color(option.colorRole) : .clear, lineWidth: 2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(look == option ? .isSelected : [])
+                    }
+                }
+                .frame(maxWidth: 460)
+                #else
                 Image(systemName: "circle.lefthalf.filled")
                     .font(.system(size: 56, weight: .light))
                     .foregroundStyle(StrandPalette.accent)
                     .frame(height: 96)
+                #endif
                 SegmentedPillControl(AppearanceMode.allCases, selection: binding) { $0.label }
                     .frame(maxWidth: 320)
                 Text("System follows your \(Platform.deviceNoun)'s light or dark setting.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: 460)
@@ -1107,7 +1450,7 @@ private struct StepShell<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        ScrollView(.vertical) {
             VStack(spacing: 20) {
                 if title != nil || subtitle != nil {
                     VStack(spacing: 8) {
@@ -1131,6 +1474,7 @@ private struct StepShell<Content: View>: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
         }
+        .scrollIndicators(.hidden)
         #if os(iOS)
         // #697/#horizontal-swipe parity, see ScreenScaffold. First-run wizard, every step routes
         // through this one shell, so a single fix here covers the whole onboarding flow.
@@ -1246,11 +1590,11 @@ private struct ThreadProgress: View {
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(StrandPalette.hairline)
+                // One colour, the Forge ember of the mark the flow opens with (owner 2026-11-28: no rainbow).
                 Capsule()
-                    .fill(LinearGradient(gradient: StrandPalette.recoveryGradient,
-                                         startPoint: .leading, endPoint: .trailing))
+                    .fill(StrandPalette.forgeEmber)
                     .frame(width: max(6, geo.size.width * progress))
-                    .shadow(color: StrandPalette.recovery078.opacity(0.6), radius: 6)
+                    .shadow(color: StrandPalette.forgeEmber.opacity(0.45), radius: 6)
                     .animation(StrandMotion.gentle, value: progress)
             }
         }
@@ -1261,20 +1605,14 @@ private struct ThreadProgress: View {
 
 private struct InfoCard: View {
     let icon: String
-    let tint: Color
+    /// The symbol tile's colour, an `AppleInspiredColorRole`, as every other choice in the onboarding.
+    let role: String
     let title: String
     let message: String
     var body: some View {
         StrandCard {
             HStack(alignment: .top, spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(tint.opacity(0.14))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: icon)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(tint)
-                }
+                OnboardingIcon(symbol: icon, role: role, size: 40)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title)
                         .font(StrandFont.headline)
@@ -1340,6 +1678,69 @@ private struct DisclosureToggle: View {
     }
 }
 
+#if os(iOS)
+/// Connects Apple Health during setup. Without it the permission is only asked for on the Apple Health page, and
+/// until then the phone's Health settings do not list NOOP at all. Hidden where Health cannot be reached.
+private struct OnboardingAppleHealthConnect: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var health: HealthKitBridge
+
+    var body: some View {
+        // Nothing to connect on a build Apple Health refuses: the card is left out.
+        // empty-card: it starts drawn; the check only ever takes it away
+        card.task { await health.checkSignatureAllowsHealth() }
+    }
+
+    @ViewBuilder
+    private var card: some View {
+        switch health.auth {
+        case .unavailable, .entitlementMissing:
+            EmptyView()
+        case .unknown, .denied:
+            StrandCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    ImportActionButton(title: String(localized: "Connect Apple Health"), systemImage: "heart.fill",
+                                       disabled: health.syncing) {
+                        Task { await connect() }
+                    }
+                    if health.auth == .denied {
+                        Text("If you don't see the prompt, enable NOOP under Settings › Health › Data Access & Devices.")
+                            .font(StrandFont.footnote)
+                            .foregroundStyle(StrandPalette.textTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        case .authorized:
+            StrandCard {
+                Label {
+                    HStack {
+                        Text(verbatim: "Apple Health")
+                        Spacer(minLength: 8)
+                        Text("Connected").foregroundStyle(StrandPalette.textSecondary)
+                    }
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(StrandPalette.statusPositive)
+                }
+                .font(StrandFont.subhead.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func connect() async {
+        await health.requestAuthorization()
+        guard health.auth == .authorized else { return }
+        // The first read takes a while and setup must not wait for it.
+        Task {
+            await HealthSyncRefreshCoordinator.run(
+                sync: { await health.sync() },
+                refresh: { await model.refreshAfterAppleHealthSync(authorized: health.auth == .authorized) })
+        }
+    }
+}
+#endif
+
 private struct ImportActionButton: View {
     let title: String
     let systemImage: String
@@ -1390,14 +1791,15 @@ private struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .frame(maxWidth: .infinity)
-            .foregroundStyle(Color.white)
+            // The Forge ember (owner 2026-11-28), with its own text colour so the label holds 3:1 in both looks.
+            .foregroundStyle(StrandPalette.forgeOnEmber)
             .padding(.vertical, 14)
             .padding(.horizontal, 20)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(configuration.isPressed ? StrandPalette.accentHover : StrandPalette.accent)
+                    .fill(StrandPalette.forgeEmber.opacity(configuration.isPressed ? 0.85 : 1))
             )
-            .shadow(color: StrandPalette.accent.opacity(0.4), radius: 12, y: 4)
+            .shadow(color: StrandPalette.forgeEmber.opacity(0.35), radius: 12, y: 4)
             .scaleEffect(configuration.isPressed ? 0.985 : 1)
             .animation(StrandMotion.interactive, value: configuration.isPressed)
     }
@@ -1428,6 +1830,7 @@ private struct OnboardingPreview: View {
     var body: some View {
         OnboardingWizard(onFinished: {})
             .environmentObject(model)
+            .environmentObject(model.liveHR)
             .environmentObject(model.live)
             .environmentObject(model.profile)
             .frame(width: 1100, height: 780)
@@ -1436,3 +1839,488 @@ private struct OnboardingPreview: View {
 
 #Preview("Onboarding") { OnboardingPreview() }
 #endif
+
+// MARK: - What matters to you (onboarding round 7)
+
+/// Up to three packages, ranked by the order they are tapped. Each proposes the tiles the next step lists.
+private struct PrioritiesStep: View {
+    @Binding var picked: [OnboardingPackage]
+    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+
+    var body: some View {
+        StepShell(title: String(localized: "What matters to you?"),
+                  subtitle: String(localized: "Pick up to three, the most important first. Today is set up around them, and everything can be changed later.")) {
+            LazyVGrid(columns: columns, spacing: 12) {
+                ForEach(OnboardingPackage.allCases, id: \.self) { package in
+                    PackageTile(package: package, rank: picked.firstIndex(of: package).map { $0 + 1 }) {
+                        toggle(package)
+                    }
+                }
+            }
+            .frame(maxWidth: 520)
+        }
+    }
+
+    private func toggle(_ package: OnboardingPackage) {
+        withAnimation(StrandMotion.gentle) {
+            if let i = picked.firstIndex(of: package) {
+                picked.remove(at: i)
+            } else if picked.count < OnboardingPackage.maxPicked {
+                picked.append(package)
+            }
+        }
+    }
+}
+
+private struct PackageTile: View {
+    let package: OnboardingPackage
+    let rank: Int?
+    let action: () -> Void
+
+    private var color: Color { OnboardingIcon.color(package.colorRole) }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top) {
+                    OnboardingIcon(symbol: package.symbol, role: package.colorRole, size: 44)
+                    Spacer()
+                    if let rank {
+                        Text("\(rank)")
+                            .font(.system(.subheadline, design: .rounded, weight: .bold))
+                            .foregroundStyle(OnboardingIcon.glyph(package.colorRole))
+                            .frame(width: 28, height: 28)
+                            .background(Circle().fill(color.gradient))
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(package.title)
+                        .font(StrandFont.headline)
+                        .foregroundStyle(StrandPalette.textPrimary)
+                    Text(package.blurb)
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 156, alignment: .topLeading)
+            .background {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(StrandPalette.surfaceRaised)
+                    .overlay {
+                        // A wash of the package's own colour once it is picked.
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(color.opacity(rank == nil ? 0 : 0.12))
+                    }
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(rank == nil ? Color.clear : color, lineWidth: 2)
+            }
+        }
+        .buttonStyle(.plain)
+        .onboardingSelectionFeedback(trigger: rank)
+        .accessibilityAddTraits(rank == nil ? [] : .isSelected)
+        .accessibilityValue(rank.map { Text("Priority \($0)") } ?? Text(verbatim: ""))
+    }
+}
+
+/// The round check beside a choice: a white tick on a solid colour when chosen, an empty ring when not.
+struct OnboardingCheck: View {
+    let on: Bool
+    let color: Color
+    /// The tick on `color`: white, or ink where the colour is too bright for white.
+    var tick: Color = .white
+
+    var body: some View {
+        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 24))
+            .symbolRenderingMode(on ? .palette : .monochrome)
+            .foregroundStyle(on ? tick : StrandPalette.textTertiary, color)
+            .accessibilityHidden(true)
+    }
+}
+
+/// A coloured symbol tile for the onboarding's choices (owner 2026-11-28): the system colour of the choice as a
+/// soft gradient, a white symbol drawn in hierarchical layers, a hairline and a shadow in the same colour, so each
+/// choice reads by its colour before its words.
+struct OnboardingIcon: View {
+    let symbol: String
+    let role: String
+    var size: CGFloat = 40
+
+    static func color(_ role: String) -> Color {
+        AppleInspiredColorRole(rawValue: role)?.color ?? StrandPalette.accent
+    }
+
+    /// The symbol or number on that colour: ink on the bright ones (mint, yellow, cyan), where white stays under 3:1.
+    static func glyph(_ role: String) -> Color {
+        ["mint", "yellow", "cyan"].contains(role) ? StrandPalette.inkOnBright : .white
+    }
+
+    var body: some View {
+        let color = Self.color(role)
+        let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+        Image(systemName: symbol)
+            .symbolRenderingMode(.hierarchical)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(Self.glyph(role))
+            .frame(width: size, height: size)
+            .background(shape.fill(color.gradient))
+            .overlay(shape.strokeBorder(.white.opacity(0.2), lineWidth: 0.5))
+            .shadow(color: color.opacity(0.35), radius: 6, y: 3)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The tiles the picks propose, each with what it tells you. Tapping one keeps or drops it.
+private struct TilesStep: View {
+    let tiles: [OnboardingTile]
+    @Binding var dropped: Set<OnboardingTile>
+
+    var body: some View {
+        StepShell(title: String(localized: "Your Today"),
+                  subtitle: String(localized: "These tiles fit what you picked. Keep the ones you want. Later you hold any tile on Today to move, resize or remove it.")) {
+            VStack(spacing: 0) {
+                ForEach(Array(tiles.enumerated()), id: \.element) { index, tile in
+                    if index > 0 { Divider().padding(.leading, 60) }
+                    Button { toggle(tile) } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            OnboardingIcon(symbol: tile.symbol, role: tile.colorRole, size: 36)
+                                .opacity(dropped.contains(tile) ? 0.4 : 1)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(tile.title)
+                                    .font(StrandFont.headline)
+                                    .foregroundStyle(StrandPalette.textPrimary)
+                                Text(tile.sentence)
+                                    .font(StrandFont.footnote)
+                                    .foregroundStyle(StrandPalette.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            OnboardingCheck(on: !dropped.contains(tile), color: StrandPalette.forgeAccent, tick: StrandPalette.forgeOnAccent)
+                        }
+                        .padding(.vertical, 12)
+                        .padding(.horizontal, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onboardingSelectionFeedback(trigger: dropped.contains(tile))
+                    .accessibilityAddTraits(dropped.contains(tile) ? [] : .isSelected)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(StrandPalette.surfaceRaised))
+            .frame(maxWidth: 520)
+        }
+    }
+
+    private func toggle(_ tile: OnboardingTile) {
+        if dropped.contains(tile) { dropped.remove(tile) } else { dropped.insert(tile) }
+    }
+}
+
+/// Everything stays on this phone, so a backup folder early is what keeps a lost phone from losing the data.
+private struct BackupStep: View {
+    @State private var open = false
+
+    var body: some View {
+        StepShell(title: String(localized: "Keep a backup"),
+                  subtitle: String(localized: "NOOP keeps everything on this phone and nowhere else. A backup folder makes sure a lost or new phone does not mean lost data.")) {
+            VStack(spacing: 18) {
+                InfoCard(icon: "externaldrive.fill.badge.icloud", role: "blue",
+                         title: String(localized: "A folder you choose"),
+                         message: String(localized: "iCloud Drive, a cloud folder or one on this phone. NOOP writes a backup there each day and keeps the last few."))
+                // Said once, plainly (package E): the app is the only place the data lives.
+                Text("Deleting NOOP deletes everything it holds. Without a backup, a lost phone or a removed app means your history is gone.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .multilineTextAlignment(.center)
+                Button { open = true } label: {
+                    Label(String(localized: "Choose a backup folder"), systemImage: "folder.badge.plus")
+                        .font(StrandFont.headline)
+                }
+                .buttonStyle(.bordered)
+                Text("You can also do this later in Settings under Data & Backup.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .sheet(isPresented: $open) {
+            NavigationStack {
+                BackupSyncView()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { open = false } } }
+            }
+        }
+    }
+}
+
+/// The coach's memory model (owner, 2026-12-12): a download of its own, offered here once so the coach can find
+/// related things the wearer wrote from the first day. Skipping it is fine; the coach settings offer it again.
+private struct MemoryStep: View {
+    var body: some View {
+        StepShell(title: String(localized: "Give the coach a memory"),
+                  subtitle: String(localized: "With its memory model the coach finds what you wrote before, even in other words. It runs on this phone only.")) {
+            VStack(spacing: 18) {
+                InfoCard(icon: "brain.head.profile", role: "purple",
+                         title: String(localized: "A download of its own"),
+                         message: String(localized: "About 330 MB, once. Updates of NOOP keep it."))
+                #if os(iOS)
+                CoachMemoryModelRow(allowsDelete: false)
+                #endif
+                Text("You can also do this later in the coach's settings under Memory.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+    }
+}
+
+private extension View {
+    /// A light tick when a choice changes, where the system has it (iOS 17, macOS 14).
+    @ViewBuilder func onboardingSelectionFeedback<T: Equatable>(trigger: T) -> some View {
+        if #available(iOS 17, macOS 14, *) {
+            sensoryFeedback(.selection, trigger: trigger)
+        } else {
+            self
+        }
+    }
+}
+
+/// The calm sound on the first page: it plays from the start (owner 2026-11-28), and this turns it off or on again.
+private struct WelcomeSoundInvite: View {
+    @ObservedObject private var ambience = OnboardingAmbience.shared
+
+    var body: some View {
+        Button { ambience.toggle() } label: {
+            Label(ambience.enabled ? String(localized: "Calm sound is on") : String(localized: "With a calm sound"),
+                  systemImage: ambience.enabled ? "speaker.wave.2.fill" : "speaker.wave.2")
+                .font(StrandFont.subhead)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(StrandPalette.surfaceRaised))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(ambience.enabled ? StrandPalette.forgeEmber : StrandPalette.textSecondary)
+        .padding(.top, 8)
+    }
+}
+
+#if os(iOS)
+/// Six photos through a day of movement and recovery, chosen by onboarding progress. The images crossfade
+/// and drift slowly unless motion is reduced. A veil keeps the content legible against the photos.
+private struct OnboardingDayPicture: View {
+    let progress: Double
+    let still: Bool
+    /// The welcome and finish pages let more of the photo show.
+    let hero: Bool
+    @State private var drift = false
+
+    private var stops: [Gradient.Stop] {
+        let base = StrandPalette.surfaceBase
+        return hero
+            ? [.init(color: base.opacity(0.0), location: 0), .init(color: base.opacity(0.38), location: 0.32),
+               .init(color: base.opacity(0.55), location: 0.55), .init(color: base.opacity(0.8), location: 0.82),
+               .init(color: base.opacity(0.9), location: 1)]
+            : [.init(color: base.opacity(0.1), location: 0), .init(color: base.opacity(0.35), location: 0.22),
+               .init(color: base.opacity(0.86), location: 0.42), .init(color: base.opacity(0.96), location: 1)]
+    }
+
+    private var index: Int { min(6, max(1, Int((progress * 5).rounded()) + 1)) }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Image("onboarding-day\(index)")
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                    .scaleEffect(drift ? 1.05 : 1.0, anchor: .top)
+                    .clipped()
+                    .id(index)
+                    .transition(.opacity)
+                LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+            }
+            .animation(.easeInOut(duration: 0.9), value: index)
+            .animation(.easeInOut(duration: 0.6), value: hero)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear {
+            guard !still else { return }
+            withAnimation(.easeInOut(duration: 30).repeatForever(autoreverses: true)) { drift = true }
+        }
+    }
+}
+#endif
+
+// MARK: - Device choice (NOOP without a strap, 2026-12-09)
+
+/// The device the wearer sets up with. An Apple Watch replaces the strap: its readings come from Apple Health.
+enum OnboardingDevice: String, CaseIterable {
+    case strap, appleWatch, oura
+
+    /// The choice setup ended with, for `AppModel.applySetupDeviceChoice`, which stores it as the device and
+    /// removes the key.
+    static let storageKey = "onboarding.chosenDevice"
+}
+
+/// Strap or Apple Watch. The watch is greyed out, with the reason, where this installation may not read
+/// Apple Health (`AppleWatchAvailability`), so a sideloaded build says why instead of failing later.
+private struct DeviceStep: View {
+    @Binding var device: OnboardingDevice
+
+    var body: some View {
+        StepShell(title: String(localized: "What do you wear?"),
+                  subtitle: String(localized: "NOOP works with a WHOOP strap, an Apple Watch or an Oura ring.")) {
+            VStack(spacing: 12) {
+                choice(.strap, icon: "sensor.fill", role: "orange", photo: "deviceStrap", title: String(localized: "WHOOP strap"),
+                       body: String(localized: "Connects over Bluetooth. Every score is measured by the strap."),
+                       unusable: nil)
+                #if os(iOS)
+                // "Beta" until the watch has run on real data for a while (strapless plan, owner 2026-12-16).
+                choice(.appleWatch, icon: "applewatch", role: "teal", photo: "deviceWatch", title: String(localized: "Apple Watch (Beta)"),
+                       body: String(localized: "No strap needed. NOOP reads your watch's heart rate, sleep and activity from Apple Health and scores them with the same formulas. The scores come close to a strap's, they are not the same."),
+                       unusable: AppleWatchAvailabilityReader.dataSourceStatus().reason
+                        .map(AppleWatchAvailabilityReader.text))
+                choice(.oura, icon: "circle.circle", role: "indigo", photo: "deviceRing", title: String(localized: "Oura ring (Beta)"),
+                       body: String(localized: "NOOP takes the ring over and reads it directly over Bluetooth, without the Oura app. Tested on few rings so far."),
+                       unusable: nil)
+                #endif
+            }
+        }
+    }
+
+    /// `photo` names a picture in the iOS asset catalogue only, shown there in place of the icon tile; the Mac
+    /// keeps the icon, since its catalogue has no such picture.
+    private func choice(_ value: OnboardingDevice, icon: String, role: String, photo: String, title: String,
+                        body: String, unusable: String?) -> some View {
+        Button {
+            withAnimation(StrandMotion.gentle) { device = value }
+        } label: {
+            HStack(alignment: .top, spacing: 14) {
+                #if os(iOS)
+                GoalHeroImage(name: photo)
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: ForgeRadius.inner, style: .continuous))
+                #else
+                OnboardingIcon(symbol: icon, role: role, size: 32)
+                #endif
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                    Text(unusable ?? body).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: device == value ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(device == value ? StrandPalette.accent : StrandPalette.textTertiary)
+            }
+            .padding(14)
+            .frame(maxWidth: 520, alignment: .leading)
+            .background(NoopPanelSurface(cornerRadius: 14))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(unusable != nil)
+        .opacity(unusable != nil ? 0.5 : 1)
+        .accessibilityAddTraits(device == value ? .isSelected : [])
+    }
+}
+
+/// The Oura ring's setup (2026-12-10): what taking the ring over means, then the takeover the Devices screen
+/// already runs (`AddDeviceWizard`, Oura gate with its consent tick). Nothing here talks to the ring itself.
+private struct RingSetupStep: View {
+    #if os(iOS)
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var live: LiveState
+    @State private var showTakeover = false
+    #endif
+
+    var body: some View {
+        StepShell(title: String(localized: "Your Oura ring"),
+                  subtitle: String(localized: "NOOP reads the ring itself. That needs one decision first.")) {
+            VStack(spacing: 12) {
+                row("arrow.triangle.2.circlepath", "orange", String(localized: "NOOP takes the ring over"),
+                    String(localized: "Reset the ring in the Oura app first. NOOP then installs its own key, and the Oura app no longer works with this ring. To go back, pair it again in the Oura app."))
+                row("lock.fill", "green", String(localized: "Nothing leaves your \(Platform.deviceNoun)"),
+                    String(localized: "NOOP talks to the ring directly over Bluetooth. No Oura account, no server."))
+                row("bed.double.fill", "indigo", String(localized: "Wear it at night"),
+                    String(localized: "Your scores and your sleep come from the nights the ring records."))
+                row("info.circle.fill", "blue", String(localized: "Rather keep the Oura app?"),
+                    String(localized: "Skip this and import Oura's export under Data Sources later."))
+                #if os(iOS)
+                StrandCard {
+                    ImportActionButton(
+                        title: model.ouraAdoptPhase == .streaming ? String(localized: "Ring connected")
+                                                                  : String(localized: "Take over my ring"),
+                        systemImage: model.ouraAdoptPhase == .streaming ? "checkmark.circle.fill" : "circle.circle",
+                        disabled: model.ouraAdoptPhase == .streaming) {
+                        showTakeover = true
+                    }
+                }
+                .frame(maxWidth: 520)
+                .sheet(isPresented: $showTakeover) {
+                    AddDeviceWizard(live: live, onClose: { showTakeover = false }, startAt: (.oura, .type))
+                }
+                #endif
+            }
+        }
+    }
+
+    private func row(_ icon: String, _ role: String, _ title: String, _ body: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            OnboardingIcon(symbol: icon, role: role, size: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                Text(body).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(NoopPanelSurface(cornerRadius: 14))
+    }
+}
+
+/// The Apple Watch's setup: connect Apple Health (the history is read at once), and what makes the scores good.
+private struct WatchSetupStep: View {
+    var body: some View {
+        StepShell(title: String(localized: "Your Apple Watch"),
+                  subtitle: String(localized: "Three habits make the scores as good as the watch allows.")) {
+            VStack(spacing: 12) {
+                #if os(iOS)
+                OnboardingAppleHealthConnect()
+                #endif
+                row("bed.double.fill", "indigo", String(localized: "Wear it at night"),
+                    String(localized: "Your scores and your sleep come from the nights the watch records."))
+                row("moon.zzz.fill", "purple", String(localized: "Let the watch track your sleep"),
+                    String(localized: "In the Health app, set a sleep schedule and turn on Track Sleep with Apple Watch."))
+                row("battery.100.bolt", "green", String(localized: "Charge it in the morning or evening"),
+                    String(localized: "Not at night, so no night is missing."))
+                row("info.circle.fill", "blue", String(localized: "What differs from a strap"),
+                    String(localized: "The watch measures less often during the day, so the day's load is rougher. Stress is not available with the watch yet."))
+            }
+        }
+    }
+
+    private func row(_ icon: String, _ role: String, _ title: String, _ body: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            OnboardingIcon(symbol: icon, role: role, size: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                Text(body).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(NoopPanelSurface(cornerRadius: 14))
+    }
+}

@@ -102,14 +102,16 @@ final class BodyClockDialLayoutTests: XCTestCase {
     /// accessibility sizes straight into the ticks, which is the collision this whole change removes.
     func testTheHourNumeralsDoNotScaleWithDynamicType() throws {
         let src = try Self.cardSource()
-        XCTAssertTrue(src.contains(".font(.system(size: 10, design: .rounded))"),
-                      "dial numerals need a fixed point size, not a Dynamic Type text style")
+        XCTAssertTrue(src.contains(".font(StrandFont.diagramLabel)"),
+                      "dial numerals need the fixed diagram token, not a Dynamic Type text style")
         // CODE only. The first cut scanned the whole file, so the comment ABOVE the numerals, which
         // names `StrandFont.caption` to explain why it is not used, failed the assertion that it is not
         // used. An assertion whose scope is wider than the claim it makes will eventually be tripped by
         // something describing the claim.
         XCTAssertFalse(Self.codeLines(of: src).contains { $0.contains(".font(StrandFont.caption)") },
                        "a text style in a fixed-radius canvas grows into the ticks at large text sizes")
+        XCTAssertFalse(Self.codeLines(of: src).contains { $0.contains(".font(.system(size:") },
+                       "screen code must use the StrandDesign typography token")
     }
 
     /// Source lines with comment-only lines dropped, so prose about the rule cannot trip the rule.

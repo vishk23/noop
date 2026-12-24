@@ -139,4 +139,30 @@ final class StreamsTests: XCTestCase {
         let s = extractStreams([p], deviceClockRef: deviceClockRef, wallClockRef: wallClockRef)
         XCTAssertTrue(s.rr.isEmpty, "…and no such row may reach the datastore")
     }
+
+    // MARK: - #2800: startup hr=0 skipped
+
+    func testRealtimeHRZeroDropped() {
+        let frame = ParsedFrame(ok: true, typeName: "REALTIME_DATA", seq: nil, cmdName: nil,
+                                crcOK: true, lenBytes: 0, rawHex: "", fields: [],
+                                parsed: ["timestamp": .int(deviceClockRef),
+                                         "heart_rate": .int(0)])
+        let s = extractStreams([frame], deviceClockRef: deviceClockRef, wallClockRef: wallClockRef)
+        XCTAssertTrue(s.hr.isEmpty, "startup heart_rate = 0 must not produce an HR row")
+    }
+}
+
+/// A gravity row carries three finite axes or is not written at all.
+final class GravitySampleFiniteTests: XCTestCase {
+    func testANonFiniteAxisDropsTheRow() {
+        XCTAssertNil(GravitySample.finite(ts: 1, x: .nan, y: 0, z: 1))
+        XCTAssertNil(GravitySample.finite(ts: 1, x: 0, y: .infinity, z: 1))
+        XCTAssertNil(GravitySample.finite(ts: 1, x: 0, y: 0, z: -.infinity))
+    }
+
+    func testAFiniteRowKeepsItsValuesAndLosesOnlyABadDynAccel() {
+        let row = GravitySample.finite(ts: 7, x: 0.1, y: -0.2, z: 0.97, dynAccel: .nan)
+        XCTAssertEqual(row, GravitySample(ts: 7, x: 0.1, y: -0.2, z: 0.97, dynAccel: nil))
+        XCTAssertEqual(GravitySample.finite(ts: 7, x: 0, y: 0, z: 1, dynAccel: 0.02)?.dynAccel, 0.02)
+    }
 }

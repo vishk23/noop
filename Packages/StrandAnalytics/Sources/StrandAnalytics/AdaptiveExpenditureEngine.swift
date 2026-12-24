@@ -1,170 +1,200 @@
 import Foundation
 
-/// One day's inputs for the retrospective expenditure estimate. Both fields are optional because the two
-/// series are independently sparse — a day with a weigh-in and no food log is common, and inventing a
-/// value for the missing one is exactly what this engine must not do.
+/// One dated input for the long-horizon energy-balance estimate. Intake and weight are optional so
+/// callers can pass their two sparse series without inventing values for missing days.
 public struct AdaptiveExpenditureDay: Equatable, Sendable {
-    public let day: String          // "yyyy-MM-dd", the app's day key
+    public let date: Date
     public let caloriesIn: Double?
     public let weightKg: Double?
 
-    public init(day: String, caloriesIn: Double? = nil, weightKg: Double? = nil) {
-        self.day = day; self.caloriesIn = caloriesIn; self.weightKg = weightKg
+    public init(date: Date, caloriesIn: Double? = nil, weightKg: Double? = nil) {
+        self.date = date
+        self.caloriesIn = caloriesIn
+        self.weightKg = weightKg
     }
 }
 
-/// How much the estimate below deserves to be trusted. Deliberately coarse — the inputs do not support
-/// a percentage, and a number would imply a precision this method does not have.
 public enum AdaptiveExpenditureConfidence: String, Equatable, Sendable {
-    case building, moderate, high
+    case building
+    case moderate
+    case high
 }
 
-/// A retrospective estimate of average daily energy expenditure, with an interval.
-///
-/// Never a single number: the method's error is dominated by things this engine cannot see (hydration
-/// swings, an under-logged weekend), so a bare figure would be the fabrication the rest of NOOP refuses
-/// to make. The interval is the honest output and the caller should render it as one.
+/// A separate, retrospective estimate of average daily expenditure. This is intentionally not an
+/// `EnergyEngine` input: an energy-balance model must never silently rewrite a wearable's daily burn.
 public struct AdaptiveExpenditureEstimate: Equatable, Sendable {
     public let estimatedDailyKcal: Double
-    public let lowerKcal: Double
-    public let upperKcal: Double
-    public let meanIntakeKcal: Double
-    public let weightSlopeKgPerDay: Double
+    public let lowerBoundKcal: Double
+    public let upperBoundKcal: Double
+    public let averageCaloriesIn: Double
+    public let weightChangeKgPerDay: Double
     public let intakeDays: Int
     public let weightReadings: Int
     public let windowDays: Int
+    public let intakeCoverage: Double
     public let confidence: AdaptiveExpenditureConfidence
 
-    public init(estimatedDailyKcal: Double, lowerKcal: Double, upperKcal: Double, meanIntakeKcal: Double,
-                weightSlopeKgPerDay: Double, intakeDays: Int, weightReadings: Int, windowDays: Int,
+    public init(estimatedDailyKcal: Double, lowerBoundKcal: Double, upperBoundKcal: Double,
+                averageCaloriesIn: Double, weightChangeKgPerDay: Double, intakeDays: Int,
+                weightReadings: Int, windowDays: Int, intakeCoverage: Double,
                 confidence: AdaptiveExpenditureConfidence) {
-        self.estimatedDailyKcal = estimatedDailyKcal; self.lowerKcal = lowerKcal; self.upperKcal = upperKcal
-        self.meanIntakeKcal = meanIntakeKcal; self.weightSlopeKgPerDay = weightSlopeKgPerDay
-        self.intakeDays = intakeDays; self.weightReadings = weightReadings; self.windowDays = windowDays
+        self.estimatedDailyKcal = estimatedDailyKcal
+        self.lowerBoundKcal = lowerBoundKcal
+        self.upperBoundKcal = upperBoundKcal
+        self.averageCaloriesIn = averageCaloriesIn
+        self.weightChangeKgPerDay = weightChangeKgPerDay
+        self.intakeDays = intakeDays
+        self.weightReadings = weightReadings
+        self.windowDays = windowDays
+        self.intakeCoverage = intakeCoverage
         self.confidence = confidence
     }
 }
 
-/// Average daily expenditure inferred from logged intake and the weight trend (TDEE by energy balance).
+/// Retrospective TDEE from logged intake and weight trend.
 ///
-/// `expenditure = intake − change in stored energy`, with the conventional 7,700 kcal per kg of body mass.
-/// The identity is exact; the inputs are not. Day-to-day weight is mostly water, and food logs are
-/// under-reported by a wide and person-specific margin, so this is meaningful only over weeks and only as
-/// a range.
-///
-/// DELIBERATELY NOT AN INPUT TO ANYTHING. It never feeds Charge, the calorie card, or the workout
-/// calorie estimate: those come from measured heart rate through Keytel, and quietly overwriting a
-/// measurement with an inference from a food diary would be a strictly worse number wearing the same
-/// label. This answers a question the user asks explicitly, and returns nil rather than guess.
-///
-/// Kotlin twin: `AdaptiveExpenditureEngine`.
+/// Energy balance is `expenditure = intake - stored-energy change`. The conventional 7,700 kcal/kg
+/// conversion is useful over weeks, but hydration and incomplete food logs make it unsuitable for a
+/// daily headline. Consequently this engine requires three weeks, rejects sparse histories, uses a
+/// robust slope through the app's existing smoothed weight series, and always returns an interval.
 public enum AdaptiveExpenditureEngine {
-    /// Energy density of body-mass change. The textbook 7,700 kcal/kg (≈3,500 kcal/lb) figure, which
-    /// assumes the change is adipose; it over-states early loss, when a real share of it is glycogen and
-    /// its bound water. That bias is one reason the output is an interval.
-    public static let kcalPerKg = 7_700.0
+    public static let energyPerKgKcal = 7_700.0
+    public static let minimumWindowDays = 21
+    public static let maximumWindowDays = 42
+    public static let minimumIntakeDays = 14
+    public static let minimumWeightReadings = 6
+    public static let minimumIntakeCoverage = 0.70
 
-    /// Windows. Three weeks is the floor because a week of water retention can hide a 500 kcal/day gap,
-    /// and six weeks is the ceiling because beyond that the body's own expenditure has adapted and the
-    /// average stops describing today.
-    public static let minWindowDays = 21
-    public static let maxWindowDays = 42
+    public static func estimate(
+        days: [AdaptiveExpenditureDay],
+        asOf: Date = Date(),
+        calendar: Calendar = .current
+    ) -> AdaptiveExpenditureEstimate? {
+        let cutoff = calendar.startOfDay(for: asOf)
+        let oldest = calendar.date(byAdding: .day, value: -maximumWindowDays, to: cutoff) ?? cutoff
+        let eligible = days.filter { $0.date >= oldest && $0.date < cutoff }
 
-    /// Coverage floors. Intake is the weak input, so it carries the strictest gate: a fortnight of logs
-    /// AND 70% of the window, which together reject the common "logged hard for five days" pattern that
-    /// would otherwise read as a huge deficit.
-    public static let minIntakeDays = 14
-    public static let minIntakeCoverage = 0.70
-    public static let minWeightReadings = 6
-
-    /// nil when the history cannot support an estimate — the normal answer for most installs, and the
-    /// point of the gates. `days` need not be sorted or contiguous.
-    public static func estimate(days: [AdaptiveExpenditureDay]) -> AdaptiveExpenditureEstimate? {
-        let ordered = days.sorted { $0.day < $1.day }
-        guard let first = ordered.first?.day, let last = ordered.last?.day,
-              let span = dayCount(from: first, to: last), span >= minWindowDays else { return nil }
-        let window = min(span, maxWindowDays)
-        // Keep the most RECENT `window` days: an adapted metabolism makes the tail the honest part.
-        let recent = ordered.filter { d in
-            guard let back = dayCount(from: d.day, to: last) else { return false }
-            // `dayCount` is INCLUSIVE — `dayCount(last, last)` is 1 — so the last `window` days are
-            // `back <= window`. A strict `<` silently drops the oldest day while still reporting the
-            // full `window`, which both loses data and understates coverage.
-            return back <= window
+        // Imports can contain repeated samples for a calendar day. Use the latest timestamp for
+        // each metric independently so duplicates cannot inflate coverage or confidence, while
+        // still allowing intake and weight to arrive as separate rows.
+        var intakeByDay: [Date: (timestamp: Date, value: Double)] = [:]
+        var weightByDay: [Date: (timestamp: Date, value: Double)] = [:]
+        for point in eligible {
+            let day = calendar.startOfDay(for: point.date)
+            if let value = point.caloriesIn, value.isFinite, (800...8_000).contains(value),
+               intakeByDay[day] == nil || point.date >= intakeByDay[day]!.timestamp {
+                intakeByDay[day] = (point.date, value)
+            }
+            if let value = point.weightKg, value.isFinite,
+               GoalMeasure.isPlausible(value, cfg: GoalMeasure.weightTrend),
+               weightByDay[day] == nil || point.date >= weightByDay[day]!.timestamp {
+                weightByDay[day] = (point.date, value)
+            }
         }
+        let intake = intakeByDay.map { (date: $0.key, value: $0.value.value) }
+        let weights = weightByDay.map { (date: $0.key, value: $0.value.value) }
+        guard intake.count >= minimumIntakeDays, weights.count >= minimumWeightReadings,
+              let firstIntake = intake.map(\.date).min(), let lastIntake = intake.map(\.date).max(),
+              let firstWeight = weights.map(\.date).min(), let lastWeight = weights.map(\.date).max()
+        else { return nil }
 
-        let intake = recent.compactMap { $0.caloriesIn }.filter { $0 > 0 }
-        let weights = recent.compactMap { d -> (Int, Double)? in
-            guard let w = d.weightKg, w > 0, let i = dayCount(from: first, to: d.day) else { return nil }
-            return (i, w)
+        let start = max(firstIntake, firstWeight)
+        let end = min(lastIntake, lastWeight)
+        let span = max(0, calendar.dateComponents([.day], from: start, to: end).day ?? 0)
+        let windowDays = span + 1
+        guard windowDays >= minimumWindowDays else { return nil }
+
+        let windowIntake = intake.filter { $0.date >= start && $0.date <= end }
+        let windowWeights = weights.filter { $0.date >= start && $0.date <= end }
+            .sorted { $0.date < $1.date }
+        let coverage = Double(Set(windowIntake.map(\.date)).count) / Double(windowDays)
+        guard windowIntake.count >= minimumIntakeDays,
+              windowWeights.count >= minimumWeightReadings,
+              coverage >= minimumIntakeCoverage else { return nil }
+
+        let smoothed = WeightTrendSummary.smoothedSeries(windowWeights)
+        // The robust pair-slope should retain the magnitude of a sustained change. Using the EWMA
+        // centres directly would damp the first several weeks through cold-start lag. Instead the
+        // shared smooth trend acts as an outlier gate, then Theil-Sen fits the accepted raw readings.
+        let trendWeights = zip(windowWeights, smoothed).compactMap { raw, centre in
+            abs(raw.value - centre.value) <= max(3, centre.value * 0.04) ? raw : nil
         }
-        guard intake.count >= minIntakeDays,
-              min(1.0, Double(intake.count) / Double(window)) >= minIntakeCoverage,
-              Set(weights.map { $0.0 }).count >= minWeightReadings,
-              let slope = leastSquaresSlope(weights) else { return nil }
+        let slopes = pairSlopes(trendWeights, calendar: calendar)
+        guard let weightSlope = median(slopes), weightSlope.isFinite else { return nil }
 
-        let meanIntake = intake.reduce(0, +) / Double(intake.count)
-        // The identity. A RISING weight means intake exceeded expenditure, so the stored-energy term is
-        // subtracted — getting this sign backwards is the classic error and it is why the test pins both
-        // directions rather than only a deficit.
-        let estimate = meanIntake - slope * kcalPerKg
+        let intakeValues = windowIntake.map(\.value).sorted()
+        let trimmedIntake = trimmedMean(intakeValues)
+        let estimate = trimmedIntake - weightSlope * energyPerKgKcal
+        guard estimate.isFinite, (1_000...6_000).contains(estimate) else { return nil }
 
-        // Interval. Half a kilo of water across the window is an everyday swing and translates directly
-        // into an apparent daily gap; the intake half widens as coverage falls, because the days someone
-        // fails to log are not a random sample of their eating.
-        let waterKcalPerDay = (0.5 * kcalPerKg) / Double(window)
-        // Clamped: `coverage` is "share of the window that was logged", so it cannot exceed 1. A caller
-        // that merged its two sparse series badly and passed a day twice would otherwise push it above 1,
-        // which SHRINKS the margin and RAISES the confidence — making the answer look more certain than
-        // its data, the one direction this engine must never err in. Clamping rather than de-duplicating
-        // on purpose: silently picking one of two conflicting values for a day would hide the caller's bug.
-        let coverage = min(1.0, Double(intake.count) / Double(window))
-        let intakeUncertainty = meanIntake * 0.10 * (1.0 - coverage) + meanIntake * 0.05
-        let margin = waterKcalPerDay + intakeUncertainty
-
-        // DISTINCT days, not readings. Two weigh-ins on one morning are one day of evidence about the
-        // trend, and counting both would let a chatty scale — or a caller that passed a day twice — buy
-        // the same confidence as a fortnight of extra data.
-        let weightDays = Set(weights.map { $0.0 }).count
+        let intakeSEM = standardDeviation(intakeValues) / sqrt(Double(intakeValues.count))
+        let slopeMAD = median(slopes.map { abs($0 - weightSlope) }) ?? 0
+        let robustSlopeSE = 1.4826 * slopeMAD / sqrt(Double(max(1, slopes.count)))
+        let missingPenalty = (1 - min(1, coverage)) * 300
+        let halfWidth = min(1_200, max(150,
+            1.96 * hypot(intakeSEM, robustSlopeSE * energyPerKgKcal) + missingPenalty))
         let confidence: AdaptiveExpenditureConfidence
-        if window >= 28 && coverage >= 0.90 && weightDays >= 12 { confidence = .high }
-        else if window >= 21 && coverage >= 0.80 { confidence = .moderate }
-        else { confidence = .building }
+        if windowDays >= 28, coverage >= 0.85, windowWeights.count >= 10, halfWidth <= 350 {
+            confidence = .high
+        } else if coverage >= 0.78, halfWidth <= 600 {
+            confidence = .moderate
+        } else {
+            confidence = .building
+        }
 
         return AdaptiveExpenditureEstimate(
             estimatedDailyKcal: estimate,
-            lowerKcal: estimate - margin, upperKcal: estimate + margin,
-            meanIntakeKcal: meanIntake, weightSlopeKgPerDay: slope,
-            intakeDays: min(intake.count, window), weightReadings: weightDays, windowDays: window,
+            lowerBoundKcal: max(1_000, estimate - halfWidth),
+            upperBoundKcal: min(6_000, estimate + halfWidth),
+            averageCaloriesIn: trimmedIntake,
+            weightChangeKgPerDay: weightSlope,
+            intakeDays: windowIntake.count,
+            weightReadings: windowWeights.count,
+            windowDays: windowDays,
+            intakeCoverage: coverage,
             confidence: confidence)
     }
 
-    /// Ordinary least-squares slope in kg per DAY. nil when every reading shares one day, which would
-    /// divide by zero — a real case when a scale syncs several readings with one timestamp.
-    static func leastSquaresSlope(_ points: [(Int, Double)]) -> Double? {
-        let n = Double(points.count)
-        guard n >= 2 else { return nil }
-        let meanX = points.reduce(0.0) { $0 + Double($1.0) } / n
-        let meanY = points.reduce(0.0) { $0 + $1.1 } / n
-        var num = 0.0, den = 0.0
-        for (x, y) in points {
-            let dx = Double(x) - meanX
-            num += dx * (y - meanY); den += dx * dx
+    /// Theil-Sen slopes across pairs at least seven days apart. Requiring separation prevents normal
+    /// day-to-day water changes from becoming enormous kcal/day corrections.
+    private static func pairSlopes(
+        _ points: [(date: Date, value: Double)], calendar: Calendar
+    ) -> [Double] {
+        guard points.count >= 2 else { return [] }
+        var result: [Double] = []
+        for i in 0..<(points.count - 1) {
+            for j in (i + 1)..<points.count {
+                let elapsed = calendar.dateComponents([.day], from: points[i].date,
+                                                      to: points[j].date).day ?? 0
+                guard elapsed >= 7 else { continue }
+                result.append((points[j].value - points[i].value) / Double(elapsed))
+            }
         }
-        guard den > 0 else { return nil }
-        return num / den
+        return result
     }
 
-    /// Whole days between two "yyyy-MM-dd" keys, inclusive of the first.
-    ///
-    /// nil on an unparseable key. `AnalyticsEngine.dayStartUtcSeconds` is deliberately nil-tolerant and
-    /// returns 0 for one (so a bad key cannot take down a scoring pass), which is indistinguishable from
-    /// 1970 here — and a stray 0 would silently stretch the window by twenty thousand days. Treating a
-    /// zero as unparseable is the difference between refusing to answer and answering nonsense.
-    static func dayCount(from: String, to: String) -> Int? {
-        let a = AnalyticsEngine.dayStartUtcSeconds(from)
-        let b = AnalyticsEngine.dayStartUtcSeconds(to)
-        guard a > 0, b > 0 else { return nil }
-        return (b - a) / 86_400 + 1
+    private static func trimmedMean(_ sorted: [Double]) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let trim = sorted.count >= 20 ? sorted.count / 10 : 0
+        let kept = sorted.dropFirst(trim).dropLast(trim)
+        return kept.reduce(0, +) / Double(kept.count)
+    }
+
+    private static func standardDeviation(_ values: [Double]) -> Double {
+        guard values.count > 1 else { return 0 }
+        let mean = values.reduce(0, +) / Double(values.count)
+        let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+            / Double(values.count - 1)
+        return sqrt(max(0, variance))
+    }
+
+    private static func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        if sorted.count.isMultiple(of: 2) {
+            return (sorted[middle - 1] + sorted[middle]) / 2
+        }
+        return sorted[middle]
     }
 }

@@ -23,6 +23,9 @@ class WindDownStore(private val prefs: SharedPreferences) {
         get() = prefs.getInt(KEY_SLEEP_NEED, DEFAULT_SLEEP_NEED).coerceIn(SLEEP_MIN, SLEEP_MAX)
         set(v) = prefs.edit().putInt(KEY_SLEEP_NEED, v.coerceIn(SLEEP_MIN, SLEEP_MAX)).apply()
 
+    /** Whether a sleep need was ever stored (learned from the nights or set by hand), not the 8 h starting value. */
+    val hasLearnedSleepNeed: Boolean get() = prefs.contains(KEY_SLEEP_NEED)
+
     /** Lead time (minutes) before bed to nudge, so winding down actually finishes by lights-out. */
     var leadMinutes: Int
         get() = prefs.getInt(KEY_LEAD, DEFAULT_LEAD).coerceIn(LEAD_MIN, LEAD_MAX)

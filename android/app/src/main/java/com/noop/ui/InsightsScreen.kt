@@ -1,5 +1,6 @@
 package com.noop.ui
 
+import com.noop.core.StudioText
 import com.noop.R
 import androidx.compose.ui.res.stringResource
 import android.content.Context
@@ -52,16 +53,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noop.data.DailyMetric
 import com.noop.data.JournalEntry
-import com.noop.data.WorkoutRow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
-import com.noop.analytics.BehaviorEffect
-import com.noop.analytics.EffectRanker
 
 // MARK: - Insights
 //
@@ -101,40 +100,39 @@ private enum class Outcome(
      *  Behaviour Effects section sits in one world (Charge→green, HRV/Rest→indigo,
      *  RHR→Stress teal), mirroring the Swift Outcome.domain. */
     val domain: DomainTheme,
-    val pick: (DailyMetric) -> Double?,
+    val pick: (DailyMetric, com.noop.analytics.RestTraitLookup) -> Double?,
     val format: (Double) -> String,
 ) {
     Recovery(
-        label = uiString(R.string.l10n_insights_screen_charge_d4e1aee4), outcomeName = "Charge", higherIsBetter = true, domain = DomainTheme.Charge,
-        pick = { it.recovery }, format = { "${it.roundToInt()}%" },
+        label = uiString(R.string.l10n_insights_screen_charge_d4e1aee4), outcomeName = StudioText.t("Charge"), higherIsBetter = true, domain = DomainTheme.Charge,
+        pick = { d, _ -> d.recovery }, format = { "${it.roundToInt()}%" },
     ),
     Hrv(
         label = "HRV", outcomeName = "HRV", higherIsBetter = true, domain = DomainTheme.Rest,
-        pick = { it.avgHrv }, format = { "${it.roundToInt()} ms" },
+        pick = { d, _ -> d.avgHrv }, format = { "${it.roundToInt()} ms" },
     ),
     Sleep(
-        label = uiString(R.string.l10n_insights_screen_rest_b79e5f48), outcomeName = "Rest", higherIsBetter = true, domain = DomainTheme.Rest,
-        pick = { it.efficiency }, format = { "${it.roundToInt()}%" },
+        label = uiString(R.string.l10n_insights_screen_rest_b79e5f48), outcomeName = StudioText.t("Rest"), higherIsBetter = true, domain = DomainTheme.Rest,
+        pick = { d, traits -> com.noop.analytics.RestScorer.restFromDaily(d, traits) }, format = { "${it.roundToInt()}%" },
     ),
     Rhr(
         label = uiString(R.string.l10n_insights_screen_rhr_04edf9b3), outcomeName = "Resting HR", higherIsBetter = false, domain = DomainTheme.Stress,
-        pick = { it.restingHr?.toDouble() }, format = { "${it.roundToInt()} bpm" },
+        pick = { d, _ -> d.restingHr?.toDouble() }, format = { "${it.roundToInt()} bpm" },
     ),
 }
 
 // MARK: - Computed shapes (plain data; behaviour effects come from the analytics package)
 
-/** A curated metric relationship plus its computed Pearson correlation. */
+/** A curated metric relationship plus its correlation from the core (`CoreStats`). */
 private data class Relationship(
     val id: String,
     val title: String,
     val blurb: String,
     val r: Double,
     val n: Int,
-) {
-    /** Crude significance flag for |r| with n pairs (rough p < 0.05 threshold). */
-    val significant: Boolean get() = n >= 4 && abs(r) >= significanceThreshold(n)
-}
+    /** Clear under the app's one significance rule (Q53): the curated pairs are one family. */
+    val clear: Boolean,
+)
 
 /** The fully-computed insight inputs for the current data, recomputed off recentDays. */
 private data class InsightModel(
@@ -147,13 +145,6 @@ private data class InsightModel(
     val outcomeByDay: Map<Outcome, Map<String, Double>>,
     /** ordered (day, value) per outcome for correlations. */
     val seriesByOutcome: Map<Outcome, List<Pair<String, Double>>>,
-    /**
-     * #322: numeric journal item (question) → [day: value]. A numeric series is the same
-     * Map<String, Double> shape EffectRanker.rank's `outcomeByDay` takes, so a numeric journal item
-     * ("caffeine mg", "alcohol units") is a first-class series the ranker can consume like any metric
-     * outcome (dose-response lands in the v5 hub). Empty for a yes/no-only journal.
-     */
-    val numericJournalSeries: Map<String, Map<String, Double>> = emptyMap(),
 )
 
 // MARK: - Screen
@@ -167,51 +158,26 @@ private data class InsightModel(
  * numbers, matching the macOS data-display contract.
  */
 @Composable
-fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}) {
+fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}, journalHidden: Boolean = false) {
     val days by vm.recentDays.collectAsStateWithLifecycle()
-
-    // Journal answers (all history): imported "my-whoop" rows UNIONED with native "noop-journal"
-    // rows (native wins per (day, question)). Keyed on journalSeq so the logging card's saves and
-    // clears refresh the effects immediately; re-loaded too when the cached days change underneath.
-    var behaviours by remember { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
-    var controls by remember { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
-    // #322: numeric journal item (question) -> [day: value]. A numeric journal series is a daily series
-    // the effect ranker consumes exactly like a metric series (EffectRanker.effect already takes a
-    // Map<String, Double> outcome), so "caffeine mg" / "alcohol units" can rank as a numeric outcome.
-    var numericJournalSeries by remember { mutableStateOf<Map<String, Map<String, Double>>>(emptyMap()) }
-    var journalLoaded by remember { mutableStateOf(false) }
-    var journalSeq by remember { mutableStateOf(0) }
-    var dayOffset by remember { mutableStateOf(0L) }
-    // #656: honour a day the Today journal widget deep-linked to (tapping a bar opens the journal at THAT
-    // day). Consumed once on arrival, then cleared so it doesn't re-apply on the next recomposition.
-    val pendingJournalDay by vm.pendingJournalDayOffset.collectAsStateWithLifecycle()
-    androidx.compose.runtime.LaunchedEffect(pendingJournalDay) {
-        pendingJournalDay?.let { dayOffset = it; vm.requestJournalDay(null) }
-    }
-    var importedQuestions by remember { mutableStateOf<List<String>>(emptyList()) }
-    var dayAnswers by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
-    // #322: the selected day's native numeric values (question -> value), drives the numeric fields.
-    var dayNumeric by remember { mutableStateOf<Map<String, Double>>(emptyMap()) }
-    var preFilledFromYesterday by remember { mutableStateOf(false) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    // #322: the v2 catalog (rename + numeric type + group + order), folding the legacy custom/hidden
-    // arrays on first run. Held in state so edits (rename/regroup/convert/add/remove) recompose.
-    var catalogItems by remember { mutableStateOf(loadJournalCatalogItems(ctx)) }
 
-    // #860 item 4: today's local calendar-day key. The journal day chips ("Today"/"Yesterday"/"Tomorrow")
-    // are relative to the CURRENT date, but the answers (`dayAnswers`) and the resolved key are derived from
-    // `LocalDate.now()` only inside the load effect below, which re-keys on `journalSeq`/`dayOffset`. A day
-    // can pass with the screen alive and no save (the app simply backgrounded overnight), leaving the
-    // previous day's answers pinned under "Today" instead of the new day starting blank. We re-stamp this on
-    // every lifecycle RESUME, and fold it into the load effect's keys, so the moment the date rolls over the
-    // journal reloads for the new day and prior answers move to their real date. iOS parity in InsightsView.
-    var currentDayKey by remember { mutableStateOf(LocalDate.now().toString()) }
+    // The journal page (journal plan 2026-12-07): every rule in the core, the same page as the iPhone's.
+    val journal = rememberJournalBookState()
+    var dayOffset by remember { mutableStateOf(0) }
+    // #656: honour a day the Today journal widget deep-linked to, within the days the page can still edit.
+    val pendingJournalDay by vm.pendingJournalDayOffset.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(pendingJournalDay) {
+        pendingJournalDay?.let { dayOffset = it.toInt().coerceIn(0, JournalBookState.DAYS_BACK); vm.requestJournalDay(null) }
+    }
+    // #860 item 4: re-stamp today's journal day on every resume, so a page left open overnight moves to the new day.
+    var currentDayKey by remember { mutableStateOf(journalToday()) }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                val key = LocalDate.now().toString()
+                val key = journalToday()
                 if (key != currentDayKey) currentDayKey = key
             }
         }
@@ -219,58 +185,21 @@ fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    androidx.compose.runtime.LaunchedEffect(journalSeq, dayOffset, currentDayKey) {
-        val imported = vm.repo.journal("my-whoop", "0000-01-01", "9999-12-31")
-        val native = vm.repo.journal(JOURNAL_DEVICE_ID, "0000-01-01", "9999-12-31")
-        val entries = mergeJournalEntries(imported, native)
-        val byBehaviour = mutableMapOf<String, MutableSet<String>>()
-        val controlsByBehaviour = mutableMapOf<String, MutableSet<String>>()
-        // #322: a numeric log writes answeredYes=true too, so a numeric item lands in the with/without
-        // split here unchanged; its per-day value is captured separately for a numeric series the effect
-        // ranker can consume like any metric outcome (dose-response lands in the v5 hub). Additive.
-        val numericByBehaviour = mutableMapOf<String, MutableMap<String, Double>>()
-        for (e in entries) {
-            val bucket = if (e.answeredYes) byBehaviour else controlsByBehaviour
-            bucket.getOrPut(e.question) { mutableSetOf() }.add(e.day)
-            e.numericValue?.let { v -> numericByBehaviour.getOrPut(e.question) { mutableMapOf() }[e.day] = v }
+    // The experiment's yes and no days per journal key (an entry id, or a feeling with its end), read through the
+    // core so an import's wording and an answer made here count as the same entry. Re-read after every write.
+    var answersSeq by remember { mutableStateOf(0) }
+    var behaviours by remember { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
+    var controls by remember { mutableStateOf<Map<String, Set<String>>>(emptyMap()) }
+    androidx.compose.runtime.LaunchedEffect(journal.revision, currentDayKey, answersSeq) {
+        val answers = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.noop.core.CoreJournal.answers(ctx, "2000-01-01", currentDayKey)
         }
-        behaviours = byBehaviour.mapValues { it.value.toSet() }
-        controls = controlsByBehaviour.mapValues { it.value.toSet() }
-        numericJournalSeries = numericByBehaviour.mapValues { it.value.toMap() }
-        importedQuestions = imported.map { it.question }.distinct()
-        val key = journalDayKey(dayOffset)
-        var answers = native.filter { it.day == key }.associate { it.question to it.answeredYes }
-        // #322: the selected day's numeric values (native-only; imported WHOOP rows carry none).
-        dayNumeric = native.filter { it.day == key && it.numericValue != null }
-            .associate { it.question to it.numericValue!! }
-        // Pre-fill from last night when opening today's journal with no entries yet, makes
-        // recurring patterns (e.g. no alcohol, read before bed) one tap to confirm instead of re-enter.
-        if (answers.isEmpty() && dayOffset == 0L) {
-            val yesterdayAnswers = native
-                .filter { it.day == journalDayKey(1L) }
-                .associate { it.question to it.answeredYes }
-            if (yesterdayAnswers.isNotEmpty()) {
-                // Upsert real rows for today so the effects engine counts the day as logged
-                // and onClear can delete the row it finds. Without this the chips looked
-                // pre-filled but no row existed, so "confirm" persisted nothing and
-                // "clear" tried to delete a phantom.
-                vm.repo.upsertJournal(yesterdayAnswers.map { (q, yes) ->
-                    JournalEntry(JOURNAL_DEVICE_ID, key, q, yes)
-                })
-                answers = yesterdayAnswers
-                preFilledFromYesterday = true
-            } else {
-                preFilledFromYesterday = false
-            }
-        } else {
-            preFilledFromYesterday = false
-        }
-        dayAnswers = answers
-        journalLoaded = true
+        val yes = mutableMapOf<String, MutableSet<String>>()
+        val no = mutableMapOf<String, MutableSet<String>>()
+        for ((day, key, answeredYes) in answers) (if (answeredYes) yes else no).getOrPut(key) { mutableSetOf() }.add(day)
+        behaviours = yes
+        controls = no
     }
-
-    // Selected outcome metric for the behaviour-effects half.
-    var outcome by remember { mutableStateOf(Outcome.Recovery) }
 
     // --- Personal-experiment state (LOCAL ONLY, SharedPreferences, parity with the
     //     Swift @AppStorage keys). `experimentSeq` bumps after a save so the snapshot
@@ -281,150 +210,87 @@ fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}) {
     var experimentStartedDay by remember { mutableStateOf(loadExperimentString(ctx, EXP_STARTED)) }
     var experimentDurationDays by remember { mutableStateOf(loadExperimentInt(ctx, EXP_DURATION, ExperimentLength.TwoWeeks.days)) }
     var experimentBaselineDays by remember { mutableStateOf(loadExperimentInt(ctx, EXP_BASELINE, ExperimentLength.TwoWeeks.days)) }
+    // Keys, not wordings: an experiment saved under an old question text resolves to the entry it means.
+    var savedExperimentKey by remember { mutableStateOf("") }
+    androidx.compose.runtime.LaunchedEffect(experimentBehaviour) {
+        savedExperimentKey = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.noop.core.CoreJournal.label(ctx, experimentBehaviour.trim())?.first ?: experimentBehaviour.trim()
+        }
+    }
 
     // Build outcome day-maps + ordered series off the cached daily metrics. Cheap and
     // recomputed only when `days` changes (not on every recomposition).
-    val model = remember(days, behaviours, controls, numericJournalSeries) {
-        buildModel(days, behaviours, controls, numericJournalSeries)
+    val restTraits by vm.restTraits.collectAsStateWithLifecycle()
+    val model = remember(days, restTraits, behaviours, controls) { buildModel(days, restTraits, behaviours, controls) }
+    // Curated relationships (independent of the selected outcome).
+    // Off the main thread; null until the first answer, so the section loads instead of saying there is too little.
+    val relationships by androidx.compose.runtime.produceState<List<Relationship>?>(null, model) {
+        value = withContext(kotlinx.coroutines.Dispatchers.IO) { computeRelationships(model) }
     }
 
-    // Ranked behaviour effects for the current outcome (recomputed when outcome/data change).
-    val ranked = remember(model, outcome) { rankEffects(model, outcome) }
-    // Curated relationships (independent of the selected outcome).
-    val relationships = remember(model) { computeRelationships(model) }
+    // --- Activity Cost (#439): the core reads the sessions and the Charge history and ranks them. ---
+    val activityCosts by androidx.compose.runtime.produceState(emptyList<com.noop.core.CoreActivityCost.Cost>(), days) {
+        val dismissed = com.noop.ui.forge.dismissedTrainingWorkouts(ctx)
+        value = com.noop.ui.forge.core(ctx) { com.noop.core.CoreActivityCost.costs(dismissed) }
+    }
 
-    // --- Activity Cost (#439): the engine is pure + unit-tested; shape its inputs HERE. ---
-    // Load the sessions (ALL sources, dismissed-filtered) the same way the Workouts screen does, then
-    // build [sport: Set<localDayKey>] + [localDayKey: Charge] and rank the per-sport recovery cost.
-    val workouts by vm.workouts.collectAsStateWithLifecycle()
-    androidx.compose.runtime.LaunchedEffect(Unit) { vm.loadWorkouts() }
-    val activityCosts = remember(workouts, days) { computeActivityCosts(workouts, days) }
-
-    // PERF (#707): migrate to the lazy scaffold so only on-screen sections compose + get
-    // accessibility-walked. Each eager child becomes its own `item { }`, INCLUDING the standalone
-    // `Spacer(sectionGap - 20)` separators, which are real Column children that already sat inside the
-    // eager `spacedBy(20.dp)`; a LazyColumn with the same `spacedBy(20.dp)` flanks each item identically,
-    // so the rendered spacing is byte-for-byte unchanged. Conditional sections use `if (cond) { item {} }`
-    // (never `item { if (cond) }`) so a hidden section emits NO item, an unconditional empty item would
-    // otherwise insert a 0-height row that the 20dp arrangement flanks, shifting layout. The one
-    // composable-only block (`run { … remember(snapshot) … }`) moves inside its `item { }` (which is
-    // @Composable). Order is preserved exactly.
-    // LIQUID SKY BACKDROP (the pilot pattern — LiquidScreenSky.kt): the static time-of-day liquid sky
-    // settles into the theme canvas behind the header + the first cards (and bleeds full-width up behind the
-    // status bar via the scaffold's topBackground plumbing), top-aligned, so the analysis cards float OVER
-    // the sky on the flat surface below. The Android equivalent of the iOS
-    // `ScreenScaffold(topBackground: liquidScaffoldSky())`; reuses the shared LiquidScreenSky() slot verbatim.
-    // Insights has no day-cycle gate of its own, so the sky is always drawn (matching the liquid explorer).
-    // Day-cycle sky + sky-behind-cards: the SAME two Appearance gates every other screen honours.
-    // (This screen previously drew the sky unconditionally - it now matches Today/Trends/Sleep,
-    // including turning OFF with the day-cycle setting.) Read once; SharedPreferences isn't reactive.
+    // LIQUID SKY BACKDROP (the pilot pattern — LiquidScreenSky.kt): the same two Appearance gates every other
+    // screen honours. Read once; SharedPreferences isn't reactive.
     val skyCtx = androidx.compose.ui.platform.LocalContext.current
     val showDayCycleBackground = remember { NoopPrefs.showDayCycleBackground(skyCtx) }
     val skyBehindCards = remember { NoopPrefs.skyBehindCards(skyCtx) }
     LazyScreenScaffold(
         title = uiString(R.string.l10n_insights_screen_insights_b4510362),
-        subtitle = "Interrogate what affects what.",
+        subtitle = uiString(R.string.l10n_insights_screen_interrogate_what_affects_what),
         topBackground = screenBackdropSlot(showDayCycleBackground, skyBehindCards),
-        // Sky-behind-cards fills the viewport so the transparent cards reveal the sky the whole way
-        // down (Today / Trends / Sleep / metric-detail parity - same two prefs, same two behaviours).
         fullBleedBackground = screenBackdropFullBleed(showDayCycleBackground, skyBehindCards),
     ) {
 
-        // --- "What moves you" deep-link into the v5 Insights Hub (ranked, lag-aware ranked-effect feed +
-        //     personal alcohol/caffeine dose-response). The honest in-Insights entry point; the hub is its
-        //     own destination too. Mirrors the Swift InsightsView.whatMovesYouLink. ---
+        // --- "What moves you" deep-link into the v5 Insights Hub. Mirrors the Swift InsightsView.whatMovesYouLink. ---
+        // Opened from the journal page (`journalHidden`, navigation round 2026-12-17) the day card, the reminder and
+        // the way to What works are that page's, so they are not drawn twice.
+        if (!journalHidden) {
         item { WhatMovesYouLink(onOpen = onOpenInsightsHub) }
 
         item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
 
-        // --- Native journal logging (always reachable, the account-free way in) ---
-        if (preFilledFromYesterday) {
-            item {
-            Text(
-                uiString(R.string.l10n_insights_screen_pre_filled_from_last_night_tap_ce81097c),
-                style = NoopType.footnote,
-                color = Palette.textTertiary,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            }
+        // --- The journal page: the day check, the entries by category, sets and the two taps a day needs ---
+        item { JournalDayCard(journal, dayOffset, onDayOffset = { dayOffset = it }, dayAnchor = currentDayKey) }
+        // The journal's undo bar (decision 7, 2026-12-17), under the day it acts on: a removed intake waits on it.
+        item { com.noop.ui.forge.ForgeUndoBarHost(journal.undo) }
+
+        item { com.noop.ui.forge.JournalNotificationsCard() }
+
+        item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
         }
+
+        // --- What the journal went with: the stored comparisons of the daily analysis pass ---
         item {
-        // Persist a mutated catalog list and refresh state (the pure edit helpers never touch the
-        // canonical key, so a rename/regroup/convert keeps history joined; #322).
-        fun applyCatalog(next: List<JournalCatalogItem>) {
-            saveJournalCatalogItems(ctx, next)
-            catalogItems = next
+            SectionHeader(title = stringResource(R.string.jb_what_it_went_with),
+                overline = stringResource(R.string.jb_your_journal))
         }
-        JournalLogCard(
-            items = resolveJournalItems(importedQuestions, catalogItems, includeHidden = false),
-            answers = dayAnswers,
-            numericAnswers = dayNumeric,
-            dayOffset = dayOffset,
-            onDayOffset = { dayOffset = it },
-            onAnswer = { q, yes ->
-                scope.launch {
-                    vm.repo.upsertJournal(
-                        listOf(JournalEntry(JOURNAL_DEVICE_ID, journalDayKey(dayOffset), q, yes)),
-                    )
-                    journalSeq++
-                }
-            },
-            onNumeric = { q, value ->
-                scope.launch {
-                    // A numeric log writes answeredYes=true AND the value (#322), so the effects engine
-                    // counts the day as logged and the with/without split is unchanged.
-                    vm.repo.upsertJournal(
-                        listOf(JournalEntry(JOURNAL_DEVICE_ID, journalDayKey(dayOffset), q,
-                            answeredYes = true, numericValue = value)),
-                    )
-                    journalSeq++
-                }
-            },
-            onClear = { q ->
-                scope.launch {
-                    vm.repo.deleteJournalEntry(JOURNAL_DEVICE_ID, journalDayKey(dayOffset), q)
-                    journalSeq++
-                }
-            },
-            onAddCustom = { q, kind, group -> applyCatalog(addCustomJournalItem(catalogItems, q, kind, group)) },
-            onRename = { q, name -> applyCatalog(renameJournalItem(catalogItems, q, name)) },
-            onSetGroup = { q, group -> applyCatalog(setJournalItemGroup(catalogItems, q, group)) },
-            onSetKind = { q, kind -> applyCatalog(setJournalItemKind(catalogItems, q, kind)) },
-            onRemoveQuestion = { q -> applyCatalog(removeJournalItem(catalogItems, q)) },
-            onRestoreQuestion = { q -> applyCatalog(restoreJournalItem(catalogItems, q)) },
-        )
-        }
+        item { JournalEffectsSection(journal) }
 
         item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
 
-        // --- Mind: daily mood check-in + mood ↔ body correlations (Swift Mind-lane
-        //     mirror; storage contract + footnote shared verbatim across platforms) ---
-        item { MindSection(vm) }
-
-        item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
-
-        // --- Caffeine window (#526), log an intake + a rough on-device "still active"
-        //     hint. Self-contained (owns its own SharedPreferences state). Opt-in: shows
-        //     nothing until the user logs one. Twin of macOS CaffeineLogCard. ---
-        item { CaffeineLogCard() }
+        // --- Caffeine window (#526): the intakes logged in the journal and on this card, and a rough on-device
+        //     "still active" hint. Twin of the iPhone's CaffeineLogCard. ---
+        item { CaffeineLogCard(journalRevision = journal.revision) }
 
         item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
 
         // --- Personal experiment (LOCAL ONLY n-of-1 protocol) ------------------
         item {
         run {
-            // Candidates are gated to behaviours the user actually has data for, 
-            // logged journal questions ∪ imported wording, minus hidden, NOT the
-            // starter catalog (triage fix a/b). Empty → real empty-state guard.
-            // Hidden canonicals come from the v2 catalog now (#322), same triage-fix semantics.
-            val hiddenQuestions = catalogItems.filter { it.hidden }.map { it.canonical }
-            val candidates = experimentCandidates(behaviours, importedQuestions, hiddenQuestions, experimentBehaviour)
+            // Candidates are the journal keys the wearer has answers for, plus the saved one.
+            val candidates = experimentCandidates(behaviours, savedExperimentKey)
             val expOutcome = Outcome.entries.firstOrNull { it.outcomeName == experimentOutcomeName } ?: Outcome.Recovery
-            val resolvedBehaviour = resolveExperimentBehaviour(candidates, experimentBehaviour)
-            val snapshot = remember(model, behaviours, experimentStartedDay, experimentOutcomeName, experimentDurationDays, experimentBaselineDays, experimentSeq) {
+            val resolvedBehaviour = resolveExperimentBehaviour(candidates, savedExperimentKey)
+            val snapshot = remember(model, behaviours, controls, experimentStartedDay, experimentOutcomeName, experimentDurationDays, experimentBaselineDays, experimentSeq) {
                 buildExperimentSnapshot(
                     model = model,
                     behaviours = behaviours,
+                    controls = controls,
                     startedDay = experimentStartedDay,
                     outcome = expOutcome,
                     behaviour = resolvedBehaviour,
@@ -439,6 +305,7 @@ fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}) {
                 resolvedBehaviour = resolvedBehaviour,
                 outcome = expOutcome,
                 length = ExperimentLength.fromDays(experimentDurationDays),
+                name = { journalName(journal, it) },
                 onBehaviour = {
                     experimentBehaviour = it
                     saveExperimentString(ctx, EXP_BEHAVIOUR, it)
@@ -471,44 +338,17 @@ fun InsightsScreen(vm: AppViewModel, onOpenInsightsHub: () -> Unit = {}) {
                     val behaviour = snapshot?.behavior
                     if (behaviour != null) {
                         scope.launch {
-                            vm.repo.upsertJournal(
-                                listOf(JournalEntry(JOURNAL_DEVICE_ID, journalDayKey(0L), behaviour, answeredYes)),
-                            )
-                            journalSeq++       // refresh behaviours map (logged-today, compliance)
-                            experimentSeq++    // refresh the snapshot
+                            val today = journalDayKey(0L)
+                            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.noop.core.CoreJournal.answer(ctx, today, behaviour, answeredYes)
+                            }
+                            com.noop.notif.JournalReminder.noteLogged(ctx, today)
+                            journal.reload(JournalBookState.day(dayOffset))
+                            answersSeq++
+                            experimentSeq++
                         }
                     }
                 },
-            )
-        }
-        }
-
-        item { Spacer(Modifier.height(Metrics.sectionGap - 20.dp)) }
-
-        // --- Behaviour effects -------------------------------------------------
-        // (Always emits one of three branches → one unconditional item, never empty.)
-        item {
-        if (!journalLoaded) {
-            NoopCard {
-                Text(
-                    uiString(R.string.l10n_insights_screen_reading_your_journal_and_outcomes_4a59af69),
-                    style = NoopType.subhead,
-                    color = Palette.textTertiary,
-                )
-            }
-        } else if (behaviours.isEmpty()) {
-            // No journal yet, explain, without dead-ending on a paid export.
-            DataPendingNote(
-                title = uiString(R.string.l10n_insights_screen_insights_read_your_journal_and_outcomes_6ec8aaf9),
-                body = "Log behaviours above. After a few days of answers, NOOP ranks how each " +
-                    "one moves your recovery, HRV and sleep. Importing a WHOOP export (which " +
-                    "includes its journal) backfills history instantly.",
-            )
-        } else {
-            BehaviourSection(
-                outcome = outcome,
-                onOutcome = { outcome = it },
-                ranked = ranked,
             )
         }
         }
@@ -570,7 +410,7 @@ private fun WhatMovesYouLink(onOpen: () -> Unit) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 // WHOOP tappable-card title: UPPERCASE tracked WHITE label + a trailing "›" chevron
                 // glyph (mirrors the iOS "WHAT MOVES YOU ›" overline). The descriptive line sits beneath.
-                Overline("What moves you ›", color = Palette.textPrimary)
+                Overline(uiString(R.string.l10n_insights_screen_what_moves_you), color = Palette.textPrimary)
                 Text(
                     uiString(R.string.l10n_insights_screen_ranked_lag_aware_which_of_your_e0e91b39),
                     style = NoopType.footnote,
@@ -595,43 +435,10 @@ private fun WhatMovesYouLink(onOpen: () -> Unit) {
 // (recovery dipped) reads warm/critical, a recovery-POSITIVE delta reads green. Mirrors the Swift
 // InsightsView.activityCostSection exactly.
 
-/**
- * Shape the [ActivityCostEngine] inputs from the loaded sessions + cached daily metrics, then rank.
- * [workouts] → [sport: Set<localDayKey>] (displaySport collapses detected/"Activity" into one bucket
- * and de-camelCases WHOOP names; manual/imported labels pass through), keyed by the LOCAL calendar
- * day the session STARTED via the SAME AnalyticsEngine.dayString path [DailyMetric.day] uses, so the
- * engine's D+1 next-morning alignment is honest. [days] → [localDayKey: Charge] off DailyMetric.recovery.
- */
-internal fun computeActivityCosts(
-    workouts: List<WorkoutRow>,
-    days: List<DailyMetric>,
-): List<com.noop.analytics.ActivityCost> {
-    // Single "now" offset for every session, the SAME tz-offset basis IntelligenceEngine.kt uses to
-    // key DailyMetric.day (getOffset(now)/1000 applied across the run), via the SAME
-    // AnalyticsEngine.dayString(ts, offsetSec) path, so the engine's D+1 next-morning lookups align
-    // byte-for-byte with the recovery keys (and match the Swift TimeZone.current.secondsFromGMT path).
-    val offsetSec = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1_000L
-    val activityDaysBySport = HashMap<String, MutableSet<String>>()
-    for (w in workouts) {
-        val sport = WorkoutEditing.displaySport(w.sport)
-        if (sport.isEmpty()) continue
-        val day = com.noop.analytics.AnalyticsEngine.dayString(w.startTs, offsetSec)
-        activityDaysBySport.getOrPut(sport) { mutableSetOf() }.add(day)
-    }
-    val recoveryByDay = HashMap<String, Double>()
-    for (d in days) {
-        d.recovery?.let { recoveryByDay[d.day] = it }
-    }
-    return com.noop.analytics.ActivityCostEngine.evaluate(
-        activityDaysBySport = activityDaysBySport.mapValues { it.value.toSet() },
-        recoveryByDay = recoveryByDay,
-    )
-}
-
 @Composable
-private fun ActivityCostSection(costs: List<com.noop.analytics.ActivityCost>) {
+private fun ActivityCostSection(costs: List<com.noop.core.CoreActivityCost.Cost>) {
     Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-        SectionHeader("Activity Cost", overline = "What each activity costs your recovery")
+        SectionHeader(stringResource(R.string.forge_in_activity_cost), overline = stringResource(R.string.forge_in_cost_overline))
         if (costs.isEmpty()) {
             NoopCard {
                 Text(
@@ -650,18 +457,18 @@ private fun ActivityCostSection(costs: List<com.noop.analytics.ActivityCost>) {
 }
 
 @Composable
-private fun ActivityCostCard(cost: com.noop.analytics.ActivityCost) {
+private fun ActivityCostCard(cost: com.noop.core.CoreActivityCost.Cost) {
     // Sign-aware accent: a POSITIVE delta means the next morning sat BELOW baseline (it cost you) →
     // warm/critical; a negative delta means you woke higher → green. Near-zero reads neutral gold so
     // "barely moves" doesn't shout either way.
-    val costing = cost.delta >= com.noop.analytics.ActivityCostEngine.barelyMovesPoints
-    val lifting = cost.delta <= -com.noop.analytics.ActivityCostEngine.barelyMovesPoints
+    val costing = cost.moves && cost.delta > 0
+    val lifting = cost.moves && cost.delta < 0
     val accent: Color = when {
         costing -> Palette.statusCritical
         lifting -> Palette.statusPositive
         else -> Palette.chargeColor
     }
-    val solid = cost.confidence == com.noop.analytics.ScoreConfidence.SOLID
+    val solid = cost.solid
     val pointsLabel = (if (cost.delta >= 0) "−" else "+") + abs(cost.delta).roundToInt()
 
     NoopCard(tint = accent) {
@@ -675,7 +482,7 @@ private fun ActivityCostCard(cost: com.noop.analytics.ActivityCost) {
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    cost.sport,
+                    cost.name,
                     style = NoopType.headline,
                     color = Palette.textPrimary,
                     maxLines = 1,
@@ -688,21 +495,21 @@ private fun ActivityCostCard(cost: com.noop.analytics.ActivityCost) {
                     showsDot = false,
                 )
             }
-            Text(cost.sentence(), style = NoopType.subhead, color = Palette.textSecondary)
+            Text(cost.sentence, style = NoopType.subhead, color = Palette.textSecondary)
             // 2×2 StatTile grid so tile heights stay uniform on phone widths (matches SummarySection).
             Row(horizontalArrangement = Arrangement.spacedBy(Metrics.gap)) {
                 StatTile(
                     modifier = Modifier.weight(1f),
                     label = uiString(R.string.l10n_insights_screen_next_morning_61d1ea83),
-                    value = "${cost.meanNextMorning.roundToInt()}",
+                    value = "${cost.nextMorning.roundToInt()}",
                     caption = "Charge · $pointsLabel pts",
                     accent = accent,
                 )
                 StatTile(
                     modifier = Modifier.weight(1f),
                     label = uiString(R.string.l10n_insights_screen_rest_baseline_b3ac52a5),
-                    value = "${cost.baselineMean.roundToInt()}",
-                    caption = "untouched days",
+                    value = "${cost.baseline.roundToInt()}",
+                    caption = StudioText.t("untouched days"),
                     accent = Palette.textPrimary,
                 )
             }
@@ -711,160 +518,15 @@ private fun ActivityCostCard(cost: com.noop.analytics.ActivityCost) {
                     modifier = Modifier.weight(1f),
                     label = uiString(R.string.l10n_insights_screen_bounce_back_be2d66a4),
                     value = cost.daysToBaseline?.let { "${it}d" } ?: "—",
-                    caption = if (cost.daysToBaseline != null) "to baseline" else "not within 7d",
+                    caption = if (cost.daysToBaseline != null) StudioText.t("to baseline") else StudioText.t("not within 7d"),
                     accent = Palette.chargeColor,
                 )
                 StatTile(
                     modifier = Modifier.weight(1f),
                     label = uiString(R.string.l10n_insights_screen_sessions_e11e37a9),
-                    value = "${cost.n}",
+                    value = "${cost.sessions}",
                     caption = if (solid) "solid" else "building",
                     accent = Palette.textPrimary,
-                )
-            }
-        }
-    }
-}
-
-// MARK: - Behaviour effects section
-
-@Composable
-private fun BehaviourSection(
-    outcome: Outcome,
-    onOutcome: (Outcome) -> Unit,
-    ranked: List<BehaviorEffect>,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                SectionHeader(
-                    "Behaviour Effects",
-                    overline = "What moves your ${outcome.outcomeName.lowercase(Locale.US)}",
-                )
-            }
-            SegmentedPillControl(
-                items = Outcome.entries.toList(),
-                selection = outcome,
-                label = { it.label },
-                onSelect = onOutcome,
-            )
-        }
-
-        if (ranked.isEmpty()) {
-            NoopCard {
-                Text(
-                    uiString(R.string.l10n_insights_screen_not_enough_overlap_between_your_journal_0ebdd7a2, outcome.outcomeName.lowercase(Locale.US)),
-                    style = NoopType.subhead,
-                    color = Palette.textTertiary,
-                )
-            }
-        } else {
-            // Fade + rise the ranked cards in sequence (mirrors iOS .staggeredAppear(index:)).
-            ranked.forEachIndexed { i, e ->
-                Box(modifier = Modifier.staggeredAppear(i)) { EffectCard(e, outcome) }
-            }
-        }
-    }
-}
-
-/** One behaviour-effect card: sentence + with/without StatTiles + significance pill. */
-@Composable
-private fun EffectCard(e: BehaviorEffect, outcome: Outcome) {
-    // Sign-aware tint: did this behaviour move the outcome the GOOD way?
-    val movedGood: Boolean? = when {
-        e.delta == 0.0 -> null
-        else -> (e.delta > 0) == outcome.higherIsBetter
-    }
-    val tone: StrandTone = when (movedGood) {
-        null -> StrandTone.Neutral
-        true -> StrandTone.Positive
-        false -> if (e.significant) StrandTone.Critical else StrandTone.Warning
-    }
-    val tintColor = tone.color
-    val arrow = if (e.delta > 0) "↑" else if (e.delta < 0) "↓" else "→"
-    val deltaText = "$arrow ${String.format(Locale.US, "%.1f", abs(e.delta))}"
-    val sentence = effectSentence(e, outcome)
-
-    // The card wash reads as the OUTCOME's colour world (so the whole Behaviour Effects
-    // section sits in one world), while the dot / StatTile accents stay sign-aware.
-    NoopCard(tint = outcome.domain.color) {
-        Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-
-            // Header: behaviour name (tinted dot) + significance pill.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .drawBehind { drawCircle(tintColor) },
-                    )
-                    Text(
-                        e.behavior,
-                        style = NoopType.headline,
-                        color = Palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                StatePill(
-                    if (e.significant) "SIGNIFICANT" else "EXPLORATORY",
-                    tone = if (e.significant) StrandTone.Positive else StrandTone.Neutral,
-                    showsDot = false,
-                )
-            }
-
-            // Plain-English sentence.
-            Text(sentence, style = NoopType.body, color = Palette.textSecondary)
-
-            // With / without means as uniform StatTiles.
-            Row(horizontalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-                StatTile(
-                    modifier = Modifier.weight(1f),
-                    label = uiString(R.string.l10n_insights_screen_with_564f8c6e),
-                    value = outcome.format(e.meanWith),
-                    caption = "n = ${e.nWith}",
-                    accent = tintColor,
-                    delta = deltaText,
-                    deltaColor = tintColor,
-                )
-                StatTile(
-                    modifier = Modifier.weight(1f),
-                    label = uiString(R.string.l10n_insights_screen_without_cb735356),
-                    value = outcome.format(e.meanWithout),
-                    caption = "n = ${e.nWithout}",
-                    accent = Palette.textPrimary,
-                )
-            }
-
-            HorizontalDivider(color = Palette.hairline)
-
-            // Effect-size footer: Cohen's d + magnitude word.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Overline("Effect size", modifier = Modifier.weight(1f))
-                Text(
-                    String.format(Locale.US, "d = %.2f", e.cohensD),
-                    style = NoopType.captionNumber,
-                    color = tintColor,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    effectMagnitudeWord(e.cohensD),
-                    style = NoopType.caption,
-                    color = Palette.textTertiary,
                 )
             }
         }
@@ -877,7 +539,7 @@ private fun EffectCard(e: BehaviorEffect, outcome: Outcome) {
 // pick ONE behaviour you actually log, one outcome, and a short window, then compare
 // the outcome on days you logged the behaviour (the intervention) against your
 // behaviour-ABSENT days before the start (the baseline). The absent-day baseline
-// matches the with/without model used by Behaviour Effects above, so "Baseline" vs
+// matches the with/without model the journal's stored effects use, so "Baseline" vs
 // "Intervention" is an honest present-vs-absent contrast, not a raw pre/post window.
 // Nothing leaves the device: state is SharedPreferences and "Mark done" writes a
 // normal journal answer.
@@ -920,7 +582,7 @@ private data class ExperimentSnapshot(
         return i - b
     }
     val deltaCaption: String get() =
-        if (delta == null) "needs baseline + logged days" else "vs behaviour-free baseline"
+        if (delta == null) StudioText.t("needs baseline + logged days") else StudioText.t("vs behaviour-free baseline")
 }
 
 private data class ExperimentConfidence(val label: String, val tone: StrandTone)
@@ -932,6 +594,7 @@ private fun ExperimentSection(
     resolvedBehaviour: String?,
     outcome: Outcome,
     length: ExperimentLength,
+    name: (String) -> String,
     onBehaviour: (String) -> Unit,
     onOutcome: (Outcome) -> Unit,
     onLength: (ExperimentLength) -> Unit,
@@ -941,19 +604,20 @@ private fun ExperimentSection(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
         SectionHeader(
-            "Personal Experiment",
-            overline = "N-of-1 protocol",
-            trailing = snapshot?.phaseLabel ?: "Setup",
+            stringResource(R.string.forge_in_personal_experiment),
+            overline = stringResource(R.string.forge_in_protocol),
+            trailing = snapshot?.phaseLabel ?: stringResource(R.string.forge_in_setup),
         )
         NoopCard {
             if (snapshot != null) {
-                ActiveExperimentCard(snapshot, onMark = onMark, onEnd = onEnd)
+                ActiveExperimentCard(snapshot, name, onMark = onMark, onEnd = onEnd)
             } else {
                 ExperimentSetupCard(
                     candidates = candidates,
                     resolvedBehaviour = resolvedBehaviour,
                     outcome = outcome,
                     length = length,
+                    name = name,
                     onBehaviour = onBehaviour,
                     onOutcome = onOutcome,
                     onLength = onLength,
@@ -970,6 +634,7 @@ private fun ExperimentSetupCard(
     resolvedBehaviour: String?,
     outcome: Outcome,
     length: ExperimentLength,
+    name: (String) -> String,
     onBehaviour: (String) -> Unit,
     onOutcome: (Outcome) -> Unit,
     onLength: (ExperimentLength) -> Unit,
@@ -1000,14 +665,15 @@ private fun ExperimentSetupCard(
                 color = Palette.textTertiary,
             )
         } else {
-            ExperimentField("Behaviour") {
+            ExperimentField(StudioText.t("Behaviour")) {
                 ExperimentBehaviourPicker(
                     candidates = candidates,
                     selection = resolvedBehaviour ?: candidates.first(),
+                    name = name,
                     onSelect = onBehaviour,
                 )
             }
-            ExperimentField("Outcome") {
+            ExperimentField(StudioText.t("Outcome")) {
                 SegmentedPillControl(
                     items = Outcome.entries.toList(),
                     selection = outcome,
@@ -1015,7 +681,7 @@ private fun ExperimentSetupCard(
                     onSelect = onOutcome,
                 )
             }
-            ExperimentField("Window") {
+            ExperimentField(StudioText.t("Window")) {
                 SegmentedPillControl(
                     items = ExperimentLength.entries.toList(),
                     selection = length,
@@ -1041,6 +707,7 @@ private fun ExperimentSetupCard(
 @Composable
 private fun ActiveExperimentCard(
     snapshot: ExperimentSnapshot,
+    name: (String) -> String,
     onMark: (Boolean) -> Unit,
     onEnd: () -> Unit,
 ) {
@@ -1051,7 +718,7 @@ private fun ActiveExperimentCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    snapshot.behavior,
+                    name(snapshot.behavior),
                     style = NoopType.headline,
                     color = Palette.textPrimary,
                     maxLines = 2,
@@ -1059,7 +726,7 @@ private fun ActiveExperimentCard(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    uiString(R.string.l10n_insights_screen_started_snapshot_startday_testing_snapshot_outcome_1839ef40, snapshot.startDay, snapshot.outcome.outcomeName.lowercase(Locale.US)),
+                    uiString(R.string.l10n_insights_screen_started_snapshot_startday_testing_snapshot_outcome_1839ef40, snapshot.startDay, snapshot.outcome.outcomeName),
                     style = NoopType.footnote,
                     color = Palette.textTertiary,
                 )
@@ -1084,14 +751,14 @@ private fun ActiveExperimentCard(
                 modifier = Modifier.weight(1f),
                 label = uiString(R.string.l10n_insights_screen_baseline_e6ab7982),
                 value = snapshot.baselineMean?.let { snapshot.outcome.format(it) } ?: "—",
-                caption = "${snapshot.baselineCount} days without it",
+                caption = StudioText.t("%lld days without it", snapshot.baselineCount),
                 tint = Palette.textSecondary,
             )
             ExperimentMeasure(
                 modifier = Modifier.weight(1f),
                 label = uiString(R.string.l10n_insights_screen_intervention_e9b90c40),
                 value = snapshot.interventionMean?.let { snapshot.outcome.format(it) } ?: "—",
-                caption = "${snapshot.interventionCount} logged days",
+                caption = StudioText.t("%lld logged days", snapshot.interventionCount),
                 tint = Palette.accent,
             )
         }
@@ -1107,7 +774,7 @@ private fun ActiveExperimentCard(
                 modifier = Modifier.weight(1f),
                 label = uiString(R.string.l10n_insights_screen_compliance_68f0ae49),
                 value = "${snapshot.compliance.roundToInt()}%",
-                caption = if (snapshot.loggedToday) "logged today" else "not logged today",
+                caption = if (snapshot.loggedToday) StudioText.t("logged today") else StudioText.t("not logged today"),
                 tint = if (snapshot.loggedToday) Palette.statusPositive else Palette.statusWarning,
             )
         }
@@ -1233,6 +900,7 @@ private fun ExperimentMeasure(
 private fun ExperimentBehaviourPicker(
     candidates: List<String>,
     selection: String,
+    name: (String) -> String,
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1249,11 +917,11 @@ private fun ExperimentBehaviourPicker(
                 .clickable(interactionSource = interaction, indication = null) { expanded = true }
                 .liquidPress(interaction)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
-                .semantics { contentDescription = uiString(R.string.l10n_insights_screen_experiment_behaviour_selection_bcb29b58, selection) },
+                .semantics { contentDescription = uiString(R.string.l10n_insights_screen_experiment_behaviour_selection_bcb29b58, name(selection)) },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                selection,
+                name(selection),
                 style = NoopType.subhead,
                 color = Palette.textPrimary,
                 modifier = Modifier.weight(1f),
@@ -1265,7 +933,7 @@ private fun ExperimentBehaviourPicker(
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             candidates.forEach { q ->
                 DropdownMenuItem(
-                    text = { Text(q, style = NoopType.subhead, color = Palette.textPrimary) },
+                    text = { Text(name(q), style = NoopType.subhead, color = Palette.textPrimary) },
                     onClick = {
                         onSelect(q)
                         expanded = false
@@ -1278,30 +946,11 @@ private fun ExperimentBehaviourPicker(
 
 // MARK: - Experiment computation (mirrors Swift activeExperimentSnapshot)
 
-/**
- * Behaviours the user actually has data for: distinct logged journal questions
- * (`behaviours.keys`) ∪ imported-export questions, minus the catalog's hidden set.
- * The full catalog resolver includes starter questions without history. Experiment eligibility
- * instead includes only behaviours with history and excludes hidden questions.
- */
-private fun experimentCandidates(
-    behaviours: Map<String, Set<String>>,
-    importedQuestions: List<String>,
-    hidden: List<String>,
-    saved: String,
-): List<String> {
-    val hiddenSet = hidden.map { it.trim().lowercase(Locale.US) }.toHashSet()
-    val savedTrim = saved.trim()
-    val raw = behaviours.keys.sorted() + importedQuestions +
-        (if (savedTrim.isEmpty()) emptyList() else listOf(savedTrim))
+/** The journal keys the wearer has answers for, plus the saved one (as on the iPhone, keys rather than wordings). */
+private fun experimentCandidates(behaviours: Map<String, Set<String>>, saved: String): List<String> {
+    val raw = behaviours.keys.sorted() + listOfNotNull(saved.trim().takeIf { it.isNotEmpty() })
     val seen = HashSet<String>()
-    val out = mutableListOf<String>()
-    for (q in raw) {
-        val t = q.trim()
-        val key = t.lowercase(Locale.US)
-        if (t.isNotEmpty() && key !in hiddenSet && seen.add(key)) out.add(t)
-    }
-    return out
+    return raw.filter { it.isNotEmpty() && seen.add(it) }
 }
 
 /** The saved behaviour if still eligible, else the first candidate (or null when empty). */
@@ -1311,9 +960,46 @@ private fun resolveExperimentBehaviour(candidates: List<String>, saved: String):
     return candidates.firstOrNull()
 }
 
+/** The days each side of a Personal Experiment is read over. */
+internal data class ExperimentDaySplit(val baseline: List<String>, val intervention: List<String>)
+
+/**
+ * Which days the experiment card compares, the twin of the core's `PersonalExperiment.snapshot` the
+ * Apple card reads (Refs #2923).
+ *
+ * Baseline = the latest EXPLICIT NO days BEFORE the start, the same control set the journal comparisons in
+ * the core use. A day the wearer never answered enters NEITHER side: silence is not evidence that
+ * the behaviour was absent. Taking every day that was not a logged YES padded the baseline with
+ * unanswered days, let the confidence label be reached without a single NO day, and made this card
+ * disagree with Behaviour Effects about one behaviour on one screen.
+ *
+ * Intervention = the first `durationDays` outcome days from the start, keeping the logged ones.
+ * `internal` so the parity test can assert it against the numbers the Swift suite pins.
+ */
+internal fun experimentDaySplit(
+    outcomeDays: Set<String>,
+    loggedDays: Set<String>,
+    controlDays: Set<String>,
+    startedDay: String,
+    today: String,
+    durationDays: Int,
+    baselineDays: Int,
+): ExperimentDaySplit = ExperimentDaySplit(
+    baseline = outcomeDays
+        .filter { it < startedDay && it in controlDays && it !in loggedDays }
+        .sorted()
+        .takeLast(baselineDays.coerceAtLeast(1)),
+    intervention = outcomeDays
+        .filter { it >= startedDay && it <= today }
+        .sorted()
+        .take(durationDays.coerceAtLeast(1))
+        .filter { it in loggedDays },
+)
+
 private fun buildExperimentSnapshot(
     model: InsightModel,
     behaviours: Map<String, Set<String>>,
+    controls: Map<String, Set<String>>,
     startedDay: String,
     outcome: Outcome,
     behaviour: String?,
@@ -1326,21 +1012,19 @@ private fun buildExperimentSnapshot(
     val duration = durationDays.coerceAtLeast(1)
     val outcomeDays = model.outcomeByDay[outcome] ?: emptyMap()
     val loggedDays = behaviours[behaviour] ?: emptySet()
+    val controlDays = controls[behaviour] ?: emptySet()
 
-    // Baseline = behaviour-ABSENT days BEFORE the start (with/without model, matching
-    // Behaviour Effects). Restricting to absent days is triage fix (c): "Baseline" vs
-    // "Intervention" is an honest present-vs-absent contrast, not a raw pre/post window.
-    val baselineKeys = outcomeDays.keys
-        .filter { it < startedDay && it !in loggedDays }
-        .sorted()
-        .takeLast(baselineDays.coerceAtLeast(1))
-    // Intervention = the first `duration` outcome days from the start where the
-    // behaviour WAS logged.
-    val interventionWindow = outcomeDays.keys
-        .filter { it >= startedDay && it <= today }
-        .sorted()
-        .take(duration)
-    val interventionKeys = interventionWindow.filter { it in loggedDays }
+    val split = experimentDaySplit(
+        outcomeDays = outcomeDays.keys,
+        loggedDays = loggedDays,
+        controlDays = controlDays,
+        startedDay = startedDay,
+        today = today,
+        durationDays = duration,
+        baselineDays = baselineDays,
+    )
+    val baselineKeys = split.baseline
+    val interventionKeys = split.intervention
 
     val baselineValues = baselineKeys.mapNotNull { outcomeDays[it] }
     val interventionValues = interventionKeys.mapNotNull { outcomeDays[it] }
@@ -1379,15 +1063,15 @@ private fun experimentConfidence(
 
 private fun experimentReading(s: ExperimentSnapshot): String {
     val delta = s.delta
-        ?: return "Collect a few logged intervention days before reading the effect. " +
-            "Baseline and imported metrics stay in place."
+        ?: return StudioText.t("Collect a few logged intervention days before reading the effect. " +
+            "Baseline and imported metrics stay in place.")
     val absStr = formatExperimentDelta(abs(delta), s.outcome, includeSign = false)
     if (abs(delta) < 0.05) {
-        return "${s.outcome.outcomeName} is flat against baseline on logged intervention days."
+        return StudioText.t("%@ is flat against baseline on logged intervention days.", s.outcome.outcomeName)
     }
     val movedGood = if (s.outcome.higherIsBetter) delta > 0 else delta < 0
-    return "${s.outcome.outcomeName} is $absStr ${if (movedGood) "better" else "worse"} " +
-        "than baseline on days you logged this behaviour."
+    return if (movedGood) StudioText.t("%@ is %@ better than baseline on days you logged this behaviour.", s.outcome.outcomeName, absStr)
+    else StudioText.t("%@ is %@ worse than baseline on days you logged this behaviour.", s.outcome.outcomeName, absStr)
 }
 
 private fun experimentDeltaColor(s: ExperimentSnapshot): Color {
@@ -1446,11 +1130,13 @@ private fun saveExperimentInt(context: Context, key: String, value: Int) {
 // MARK: - Metric relationships section
 
 @Composable
-private fun RelationshipsSection(rels: List<Relationship>) {
+private fun RelationshipsSection(rels: List<Relationship>?) {
     Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-        SectionHeader("Metric Relationships", overline = "Pearson r")
+        SectionHeader(stringResource(R.string.forge_in_metric_relationships), overline = stringResource(R.string.forge_in_pearson))
 
-        if (rels.isEmpty()) {
+        if (rels == null) {
+            com.noop.ui.forge.ForgePageLoading(1)
+        } else if (rels.isEmpty()) {
             NoopCard {
                 Text(
                     uiString(R.string.l10n_insights_screen_not_enough_overlapping_history_to_correlate_a552dbd4),
@@ -1506,8 +1192,8 @@ private fun RelationshipRow(rel: Relationship) {
                 color = strength,
             )
             StatePill(
-                if (rel.significant) "p < 0.05" else "n.s.",
-                tone = if (rel.significant) StrandTone.Accent else StrandTone.Neutral,
+                if (rel.clear) stringResource(R.string.forge_in_clear_pattern) else stringResource(R.string.forge_in_still_exploring),
+                tone = if (rel.clear) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = false,
             )
         }
@@ -1574,166 +1260,58 @@ private fun RBar(r: Double, color: Color) {
 /** Build the per-outcome day maps + ordered series from cached daily metrics. */
 private fun buildModel(
     days: List<DailyMetric>,
+    restTraits: com.noop.analytics.RestTraitLookup,
     behaviours: Map<String, Set<String>>,
     controls: Map<String, Set<String>>,
-    numericJournalSeries: Map<String, Map<String, Double>> = emptyMap(),
 ): InsightModel {
     val outcomeByDay = mutableMapOf<Outcome, Map<String, Double>>()
     val seriesByOutcome = mutableMapOf<Outcome, List<Pair<String, Double>>>()
     for (o in Outcome.entries) {
         // Oldest → newest; one value per day (DailyMetric PK is (deviceId, day)).
-        val series = days.mapNotNull { d -> o.pick(d)?.let { d.day to it } }
+        val series = days.mapNotNull { d -> o.pick(d, restTraits)?.let { d.day to it } }
         seriesByOutcome[o] = series
         outcomeByDay[o] = series.toMap()
     }
-    return InsightModel(behaviours, controls, outcomeByDay, seriesByOutcome, numericJournalSeries)
+    return InsightModel(behaviours, controls, outcomeByDay, seriesByOutcome)
 }
 
-/** Rank behaviour effects for one outcome by |Cohen's d|, significant first. */
-private fun rankEffects(model: InsightModel, outcome: Outcome): List<BehaviorEffect> {
-    val outcomeDays = model.outcomeByDay[outcome] ?: emptyMap()
-    if (outcomeDays.isEmpty()) return emptyList()
-    // Through the shared engine, not a local copy. This screen used to carry its own with/without split,
-    // its own pooled-SD Cohen's d and a "crude significance" (|d| >= 0.5 with >= 3 a side) where iOS's
-    // same screen ran a Welch p — so identical journals could flag different behaviours on the two
-    // platforms. EffectRanker.rankNoLag is the byte-identical twin of Swift's BehaviorInsights.rank,
-    // which is what iOS calls here.
-    return EffectRanker.rankNoLag(model.behaviours, model.controls, outcomeDays, outcome.outcomeName)
-}
-
-/** The curated metric relationships, computed via Pearson r over aligned day pairs. */
+/**
+ * The curated metric relationships, through the core's one correlation and significance rule (`CoreStats`), the
+ * pairs as one family. "Charge → next-day charge" reads the next calendar day, as the iPhone does.
+ */
 private fun computeRelationships(model: InsightModel): List<Relationship> {
     fun series(o: Outcome) = model.seriesByOutcome[o] ?: emptyList()
-    val out = mutableListOf<Relationship>()
-
-    pearsonAligned(series(Outcome.Hrv), series(Outcome.Recovery))?.let { (r, n) ->
-        out.add(
-            Relationship(
-                "hrv-rec", "HRV ↔ Charge",
-                "Heart-rate variability as the engine behind your charge score.", r, n,
-            ),
-        )
+    val specs = listOf(
+        Triple("hrv-rec", "HRV ↔ Charge", StudioText.t("Heart-rate variability as the engine behind your charge score.")) to
+            com.noop.core.CoreStats.Item.Series(series(Outcome.Hrv), series(Outcome.Recovery)),
+        Triple("sleep-rec", StudioText.t("Rest ↔ Charge"), StudioText.t("How closely a good night tracks next-morning charge.")) to
+            com.noop.core.CoreStats.Item.Series(series(Outcome.Sleep), series(Outcome.Recovery)),
+        Triple("rhr-rec", StudioText.t("Resting HR ↔ Charge"), StudioText.t("A lower resting heart rate usually means a higher charge.")) to
+            com.noop.core.CoreStats.Item.Series(series(Outcome.Rhr), series(Outcome.Recovery)),
+        Triple("rec-lag", StudioText.t("Charge → Next-day charge"), StudioText.t("How much one day's charge carries into the next.")) to
+            com.noop.core.CoreStats.Item.Series(series(Outcome.Recovery), series(Outcome.Recovery), lag = 1),
+    )
+    val results = com.noop.core.CoreStats.correlate(specs.map { it.second })
+    return specs.zip(results).mapNotNull { (spec, c) ->
+        c?.let { Relationship(spec.first.first, spec.first.second, spec.first.third, it.r, it.n, it.clear) }
     }
-    pearsonAligned(series(Outcome.Sleep), series(Outcome.Recovery))?.let { (r, n) ->
-        out.add(
-            Relationship(
-                "sleep-rec", "Rest ↔ Charge",
-                "How closely a good night tracks next-morning charge.", r, n,
-            ),
-        )
-    }
-    pearsonAligned(series(Outcome.Rhr), series(Outcome.Recovery))?.let { (r, n) ->
-        out.add(
-            Relationship(
-                "rhr-rec", "Resting HR ↔ Charge",
-                "A lower resting heart rate usually means a higher charge.", r, n,
-            ),
-        )
-    }
-    pearsonLagged(series(Outcome.Recovery), lagDays = 1)?.let { (r, n) ->
-        out.add(
-            Relationship(
-                "rec-lag", "Charge → Next-day charge",
-                "How much one day's charge carries into the next.", r, n,
-            ),
-        )
-    }
-
-    return out
 }
-
-// MARK: - Statistics (pooled-SD Cohen's d, Pearson r)
-
-/** Pearson r over two (day,value) series aligned on shared days. Returns (r, n) or
- *  null if fewer than 3 overlapping pairs or no variance. */
-private fun pearsonAligned(
-    xs: List<Pair<String, Double>>,
-    ys: List<Pair<String, Double>>,
-): Pair<Double, Int>? {
-    val ym = ys.toMap()
-    val pairs = xs.mapNotNull { (day, x) -> ym[day]?.let { x to it } }
-    return pearson(pairs)
-}
-
-/** Pearson r of a series against itself shifted forward by [lagDays] days.
- *  Uses index offset on the ordered series (days are oldest → newest). */
-private fun pearsonLagged(series: List<Pair<String, Double>>, lagDays: Int): Pair<Double, Int>? {
-    if (series.size <= lagDays) return null
-    val pairs = (0 until series.size - lagDays).map { i ->
-        series[i].second to series[i + lagDays].second
-    }
-    return pearson(pairs)
-}
-
-/** Pearson correlation of paired samples. Null with <3 pairs or no variance. */
-private fun pearson(pairs: List<Pair<Double, Double>>): Pair<Double, Int>? {
-    val n = pairs.size
-    if (n < 3) return null
-    val mx = pairs.sumOf { it.first } / n
-    val my = pairs.sumOf { it.second } / n
-    var sxy = 0.0
-    var sxx = 0.0
-    var syy = 0.0
-    for ((x, y) in pairs) {
-        val dx = x - mx
-        val dy = y - my
-        sxy += dx * dy
-        sxx += dx * dx
-        syy += dy * dy
-    }
-    val denom = sqrt(sxx * syy)
-    if (denom <= 0.0 || !denom.isFinite()) return null
-    return (sxy / denom).coerceIn(-1.0, 1.0) to n
-}
-
-/** Rough |r| threshold for "p < 0.05" at n pairs (critical r for a two-tailed test,
- *  approximated by 2 / sqrt(n), a standard rule-of-thumb). Honest, not exact. */
-private fun significanceThreshold(n: Int): Double =
-    if (n < 4) 1.1 else (2.0 / sqrt(n.toDouble())).coerceAtMost(1.0)
 
 // MARK: - Text + colour helpers
 
-private fun effectSentence(e: BehaviorEffect, outcome: Outcome): String {
-    val dir = when {
-        e.delta > 0 -> "higher"
-        e.delta < 0 -> "lower"
-        else -> "no different"
-    }
-    val name = outcome.outcomeName.lowercase(Locale.US)
-    if (e.delta == 0.0) {
-        return "On days you logged ${e.behavior.lowercase(Locale.US)}, your $name was no different."
-    }
-    val withStr = outcome.format(e.meanWith)
-    val withoutStr = outcome.format(e.meanWithout)
-    return "On days you logged ${e.behavior.lowercase(Locale.US)}, your $name averaged " +
-        "$withStr, $dir than the $withoutStr on days you didn't."
-}
-
-private fun effectMagnitudeWord(d: Double): String {
-    val m = abs(d)
-    return when {
-        m < 0.2 -> "negligible"
-        m < 0.5 -> "small"
-        m < 0.8 -> "moderate"
-        else -> "large"
-    }
-}
-
-private fun strengthWord(r: Double): String {
-    val m = abs(r)
-    return when {
-        m < 0.1 -> "No"
-        m < 0.3 -> "A weak"
-        m < 0.5 -> "A moderate"
-        m < 0.7 -> "A strong"
-        else -> "A very strong"
-    }
-}
-
 private fun relationshipSentence(rel: Relationship): String {
-    val dir = if (rel.r > 0) "positive" else if (rel.r < 0) "negative" else "flat"
-    return "${strengthWord(rel.r)} $dir relationship " +
-        "(r = ${String.format(Locale.US, "%.2f", rel.r)}, n = ${rel.n})."
+    val m = abs(rel.r)
+    val r = String.format(Locale.getDefault(), "%.2f", rel.r)
+    // One whole sentence per strength and direction: a translated adjective cannot be glued to a noun in every language.
+    val id = when {
+        rel.r == 0.0 -> R.string.insights_rel_none_flat
+        m < 0.1 -> if (rel.r > 0) R.string.insights_rel_none_positive else R.string.insights_rel_none_negative
+        m < 0.3 -> if (rel.r > 0) R.string.insights_rel_weak_positive else R.string.insights_rel_weak_negative
+        m < 0.5 -> if (rel.r > 0) R.string.insights_rel_moderate_positive else R.string.insights_rel_moderate_negative
+        m < 0.7 -> if (rel.r > 0) R.string.insights_rel_strong_positive else R.string.insights_rel_strong_negative
+        else -> if (rel.r > 0) R.string.insights_rel_very_strong_positive else R.string.insights_rel_very_strong_negative
+    }
+    return uiString(id, r, rel.n)
 }
 
 /** Tint a correlation by strength, keyed on the recovery gradient so strong positive

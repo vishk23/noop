@@ -16,7 +16,7 @@ final class MetricsCacheTests: XCTestCase {
     }
 
     func testSchemaVersionBumped() {
-        XCTAssertEqual(WhoopStoreInfo.schemaVersion, 18)
+        XCTAssertEqual(WhoopStoreInfo.schemaVersion, 26)
     }
 
     // MARK: - sleep sessions
@@ -204,6 +204,199 @@ final class MetricsCacheTests: XCTestCase {
         let store = try await WhoopStore.inMemory()
         let changed = try await store.applySleepEdit(deviceId: "devA", detectedStartTs: 9999, newStartTs: 9999, newEndTs: 4200)
         XCTAssertEqual(changed, 0, "no matching session → no rows changed")
+    }
+
+    func testSleepGroupEditUpdatesSurvivorsAndDropsOutsideFragmentAtomically() async throws {
+        let store = try await WhoopStore.inMemory()
+        let rows = [
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: "[\"first\"]"),
+            CachedSleepSession(startTs: 3_000, endTs: 4_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: "[\"middle\"]"),
+            CachedSleepSession(startTs: 5_000, endTs: 6_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: "[\"tail\"]"),
+        ]
+        try await store.upsertSleepSessions(rows, deviceId: "devA")
+
+        let changed = try await store.applySleepGroupEdit(
+            edits: [
+                SleepSessionEditMutation(deviceId: "devA", detectedStartTs: 1_000,
+                                         newStartTs: 1_200, newEndTs: 2_000, stagesJSON: "[\"a\"]"),
+                SleepSessionEditMutation(deviceId: "devA", detectedStartTs: 3_000,
+                                         newStartTs: 3_000, newEndTs: 4_500, stagesJSON: "[\"b\"]"),
+            ],
+            drops: [SleepSessionDeleteMutation(deviceId: "devA", detectedStartTs: 5_000)])
+        XCTAssertEqual(changed.edited, 2)
+        XCTAssertEqual(changed.deleted, 1)
+
+        let stored = try await store.sleepSessions(deviceId: "devA", from: 0, to: 10_000, limit: 10)
+        XCTAssertEqual(stored.map(\.startTs), [1_000, 3_000])
+        XCTAssertEqual(stored[0].effectiveStartTs, 1_200)
+        XCTAssertEqual(stored[1].endTs, 4_500)
+        XCTAssertTrue(stored.allSatisfy(\.userEdited))
+    }
+
+    func testSleepGroupEditInvalidatesOldAndNewUTCDaysOnlyAfterCommit() async throws {
+        let store = try await WhoopStore.inMemory()
+        let owner = "devA-noop"
+        try await store.upsertSleepSessions([
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil)
+        ], deviceId: owner)
+        let oldBefore = try await store.analysisInputRevision(deviceId: owner, from: 0, to: 3_000)
+        let newBefore = try await store.analysisInputRevision(deviceId: owner,
+                                                              from: 172_800, to: 176_000)
+
+        _ = try await store.applySleepGroupEdit(edits: [
+            SleepSessionEditMutation(deviceId: owner, detectedStartTs: 1_000,
+                                     newStartTs: 173_000, newEndTs: 175_000, stagesJSON: nil)
+        ], drops: [])
+
+        let oldAfter = try await store.analysisInputRevision(deviceId: owner, from: 0, to: 3_000)
+        let newAfter = try await store.analysisInputRevision(deviceId: owner,
+                                                             from: 172_800, to: 176_000)
+        XCTAssertGreaterThan(oldAfter.inputRevision, oldBefore.inputRevision)
+        XCTAssertGreaterThan(newAfter.inputRevision, newBefore.inputRevision)
+        XCTAssertEqual(oldAfter.inputRevision, newAfter.inputRevision,
+                       "one committed group edit uses one revision across every affected UTC bucket")
+    }
+
+    func testFailedSleepGroupEditRollsBackAnalysisRevision() async throws {
+        let store = try await WhoopStore.inMemory()
+        let owner = "devA-noop"
+        try await store.upsertSleepSessions([
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil)
+        ], deviceId: owner)
+        let before = try await store.analysisInputRevision(deviceId: owner, from: 0, to: 10_000)
+
+        do {
+            _ = try await store.applySleepGroupEdit(edits: [
+                SleepSessionEditMutation(deviceId: owner, detectedStartTs: 1_000,
+                                         newStartTs: 1_200, newEndTs: 1_800, stagesJSON: nil),
+                SleepSessionEditMutation(deviceId: owner, detectedStartTs: 9_999,
+                                         newStartTs: 9_999, newEndTs: 10_999, stagesJSON: nil),
+            ], drops: [])
+            XCTFail("the transaction should fail")
+        } catch { }
+
+        let after = try await store.analysisInputRevision(deviceId: owner, from: 0, to: 10_000)
+        XCTAssertEqual(after, before, "a rolled-back edit must not invalidate a persisted day")
+    }
+
+    func testSleepGroupEditRollsBackEveryFragmentWhenAnyKeyIsMissing() async throws {
+        let store = try await WhoopStore.inMemory()
+        let original = CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                                          restingHr: nil, avgHrv: nil, stagesJSON: "[\"original\"]")
+        try await store.upsertSleepSessions([original], deviceId: "devA")
+
+        do {
+            _ = try await store.applySleepGroupEdit(
+                edits: [
+                    SleepSessionEditMutation(deviceId: "devA", detectedStartTs: 1_000,
+                                             newStartTs: 1_200, newEndTs: 1_800,
+                                             stagesJSON: "[\"changed\"]"),
+                    SleepSessionEditMutation(deviceId: "devA", detectedStartTs: 9_999,
+                                             newStartTs: 9_999, newEndTs: 10_999, stagesJSON: nil),
+                ], drops: [])
+            XCTFail("a missing fragment must fail the transaction")
+        } catch { }
+
+        let stored = try await store.sleepSessions(deviceId: "devA", from: 0, to: 10_000, limit: 10)
+        // #2039: a stored session carries the device it was read from.
+        let expected = CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil, restingHr: nil,
+                                          avgHrv: nil, stagesJSON: "[\"original\"]", deviceId: "devA")
+        XCTAssertEqual(stored, [expected], "the first mutation must roll back with the missing second row")
+    }
+
+    /// After a backup restore that was not followed by a relaunch, deleting a night and adding a nap are
+    /// refused by name: either write would go to the old, unlinked file and be gone at the next launch.
+    func testSleepRowWritesAreRefusedAfterARestoreWithoutRelaunch() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sleep-rows-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let live = dir.appendingPathComponent("store.sqlite").path
+        let store = try await WhoopStore(path: live)
+        try await store.upsertSleepSessions([
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil)
+        ], deviceId: "devA-noop")
+        try await store.checkpointWAL()
+        let replacedBefore = await store.databaseFileWasReplaced()
+        XCTAssertFalse(replacedBefore)
+        try FileManager.default.copyItem(atPath: live, toPath: live + ".backup")
+
+        // What `BackupArchive.restore` does to the live path under an open store.
+        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: live + suffix) }
+        try FileManager.default.copyItem(atPath: live + ".backup", toPath: live)
+        let replacedAfter = await store.databaseFileWasReplaced()
+        XCTAssertTrue(replacedAfter)
+
+        do {
+            _ = try await store.deleteSleepSession(deviceId: "devA-noop", startTs: 1_000)
+            XCTFail("a deletion into the replaced file must be refused")
+        } catch let error as SleepGroupEditError {
+            XCTAssertEqual(error, .storeFileReplaced)
+        }
+        do {
+            _ = try await store.insertManualSleepSession(deviceId: "devA-noop", startTs: 5_000, endTs: 6_000,
+                                                         efficiency: nil, stagesJSON: nil)
+            XCTFail("a nap written into the replaced file must be refused")
+        } catch let error as SleepGroupEditError {
+            XCTAssertEqual(error, .storeFileReplaced)
+        }
+
+        let relaunched = try await WhoopStore(path: live)
+        let rows = try await relaunched.sleepSessions(deviceId: "devA-noop", from: 0, to: 10_000, limit: 10)
+        XCTAssertEqual(rows.map(\.startTs), [1_000], "the restored file holds exactly what the backup held")
+    }
+
+    /// A refused group edit says which mutation found nothing, so the caller can log a cause instead of
+    /// "failed" (tester report 2026-12-15).
+    func testSleepGroupEditNamesTheRowItCouldNotFind() async throws {
+        let store = try await WhoopStore.inMemory()
+        try await store.upsertSleepSessions([
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil)
+        ], deviceId: "devA-noop")
+
+        do {
+            _ = try await store.applySleepGroupEdit(
+                edits: [SleepSessionEditMutation(deviceId: "devA-noop", detectedStartTs: 1_000,
+                                                 newStartTs: 1_000, newEndTs: 1_800, stagesJSON: nil)],
+                drops: [SleepSessionDeleteMutation(deviceId: "devA-noop", detectedStartTs: 5_000)])
+            XCTFail("a missing row must fail the transaction")
+        } catch let error as SleepGroupEditError {
+            XCTAssertEqual(error, .rowMissing(step: .drop, deviceId: "devA-noop", detectedStartTs: 5_000))
+            XCTAssertFalse(error.description.contains("devA"), "the log line names the lane, not the device")
+        }
+    }
+
+    /// Two mutations of one row are refused before anything is written. Applied in turn, the second
+    /// deletion of a row found it gone and failed a correction the wearer had every right to make; two
+    /// edits of one row left the row with whichever window came last.
+    func testSleepGroupEditRefusesTwoMutationsOfOneRow() async throws {
+        let store = try await WhoopStore.inMemory()
+        try await store.upsertSleepSessions([
+            CachedSleepSession(startTs: 1_000, endTs: 2_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil),
+            CachedSleepSession(startTs: 3_000, endTs: 4_000, efficiency: nil,
+                               restingHr: nil, avgHrv: nil, stagesJSON: nil),
+        ], deviceId: "devA-noop")
+
+        do {
+            _ = try await store.applySleepGroupEdit(
+                edits: [SleepSessionEditMutation(deviceId: "devA-noop", detectedStartTs: 1_000,
+                                                 newStartTs: 1_000, newEndTs: 1_800, stagesJSON: nil)],
+                drops: [SleepSessionDeleteMutation(deviceId: "devA-noop", detectedStartTs: 3_000),
+                        SleepSessionDeleteMutation(deviceId: "devA-noop", detectedStartTs: 3_000)])
+            XCTFail("a plan naming one row twice must be refused")
+        } catch let error as SleepGroupEditError {
+            XCTAssertEqual(error, .duplicateTarget(step: .drop, computedLane: true))
+        }
+        let stored = try await store.sleepSessions(deviceId: "devA-noop", from: 0, to: 10_000, limit: 10)
+        XCTAssertEqual(stored.map(\.startTs), [1_000, 3_000], "nothing was deleted")
+        XCTAssertEqual(stored.first?.endTs, 2_000, "nothing was edited")
     }
 
     func testSetSleepWakeTimeReplacesStagesWhenProvidedAndKeepsThemWhenNil() async throws {
@@ -397,6 +590,22 @@ final class MetricsCacheTests: XCTestCase {
                        "main sleep's stages are unchanged — awake daytime is never backfilled as light sleep")
     }
 
+    /// A manual nap is a scoring input like an edited night: its UTC days are marked changed, so the next
+    /// analysis pass re-derives them instead of reusing what it stored before the nap existed.
+    func testInsertManualNapMarksItsDaysForAnalysis() async throws {
+        let store = try await WhoopStore.inMemory()
+        let before = try await store.analysisInputRevision(deviceId: "devA", from: 50_000, to: 51_800)
+        _ = try await store.insertManualSleepSession(
+            deviceId: "devA", startTs: 50_000, endTs: 51_800, efficiency: 0.8, stagesJSON: nil)
+        let after = try await store.analysisInputRevision(deviceId: "devA", from: 50_000, to: 51_800)
+        XCTAssertGreaterThan(after.inputRevision, before.inputRevision)
+        // A same-onset insert writes nothing and marks nothing.
+        _ = try await store.insertManualSleepSession(
+            deviceId: "devA", startTs: 50_000, endTs: 52_000, efficiency: 0.8, stagesJSON: nil)
+        let again = try await store.analysisInputRevision(deviceId: "devA", from: 50_000, to: 51_800)
+        XCTAssertEqual(again, after)
+    }
+
     /// `insertManualSleepSession` is purely additive: a conflicting onset is a no-op, so it can never
     /// clobber an existing detected/edited session that happens to share that exact onset second.
     func testInsertManualNapIsNoopOnConflictingOnset() async throws {
@@ -448,7 +657,8 @@ final class MetricsCacheTests: XCTestCase {
         let store = try await WhoopStore.inMemory()
         let d = DailyMetric(day: "2026-05-23", totalSleepMin: 420.0, efficiency: 0.9,
                             deepMin: 90, remMin: 110, lightMin: 220, disturbances: 3,
-                            restingHr: 53, avgHrv: 60.0, recovery: 0.66, strain: 12.3, exerciseCount: 1)
+                            restingHr: 53, avgHrv: 60.0, recovery: 0.66, strain: 12.3, exerciseCount: 1,
+                            activeKcalEst: 1_234, energyCoverageSeconds: 43_210)
         try await store.upsertDailyMetrics([d], deviceId: "devA")
 
         var rows = try await store.dailyMetrics(deviceId: "devA", from: "2026-05-01", to: "2026-05-31")
@@ -458,7 +668,8 @@ final class MetricsCacheTests: XCTestCase {
         // Re-upsert same day with new values → no duplicate, value updated.
         let d2 = DailyMetric(day: "2026-05-23", totalSleepMin: 400.0, efficiency: 0.88,
                              deepMin: 80, remMin: 100, lightMin: 220, disturbances: 5,
-                             restingHr: 55, avgHrv: 58.0, recovery: 0.6, strain: 14.0, exerciseCount: 2)
+                             restingHr: 55, avgHrv: 58.0, recovery: 0.6, strain: 14.0, exerciseCount: 2,
+                             activeKcalEst: 1_456, energyCoverageSeconds: 54_321)
         try await store.upsertDailyMetrics([d2], deviceId: "devA")
         rows = try await store.dailyMetrics(deviceId: "devA", from: "2026-05-01", to: "2026-05-31")
         XCTAssertEqual(rows.count, 1, "same (deviceId,day) must not duplicate")
@@ -491,6 +702,70 @@ final class MetricsCacheTests: XCTestCase {
         ], deviceId: "devA")
         let afterUpsert = try await store.hasAnyDailyMetrics()
         XCTAssertTrue(afterUpsert)
+    }
+
+    func testDailyActivityUpsertPreservesSleepAndRecoveryFields() async throws {
+        let store = try await WhoopStore.inMemory()
+        let original = DailyMetric(
+            day: "2026-05-23", totalSleepMin: 447.5, efficiency: 0.93,
+            deepMin: 95, remMin: 105, lightMin: 247.5, disturbances: 4,
+            restingHr: 57, avgHrv: 40, recovery: 64, strain: 12,
+            exerciseCount: 2, spo2Pct: 96, skinTempDevC: 0.2,
+            respRateBpm: 13.2, steps: 5_400, activeKcalEst: 3_377,
+            energyCoverageSeconds: 50_000)
+        try await store.upsertDailyMetrics([original], deviceId: "devA-noop")
+
+        let changed = try await store.upsertDailyActivity(
+            day: original.day, strain: 63.5, steps: 9_861, deviceId: "devA-noop")
+        XCTAssertEqual(changed, 1)
+
+        let rows = try await store.dailyMetrics(
+            deviceId: "devA-noop", from: original.day, to: original.day)
+        let updated = try XCTUnwrap(rows.first)
+        XCTAssertEqual(updated.strain, 63.5)
+        XCTAssertEqual(updated.steps, 9_861)
+        XCTAssertEqual(updated.totalSleepMin, original.totalSleepMin)
+        XCTAssertEqual(updated.efficiency, original.efficiency)
+        XCTAssertEqual(updated.deepMin, original.deepMin)
+        XCTAssertEqual(updated.remMin, original.remMin)
+        XCTAssertEqual(updated.lightMin, original.lightMin)
+        XCTAssertEqual(updated.disturbances, original.disturbances)
+        XCTAssertEqual(updated.restingHr, original.restingHr)
+        XCTAssertEqual(updated.avgHrv, original.avgHrv)
+        XCTAssertEqual(updated.recovery, original.recovery)
+        XCTAssertEqual(updated.exerciseCount, original.exerciseCount)
+        XCTAssertEqual(updated.activeKcalEst, original.activeKcalEst)
+        XCTAssertEqual(updated.energyCoverageSeconds, original.energyCoverageSeconds)
+    }
+
+    func testDailyActivityNilInputsPreserveExistingValuesAndEmptyUpdateIsNoop() async throws {
+        let store = try await WhoopStore.inMemory()
+        let original = DailyMetric(
+            day: "2026-05-24", totalSleepMin: nil, efficiency: nil, deepMin: nil,
+            remMin: nil, lightMin: nil, disturbances: nil, restingHr: 60,
+            avgHrv: nil, recovery: nil, strain: 44, exerciseCount: nil,
+            steps: 7_000)
+        try await store.upsertDailyMetrics([original], deviceId: "devA-noop")
+
+        _ = try await store.upsertDailyActivity(
+            day: original.day, strain: 48, steps: nil, deviceId: "devA-noop")
+        var rows = try await store.dailyMetrics(
+            deviceId: "devA-noop", from: original.day, to: original.day)
+        var updated = try XCTUnwrap(rows.first)
+        XCTAssertEqual(updated.strain, 48)
+        XCTAssertEqual(updated.steps, 7_000)
+
+        _ = try await store.upsertDailyActivity(
+            day: original.day, strain: nil, steps: 7_500, deviceId: "devA-noop")
+        rows = try await store.dailyMetrics(
+            deviceId: "devA-noop", from: original.day, to: original.day)
+        updated = try XCTUnwrap(rows.first)
+        XCTAssertEqual(updated.strain, 48)
+        XCTAssertEqual(updated.steps, 7_500)
+
+        let noChange = try await store.upsertDailyActivity(
+            day: original.day, strain: nil, steps: nil, deviceId: "devA-noop")
+        XCTAssertEqual(noChange, 0)
     }
 
     // MARK: - windowed computed-daily delete (#277 local-day re-bucketing migration)
@@ -669,6 +944,24 @@ final class MetricsCacheTests: XCTestCase {
         XCTAssertEqual(rows.count, 1, "upsert must not duplicate")
         row = try XCTUnwrap(rows.first)
         XCTAssertEqual(try XCTUnwrap(row.avgSdnn), 91.2, accuracy: 0.001)
+    }
+
+    func testNewestDailyMetricPageUsesExclusiveCursor() async throws {
+        let store = try await WhoopStore.inMemory()
+        let rows = (1...5).map { day in
+            DailyMetric(day: String(format: "2026-06-%02d", day), totalSleepMin: nil,
+                        efficiency: nil, deepMin: nil, remMin: nil, lightMin: nil,
+                        disturbances: nil, restingHr: nil, avgHrv: nil, recovery: nil,
+                        strain: Double(day), exerciseCount: nil)
+        }
+        try await store.upsertDailyMetrics(rows, deviceId: "devA-noop")
+
+        let first = try await store.dailyMetrics(deviceId: "devA-noop",
+                                                 before: "9999-12-31", limit: 2)
+        XCTAssertEqual(first.map(\.day), ["2026-06-05", "2026-06-04"])
+        let second = try await store.dailyMetrics(deviceId: "devA-noop",
+                                                  before: "2026-06-04", limit: 2)
+        XCTAssertEqual(second.map(\.day), ["2026-06-03", "2026-06-02"])
     }
 
     // MARK: - read highwater cursor (distinct prefix from upload highwater)

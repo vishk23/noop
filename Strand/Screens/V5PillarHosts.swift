@@ -19,7 +19,7 @@ import WhoopProtocol
 /// Loads today's fused record via `AppModel.buildTodayFusedRecord()` (the additive multi-device
 /// adapter) and feeds `FusedRecordView`. Re-loads when fresh data lands (`repo.refreshSeq`).
 struct FusedRecordHost: View {
-    @EnvironmentObject private var model: AppModel
+    @UnobservedAppModel private var model: AppModel
     @EnvironmentObject private var repo: Repository
 
     @State private var record = FusedRecord(rows: [], dayOwner: nil, contributingSourceCount: 0)
@@ -30,10 +30,11 @@ struct FusedRecordHost: View {
             if loaded {
                 FusedRecordView(record: record)
             } else {
-                ScreenScaffold(title: "Your Data, Fused",
+                ScreenScaffold(title: "Values by source",
                                subtitle: "Building your best-sourced record…") {
-                    ComingSoon(what: "Reading your sources…", symbol: "square.stack.3d.up")
+                    ComingSoon.loading("Reading your sources…", title: "Reading your sources", symbol: "square.stack.3d.up")
                 }
+        .pagePicture("square.stack.3d.up.fill", accent: "checkmark.seal.fill", tint: .indigo)
             }
         }
         .task(id: repo.refreshSeq) {

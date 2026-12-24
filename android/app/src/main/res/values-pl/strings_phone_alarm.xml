@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Używaj budzika z telefonu</string>
+    <string name="phone_alarm_follow_help">Opaska wibruje, gdy dzwoni następny budzik w telefonie, więc ustawiasz tylko jeden budzik. Jeśli w telefonie nie ma budzika, opaska nie wibruje.</string>
+    <string name="phone_alarm_follow_next">Następna wibracja %1$s, według budzika w telefonie.</string>
+    <string name="phone_alarm_follow_none">W telefonie nie ma ustawionego budzika, więc opaska nie zawibruje.</string>
+</resources>

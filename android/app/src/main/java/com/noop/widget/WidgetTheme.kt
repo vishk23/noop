@@ -2,6 +2,7 @@ package com.noop.widget
 
 import android.content.Context
 import android.content.res.Configuration
+import kotlin.math.roundToInt
 
 /**
  * Whether a widget should draw dark, resolved the way every widget in this package resolves it.
@@ -26,4 +27,15 @@ internal object WidgetTheme {
                 Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         }
     }.getOrDefault(true)
+}
+
+/** Effort as the rest of the app writes it: on the wearer's chosen scale, without a percent sign. */
+@androidx.compose.runtime.Composable
+internal fun effortText(effort: Double?): String? {
+    val scale = com.noop.ui.UnitPrefs.effortScale(androidx.glance.LocalContext.current)
+    // The 0–21 readout is formatted from the exact score, as Today formats it (#114); 0–100 shows the whole number.
+    return effort?.let {
+        if (scale == com.noop.ui.EffortScale.WHOOP) com.noop.ui.UnitFormatter.effortDisplay(it, scale)
+        else it.roundToInt().toString()
+    }
 }

@@ -1,9 +1,10 @@
+import com.noop.buildlogic.PseudoLocale
 import java.util.Properties
+import java.util.concurrent.TimeUnit
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    id("com.google.devtools.ksp")
 }
 
 // Optional release signing. Credentials live in `keystore.properties` (git-ignored, never
@@ -14,8 +15,52 @@ val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
 }
 val isStagingRelease = project.hasProperty("stagingRelease")
+// Photo rounds (docs/fork/AGENT_RULES.md): the start routes of a debug build (`ForgeDemoStart`) in an optimised demo
+// APK, since Android interprets a debuggable app and calls its first start "not responding" on an emulator. Never set
+// for a published build: `-PstagingRelease -Pnoop.demoRoutes -Pnoop.minify=false assembleDemoRelease`.
+val demoRoutes = project.hasProperty("noop.demoRoutes")
+val forkMinify = (project.findProperty("noop.minify") as String?)?.toBoolean() ?: true
 val requestedReleaseBuild = gradle.startParameter.taskNames.any {
     it.contains("Release", ignoreCase = true)
+}
+
+// Fork (DX23876): the version name is the Apple app's MARKETING_VERSION, read from project.yml so the two
+// cannot disagree; versionCode is Android's own counter (Android plan D11).
+val forkMarketingVersion: String = rootProject.file("../project.yml").readLines()
+    .firstNotNullOfOrNull { Regex("""^\s*MARKETING_VERSION:\s*"([^"]+)"""").find(it)?.groupValues?.get(1) }
+    ?: error("MARKETING_VERSION not found in project.yml")
+
+// Fork (DX23876): WHICH BUILD this is, not just which version. `versionName` is the release train and
+// `versionCode` is 1 on every build ever made, so two testing APKs a week apart are indistinguishable:
+// a tester's strap log read "13.0.0 (full) build 1" whether or not it carried the fix the report was
+// about, and the only way to tell was to ask (#47). The stamp is an OPAQUE string the app never parses
+// — whoever builds decides what identifies the build, and CI passes the commit and the date.
+//
+// Release builds with no stamp given fall back to the checkout's own commit, with `+changes` when the
+// tree is not clean, because a stamp naming a commit the binary was not built from is worse than none.
+// Debug builds are NOT stamped from git: HEAD moves with every commit, which would rewrite BuildConfig
+// and recompile the UI files that read it on each local build. They already say `-debug` in the version.
+val forkBuildStamp: String = run {
+    // The value reaches generated Java source as a literal, so it is reduced to characters that cannot
+    // end the string or start an escape. A stamp is an identifier, not free text.
+    fun clean(s: String) = s.trim().filter { it.isLetterOrDigit() || it in " .:+_-" }.take(60)
+    val given = (project.findProperty("noop.buildStamp") as String?) ?: System.getenv("NOOP_BUILD_STAMP")
+    given?.let(::clean)?.takeIf { it.isNotEmpty() }?.let { return@run it }
+    if (!requestedReleaseBuild) return@run ""
+    fun git(vararg args: String): String? = runCatching {
+        val p = ProcessBuilder(listOf("git", *args))
+            .directory(rootProject.projectDir).redirectErrorStream(true).start()
+        if (!p.waitFor(10, TimeUnit.SECONDS)) { p.destroyForcibly(); return@runCatching null }
+        val out = p.inputStream.bufferedReader().readText().trim()
+        if (p.exitValue() == 0) out else null
+    }.getOrNull()
+    val sha = git("rev-parse", "--short=7", "HEAD") ?: return@run ""
+    val clean = runCatching {
+        val p = ProcessBuilder("git", "diff-index", "--quiet", "HEAD", "--")
+            .directory(rootProject.projectDir).start()
+        if (!p.waitFor(10, TimeUnit.SECONDS)) { p.destroyForcibly(); false } else p.exitValue() == 0
+    }.getOrDefault(false)
+    if (clean) sha else "$sha+changes"
 }
 
 android {
@@ -23,11 +68,15 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.noop.whoop"
+        // Fork (DX23876): its own id, so NOOP Forge installs beside ryanbr's com.noop.whoop (plan D11).
+        applicationId = "io.github.dx23876.noop"
         minSdk = 26
         targetSdk = 34
-        versionCode = 558
-        versionName = "12.1.0"
+        versionCode = 1
+        versionName = forkMarketingVersion
+        // Read through `BuildIdentity`, never directly: the strap log and the UI footer have to name the
+        // same build, and two readouts of one fact that can be composed separately are how they stop doing so.
+        buildConfigField("String", "BUILD_STAMP", "\"$forkBuildStamp\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -60,15 +109,20 @@ android {
             isMinifyEnabled = false
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            // en-XA (accented, padded) and ar-XB (mirrored) in the phone's language list, for finding hard-coded
+            // text before anyone translates it (docs/fork/I18N_CI_PLAN.md §3.2). The core's own text follows in
+            // en-XA through `core-l10n/xa.l10n` (`buildCoreLocalization`).
+            isPseudoLocalesEnabled = true
         }
         release {
-            // Shipped UNMINIFIED for reliability. R8 minification crashes this app at runtime: full-mode
-            // over-strips reflective paths, and even with full-mode OFF + broad keeps (com.noop.** +
-            // Tink/Worker/ViewModel) a minified build STILL died right after the terms gate on a real
-            // device — a library reflective path we couldn't pin without a device to trace. Offline app,
-            // a ~18 MB APK is fine. Re-enabling minify needs the exact crash trace + device verification.
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // Fork (DX23876), Android plan D24: R8 and resource shrinking are on, 57 MB down to 41 MB. Upstream
+            // shipped unminified because a minified build died right after the terms gate on a real device; the
+            // cause was "CompositionLocal LocalLifecycleOwner not present", lifecycle-runtime-compose 2.8.2 beside
+            // Compose UI 1.6 under R8, fixed by Lifecycle 2.8.3 (2026-10-26). With it the minified build went through
+            // terms, onboarding, every Forge screen, pairing, backup, the strap log and every classic screen on an
+            // emulator without a crash; real devices are the testers' (D9). `-Pnoop.minify=false` builds without it.
+            isMinifyEnabled = forkMinify
+            isShrinkResources = forkMinify
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -88,7 +142,7 @@ android {
             }
             // Fork staging release: built with -PstagingRelease (the fork testing-build CI only), the
             // release APK gets its own id/name so it installs BESIDE both the official app and the
-            // .debug staging build. A real release (no property) keeps the true com.noop.whoop id.
+            // .debug staging build. A real release (no property) keeps the plain io.github.dx23876.noop id.
             if (isStagingRelease) {
                 applicationIdSuffix = ".staging"
                 versionNameSuffix = "-staging"
@@ -97,8 +151,8 @@ android {
     }
 
     // Two clearly-distinct apps that install side-by-side:
-    //   • full → "NOOP"      (com.noop.whoop)     — the real app, starts empty, pair a strap / import.
-    //   • demo → "NOOP Demo"  (com.noop.whoop.demo) — preloaded with 120 days of synthetic data and
+    //   • full → "NOOP Forge"      (io.github.dx23876.noop)      — the real app, starts empty, pair a strap.
+    //   • demo → "NOOP Forge Demo"  (io.github.dx23876.noop.demo) — preloaded with 120 days of synthetic data and
     //                          a visible DEMO badge, so anyone can explore every screen with no strap.
     // Build e.g. ./gradlew assembleFullRelease assembleDemoRelease.
     flavorDimensions += "tier"
@@ -106,6 +160,7 @@ android {
         create("full") {
             dimension = "tier"
             buildConfigField("String", "TIER", "\"full\"")
+            buildConfigField("boolean", "DEMO_ROUTES", "BuildConfig.DEBUG")
             buildConfigField("boolean", "ENABLE_DEMO", "false")
         }
         create("demo") {
@@ -113,6 +168,7 @@ android {
             applicationIdSuffix = ".demo"
             versionNameSuffix = "-demo"
             buildConfigField("String", "TIER", "\"demo\"")
+            buildConfigField("boolean", "DEMO_ROUTES", if (demoRoutes) "true" else "BuildConfig.DEBUG")
             buildConfigField("boolean", "ENABLE_DEMO", "true")
         }
     }
@@ -142,101 +198,204 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-}
 
-// Room schema JSON export — the Android half of the Room<->GRDB schema parity oracle (#775).
-//
-// Room's KSP processor writes one JSON file per @Database version describing the EXACT `CREATE TABLE`
-// it generates: every column in declaration order with its affinity / NOT NULL / default, plus the
-// primary key and indices. That file is the only way a plain JVM test (no device, no Robolectric) can
-// see Android's real schema, so `SchemaOracleTest` reads it and compares it against the shared
-// `schema_oracle.json` that the Swift `SchemaOracleTests` compares GRDB's `PRAGMA table_info` to.
-//
-// Exported into the BUILD directory, deliberately NOT committed. The committed artifact is the shared
-// oracle fixture; Room's JSON is a DERIVED answer regenerated by KSP on every build, exactly like the
-// decoded values the decoder oracle compares. Committing it would create a second copy of the same
-// facts to keep in sync, and repo churn on every migration.
-val roomSchemaDir = layout.buildDirectory.dir("generated/roomSchemas")
-ksp {
-    arg("room.schemaLocation", roomSchemaDir.get().asFile.absolutePath)
-}
-// Every KSP round for a Kotlin source set. Both users below start here and then diverge on the
-// UnitTest/AndroidTest rounds — in OPPOSITE directions, which is why this half is named rather than
-// spelled out twice:
-//   - [isMainSourceSetKspTask] EXCLUDES them, so Gradle is not told they output a directory they never
-//     write and then clears it out from under the round that did.
-//   - `syncRoomSchemaSnapshot`'s `mustRunAfter` INCLUDES them, because they still race the Sync (#1711).
-// Two near-identical predicates meaning opposite things is a trap; sharing the common half makes the
-// difference the thing the reader sees.
-fun isKspKotlinTask(name: String) = name.startsWith("ksp") && name.endsWith("Kotlin")
-
-// Room writes the export as a SIDE EFFECT of annotation processing, at a path Gradle knows nothing
-// about. Left undeclared, a KSP task that is UP-TO-DATE or restored FROM-CACHE leaves whatever the last
-// real execution wrote — so an entity edit that is later reverted keeps the stale export on disk and the
-// parity test grades the wrong schema. (Observed directly while building this: after reverting four
-// deliberately-broken entities, `kspFullDebugKotlin` reported UP-TO-DATE and `25.json` still described
-// the broken shape.) Declaring the directory as a task output puts it under Gradle's snapshot/restore,
-// so it is rewritten or restored in lockstep with the rest of KSP's output.
-//
-// Every MAIN-source-set variant shares this one directory, which is safe because the schema depends only
-// on the entities — not on flavor or build type — so two variants in the same build write byte-identical
-// content and neither invalidates the other's snapshot.
-//
-// The `UnitTest`/`AndroidTest` KSP tasks are excluded deliberately, and the exclusion is load-bearing:
-// those source sets contain no `@Database`, so the round writes no schema, while Gradle still CLEARS a
-// task's declared output directory before executing it. With them included, `kspFullDebugUnitTestKotlin`
-// wiped the export that `kspFullDebugKotlin` had just restored, and the test failed on a clean build with
-// a warm cache with the directory missing entirely.
-fun isMainSourceSetKspTask(name: String) =
-    isKspKotlinTask(name) && !name.contains("UnitTest") && !name.contains("AndroidTest")
-
-tasks.matching { isMainSourceSetKspTask(it.name) }.configureEach {
-    outputs.dir(roomSchemaDir).withPropertyName("roomSchemaExport")
-    // SELF-HEALING. Declaring the output is not sufficient on its own: the export can still go missing
-    // between builds (Gradle's stale-output cleanup removes it after the task graph is reconfigured —
-    // a rebase that touches this file is enough) while the task's own inputs are unchanged, so it stays
-    // UP-TO-DATE and never rewrites it. Observed exactly that: three oracle tests failed with the
-    // directory absent, and only `--rerun-tasks` brought it back. Treat an empty or missing export as
-    // out-of-date so the next build regenerates it instead of grading nothing.
-    outputs.upToDateWhen {
-        roomSchemaDir.get().asFile.walkTopDown().any { it.isFile && it.extension == "json" }
+    // Fork (DX23876), docs/fork/I18N_CI_PLAN.md §3.1 point 7: lint checks the translations and nothing else, each
+    // finding an error. A placeholder a translation drops or retypes is a crash when the string is formatted
+    // (`StringFormatMatches`, `StringFormatInvalid`); a missing plural form or key shows English or the wrong form
+    // (`MissingQuantity`, `ImpliedQuantity`, `MissingTranslation`); a translation of a string that is gone or not
+    // translatable is dead weight that hides drift (`ExtraTranslation`, `Untranslatable`). No baseline: every
+    // finding was fixed, so a new one fails `lintFullDebug`. `checkOnly` holds for every lint task of this module:
+    // lintVital, which a release build runs and which stops only on fatal issues, has none of AGP's left to check.
+    lint {
+        val translationChecks = setOf(
+            "MissingTranslation", "ExtraTranslation", "Untranslatable",
+            "StringFormatMatches", "StringFormatInvalid", "MissingQuantity", "ImpliedQuantity",
+        )
+        // Errors in every lint run. `-Pnoop.lintTranslations=true` (android.yml) narrows a run to these checks, so
+        // it fails on a translation problem and on nothing else; without it lint keeps every check, and the release
+        // build's lintVital keeps its fatal ones.
+        error += translationChecks
+        if ((findProperty("noop.lintTranslations") as String?)?.toBoolean() == true) checkOnly += translationChecks
+        abortOnError = true
+        checkDependencies = false
     }
 }
-// The tests read a SNAPSHOT of the export, not the export itself. KSP's directory has several writers
-// across variants and source sets, and it is subject to Gradle's stale-output cleanup, so it can be
-// emptied between the KSP round that fills it and the test task that reads it — which is exactly what
-// happened after a rebase touched this file: `kspFullDebugKotlin` executed, yet the oracle tests still
-// found the directory gone. This Sync task is the SOLE writer of its own output directory, so once the
-// copy is made nothing else can remove it, and Gradle snapshots/restores it like any other task output.
-val roomSchemaSnapshotDir = layout.buildDirectory.dir("roomSchemaOracle")
-val syncRoomSchemaSnapshot = tasks.register<Sync>("syncRoomSchemaSnapshot") {
-    description = "Snapshots Room's exported schema JSON for the Room<->GRDB parity oracle (#775)."
-    from(roomSchemaDir)
-    into(roomSchemaSnapshotDir)
-    // ONE variant is enough, and deliberately so: the schema comes from the entities alone, so every
-    // variant's KSP round writes byte-identical JSON. Depending on all of them would make a single
-    // `testFullDebugUnitTest` run four KSP rounds instead of one.
-    dependsOn(tasks.matching { it.name == "kspFullDebugKotlin" })
-    // Every KSP round writes `roomSchemaDir` — `room.schemaLocation` is set once, outside any variant
-    // block — so EVERY one of them is both a producer Sync must not race and a producer Gradle expects
-    // a declared relationship with. This was scoped to the UnitTest rounds, which covered the observed
-    // hazard (unit-test KSP clearing the snapshot after Sync copied it) but left `kspFullReleaseKotlin`
-    // out. It is normally absent from the graph; pull it in — `lintVitalFullRelease` in the same
-    // invocation as the debug test tasks does — and Gradle fails the build for an undeclared
-    // producer/consumer pair, with an error that reads like a Room problem (#1711).
-    //
-    // Ordering only, so nothing is forced to execute and the one-variant `dependsOn` above keeps its
-    // point: a `testFullDebugUnitTest` run still triggers exactly one KSP round.
-    mustRunAfter(tasks.matching { isKspKotlinTask(it.name) })
+
+// Fork (DX23876), Android plan D-5: the shared Swift core. Every build compiles Packages/NoopCoreJNI for arm64 with
+// the Swift SDK for Android (android/swift-core/build-swift-core.sh, which names what it needs) and packs
+// libNoopCore.so with the Swift runtime into the APK. `-Pnoop.swiftCore=false` leaves it out for a machine without
+// the toolchain; the app then runs as before and `SwiftCore.available` is false.
+val forkSwiftCore = (findProperty("noop.swiftCore") as String?)?.toBoolean() ?: true
+val forkSwiftCoreLibs = layout.buildDirectory.dir("swift-core/jniLibs")
+val buildSwiftCore by tasks.registering(Exec::class) {
+    description = "Builds the shared Swift core for Android into build/swift-core/jniLibs."
+    onlyIf { forkSwiftCore }
+    // The package sources and manifests, not their .build directories.
+    inputs.files(fileTree(rootProject.file("../Packages")) {
+        include("*/Package.swift", "*/Package.resolved", "*/Sources/**")
+    }).withPropertyName("packages")
+    inputs.dir(rootProject.file("swift-core")).withPropertyName("buildScripts")
+    outputs.dir(forkSwiftCoreLibs)
+    commandLine("bash", rootProject.file("swift-core/build-swift-core.sh").path,
+                forkSwiftCoreLibs.get().asFile.path)
+}
+// The Apple String Catalog split per language for the text the shared core writes itself (`CoreLocalization`):
+// `core-l10n/<language>.l10n`, JSON `{"source key": "translation"}`, only the reviewed translations. A text that varies
+// by number (`variations.plural`) carries its forms by CLDR plural category instead, `{"source key": {"one": "…",
+// "other": "…"}}`, and the core picks one by the language's plural rule (`CorePluralRules`). Android picks the file of
+// the wearer's language at start (`CoreShadow.installResources`).
+//
+// Debug builds get one more table, `xa.l10n`, for Android's pseudo-locale en-XA: every English core text accented
+// and padded the way AAPT2 treats the app's own resources (`PseudoLocale`, buildSrc), so on an en-XA phone plain
+// English comes from no table at all (docs/fork/I18N_CI_PLAN.md §3.2). It sits in the debug assets only.
+val forkCoreLocalization = layout.buildDirectory.dir("generated/core-l10n")
+val forkCorePseudoLocalization = layout.buildDirectory.dir("generated/core-l10n-debug")
+val buildCoreLocalization by tasks.registering {
+    description = "Splits the Apple String Catalogs per language for the shared Swift core on Android."
+    // The exercise names (`ExerciseNameText`) too: the Training Studio names a lift in the wearer's language on Android.
+    val catalogs = listOf(rootProject.file("../Strand/Resources/Localizable.xcstrings"),
+                          rootProject.file("../Packages/StrandDesign/Sources/StrandDesign/Resources/Localizable.xcstrings"),
+                          rootProject.file("../Strand/Resources/ExerciseNames.xcstrings"))
+    // The scores named in the app language (`ScoreNames`): a second table per language that has them, `<code>-names.l10n`,
+    // the ordinary table with those strings replaced, read while the wearer's switch is on.
+    val scoreNames = rootProject.file("../Strand/Resources/ScoreNames.xcstrings")
+    inputs.files(catalogs + scoreNames).withPropertyName("catalogs")
+    outputs.dir(forkCoreLocalization)
+    outputs.dir(forkCorePseudoLocalization)
+    doLast {
+        // English too: a source key can show other words than it spells (the score names, 2026-12-07), so English
+        // gets the strings whose catalogue value differs from the key.
+        val languages = mapOf("en" to "en", "de" to "de", "fr" to "fr", "es" to "es", "pt-PT" to "pt", "pl" to "pl",
+                              "it" to "it", "ru" to "ru", "zh-Hans" to "zh")
+        // A value is a translation (String) or a plural's forms (a map from category to translation).
+        val tables = languages.values.associateWith { sortedMapOf<String, Any>() }
+        // en-XA: the English of every text the catalogue translates, pseudo-localized.
+        val pseudo = sortedMapOf<String, Any>()
+        // A reviewed value: neither empty nor still `new`.
+        @Suppress("UNCHECKED_CAST")
+        fun reviewed(unit: Any?): String? {
+            val fields = unit as? Map<String, Any?> ?: return null
+            val value = fields["value"] as? String ?: return null
+            return if (fields["state"] == "new" || value.isEmpty()) null else value
+        }
+        // The reviewed forms of a localization's `variations.plural`, by category. None without an `other` form,
+        // which the core reads for any category the catalogue left out (Polish "many" where only one/other exist).
+        @Suppress("UNCHECKED_CAST")
+        fun pluralForms(localization: Map<String, Any?>): Map<String, String>? {
+            val plural = (localization["variations"] as? Map<String, Any?>)?.get("plural") as? Map<String, Any?>
+                ?: return null
+            val forms = sortedMapOf<String, String>()
+            for ((category, form) in plural) {
+                reviewed((form as? Map<String, Any?>)?.get("stringUnit"))?.let { forms[category] = it }
+            }
+            return if ("other" in forms) forms else null
+        }
+        @Suppress("UNCHECKED_CAST")
+        for (catalog in catalogs) {
+            val strings = (groovy.json.JsonSlurper().parse(catalog) as Map<String, Any?>)["strings"] as Map<String, Any?>
+            for ((key, entry) in strings) {
+                // A text the catalogue marks untranslatable stays as it is in en-XA too, as AAPT2 leaves
+                // translatable="false"; every other text is English as written, or as the English localization spells it.
+                if ((entry as? Map<String, Any?>)?.get("shouldTranslate") != false && key !in pseudo) {
+                    val english = ((entry as? Map<String, Any?>)?.get("localizations") as? Map<String, Any?>)
+                        ?.get("en") as? Map<String, Any?>
+                    val source: Any = english?.let { reviewed(it["stringUnit"]) ?: pluralForms(it) } ?: key
+                    pseudo[key] = PseudoLocale.entry(source)
+                }
+                val localizations = (entry as? Map<String, Any?>)?.get("localizations") as? Map<String, Any?> ?: continue
+                for ((apple, file) in languages) {
+                    val localization = localizations[apple] as? Map<String, Any?> ?: continue
+                    val value: Any = reviewed(localization["stringUnit"]) ?: pluralForms(localization) ?: continue
+                    // English needs only what reads otherwise than its key, plural forms included.
+                    if (file == "en" && (value == key || (value as? Map<*, *>)?.values?.all { it == key } == true)) continue
+                    tables.getValue(file).putIfAbsent(key, value)
+                }
+            }
+        }
+        val dir = forkCoreLocalization.get().asFile.resolve("core-l10n").apply { deleteRecursively(); mkdirs() }
+        // Not `.json`: the core's JSON assets are stored uncompressed, and these tables compress to a third.
+        val json = groovy.json.JsonGenerator.Options().disableUnicodeEscaping().build()
+        for ((file, table) in tables) dir.resolve("$file.l10n").writeText(json.toJson(table))
+        forkCorePseudoLocalization.get().asFile.resolve("core-l10n").apply { deleteRecursively(); mkdirs() }
+            .resolve("xa.l10n").writeText(json.toJson(pseudo))
+        @Suppress("UNCHECKED_CAST")
+        val named = (groovy.json.JsonSlurper().parse(scoreNames) as Map<String, Any?>)["strings"] as Map<String, Any?>
+        for ((apple, file) in languages) {
+            @Suppress("UNCHECKED_CAST")
+            val overrides = named.mapNotNull { (key, entry) ->
+                val localization = (((entry as? Map<String, Any?>)?.get("localizations") as? Map<String, Any?>)?.get(apple)
+                    as? Map<String, Any?>) ?: return@mapNotNull null
+                val unit = localization["stringUnit"] as? Map<String, Any?>
+                val value: Any? = (unit?.get("value") as? String) ?: pluralForms(localization)
+                value?.let { key to it }
+            }
+            if (overrides.isEmpty()) continue
+            val merged = sortedMapOf<String, Any>().apply { putAll(tables.getValue(file)); putAll(overrides.toMap()) }
+            dir.resolve("$file-names.l10n").writeText(json.toJson(merged))
+        }
+    }
+}
+// The licence texts of the third-party code, verbatim, from the folder the Apple apps ship them from; the
+// Acknowledgements page opens them (`<resource>.txt`, named by the core's credit list).
+android.sourceSets.getByName("main").assets.srcDir(rootProject.file("../Strand/Resources/ThirdParty"))
+if (forkSwiftCore) {
+    android.sourceSets.getByName("main").jniLibs.srcDir(forkSwiftCoreLibs)
+    android.sourceSets.getByName("main").assets.srcDir(forkCoreLocalization)
+    android.sourceSets.getByName("debug").assets.srcDir(forkCorePseudoLocalization)
+    // The core's packaged resources as assets, straight from the package that owns them;
+    // `CoreShadow.installResources` unpacks them for the core, which has no SwiftPM resource bundle on Android.
+    android.sourceSets.getByName("main").assets.srcDir(rootProject.file("../Packages/StrandTraining/Sources/StrandTraining/Resources"))
+    android.sourceSets.getByName("main").assets.srcDir(rootProject.file("../Packages/WhoopProtocol/Sources/WhoopProtocol/Resources"))
+    android.sourceSets.getByName("main").assets.srcDir(rootProject.file("../Packages/StrandCore/Sources/StrandCore/Resources"))
+    android.androidResources.noCompress += "json"
+    // Compressed in the APK and extracted at install: the download is about a third of the size (D24 measured
+    // 31 MB), which matters for an app that is only ever sideloaded.
+    android.packaging.jniLibs.useLegacyPackaging = true
+    tasks.named("preBuild") { dependsOn(buildSwiftCore, buildCoreLocalization) }
 }
 
+// The build logic in buildSrc (`PseudoLocale`) is tested with the app's unit tests (`CorePseudoLocaleTest`).
+android.sourceSets.getByName("test").java.srcDir(rootProject.file("buildSrc/src/main/java"))
+
+// Fork (DX23876): unit tests run in English wherever they run. Several assert formatted text ("8.6",
+// "13 Jan") and passed only on runners whose locale happened to be English.
 tasks.withType<Test>().configureEach {
-    // How SchemaOracleTest finds the schema. Depending on the Sync task gives both ORDERING (the compile
-    // chain alone only guarantees the app CLASSES exist, which a cache hit can satisfy without the
-    // schema being materialised) and a stable, singly-owned directory to read.
-    dependsOn(syncRoomSchemaSnapshot)
-    systemProperty("room.schemaLocation", roomSchemaSnapshotDir.get().asFile.absolutePath)
-    inputs.dir(roomSchemaSnapshotDir).withPropertyName("roomSchemas").optional()
+    systemProperty("user.language", "en")
+    systemProperty("user.country", "US")
+    jvmArgs("-Duser.language=en", "-Duser.country=US")
+}
+
+// Fork (DX23876): the cross-platform parity contract is retired here (docs/fork/AGENT_RULES.md, 2026-07-23).
+// These upstream tests compare Android with the fork's iOS sources, which differ on purpose; the deep core
+// (Android plan phase D-5) replaces the Kotlin code they guard. Left in, they would turn this suite red on a later,
+// unrelated push whenever the fork edits the iOS side.
+// Every method listed reads only Swift sources or the iOS string catalogue. A test that checked both platforms in
+// one method is split, so its Android half runs (docs/fork/I18N_CI_PLAN.md, T7); `Tools/test_inventory.py` fails
+// on an entry that names no test, because a later test of that name would be excluded silently.
+val forkRetiredParityTests = listOf(
+    "com.noop.ui.CoachStaleTranscriptSurfaceTest.ios retires the stale transcript between the restore and the brief",
+    "com.noop.ui.CoachStaleTranscriptSurfaceTest.the ios scheduled brief dates the transcript it creates",
+    "com.noop.ui.StressPersonalBaselineSurfaceTest.Apple detail and both Today implementations share the selected lens",
+    "com.noop.ui.Spo2MissingCaptionTest.captionsMatchTheSwiftCatalogueWordForWord",
+    "com.noop.ble.OuraInterruptedDrainCursorTest.swift commits an interrupted drain cursor at both teardowns",
+    "com.noop.ble.OuraInterruptedDrainCursorTest.swift commits after the hypnogram flush, never before it",
+    "com.noop.ble.OuraInterruptedDrainCursorTest.swift commits before the driver is torn down",
+    "com.noop.ble.OuraInterruptedDrainCursorTest.swift helper commits only mid-drain and only with banked progress",
+    "com.noop.widget.StressWidgetStoredGateTest.theAppleProducerUsesTheUnionWitness",
+)
+// Two half-tie cases expect exactly -0.5 from exp/log arithmetic; on Apple silicon the JVM's maths differs in the
+// last bit (-0.4999999999999929), the same 1 to 2 ulp gap the Android plan's decision D23 records. CI on Linux
+// still runs them; only a local run on a Mac with an ARM chip leaves them out, so local test gates can pass.
+val forkAppleSiliconUlpTests = listOf(
+    "com.noop.analytics.RecoveryDriversTest.driverPointRoundingUsesNearestWithHalfTiesAwayFromZero",
+    "com.noop.analytics.RecoveryDriversTest.issue51NegativeHalfTieUsesDefaultArg8WithoutChangingScoreOrDriverFields",
+)
+val forkOnAppleSilicon = System.getProperty("os.name").startsWith("Mac") && System.getProperty("os.arch") == "aarch64"
+tasks.withType<Test>().configureEach {
+    filter {
+        forkRetiredParityTests.forEach { excludeTestsMatching(it) }
+        if (forkOnAppleSilicon) forkAppleSiliconUlpTests.forEach { excludeTestsMatching(it) }
+    }
 }
 
 // Resolve every external module to the exact version recorded in app/gradle.lockfile. Direct
@@ -269,20 +428,23 @@ dependencies {
     // --- Activity / lifecycle / navigation ---
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.2")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2") // collectAsStateWithLifecycle
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.3")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.3") // collectAsStateWithLifecycle
     implementation("androidx.navigation:navigation-compose:2.7.7")
 
     // --- Coroutines ---
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // --- Room (local-only persistence; on-device, nothing leaves the phone) ---
-    val roomVersion = "2.6.1"
-    implementation("androidx.room:room-runtime:$roomVersion")
-    implementation("androidx.room:room-ktx:$roomVersion")
-    ksp("androidx.room:room-compiler:$roomVersion")
+    // Fork (DX23876): no Room. The store is the shared core's; `data/CoreWhoopDao.kt` (generated by
+    // Tools/gen_core_dao.py) runs the data access there (docs/fork/android/CORE-ONLY-PLAN.md). WorkManager keeps
+    // its own job queue in Room, so Room stays a transitive dependency, held at the version already verified.
+    constraints {
+        implementation("androidx.room:room-runtime:2.6.1")
+        implementation("androidx.room:room-ktx:2.6.1")
+        implementation("androidx.sqlite:sqlite-framework:2.4.0")
+    }
 
     // --- AI Coach (opt-in, bring-your-own-key). HTTP client + Keystore-backed key storage. ---
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -291,6 +453,18 @@ dependencies {
     // --- Health Connect (optional native Android import of steps/HR/HRV/sleep/etc.) ---
     // Pinned to alpha07: alpha11+ require compileSdk 35; this module is compileSdk 34.
     implementation("androidx.health.connect:connect-client:1.1.0-alpha07")
+    // The food log's barcode scanner (decision 2026-11-08): CameraX frames decoded on the phone by ZXing
+    // (Apache 2.0). Not Google ML Kit, which reports usage to Google.
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("com.google.zxing:core:3.5.3")
+    // CameraX hands back Guava's ListenableFuture. Guava 31.1-android is already on the runtime classpath
+    // (through CameraX); the compiler needs to see the same version.
+    compileOnly("com.google.guava:guava:31.1-android")
+    // Reading a nutrition label from a photo on the phone (Tesseract 5, Apache 2.0); the fast German and
+    // English models ship in assets/tessdata (tesseract-ocr/tessdata_fast, Apache 2.0).
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.8.0")
 
     // --- Unit / instrumentation tests ---
     testImplementation("junit:junit:4.13.2")
@@ -299,11 +473,13 @@ dependencies {
     testImplementation("org.json:json:20240303") // real org.json for JVM unit tests (android.jar ships throwing stubs)
     testImplementation("net.sf.kxml:kxml2:2.3.0") // real XmlPullParser for JVM tests (android.util.Xml is a throwing stub)
     testImplementation("org.xerial:sqlite-jdbc:3.41.2.2") // execute DAO aggregate SQL in plain-JVM tests
-    testImplementation("androidx.room:room-testing:$roomVersion") // create a prior DB from exported schemas
     testImplementation("org.robolectric:robolectric:4.13") // run the real Room open/migration in Linux CI (#1803)
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    // Keep the Kotlin metadata module in the instrumentation runtime's lock. Without an explicit edge AGP's
+    // tested-app graph resolves it only during APK assembly, after the dependency-report graph omitted it.
+    androidTestRuntimeOnly("org.jetbrains.kotlin:kotlin-stdlib-common:1.9.24")
 
     // --- Compose tooling (debug-only) ---
     debugImplementation("androidx.compose.ui:ui-tooling")

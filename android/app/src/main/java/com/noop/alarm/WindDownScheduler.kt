@@ -1,5 +1,7 @@
 package com.noop.alarm
 
+import com.noop.notif.NotificationOpen.opensVoice
+import com.noop.notif.stage
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -90,26 +92,42 @@ object WindDownScheduler {
         for (weekday in 1..7) am.cancel(nudgePendingIntent(context, weekday))
     }
 
-    /** Raise the low-key nudge notification. Called from [WindDownReceiver]. */
-    fun fireNotification(context: Context) {
+    /** Raise the low-key nudge notification. Called from [WindDownReceiver]; [decided] runs once it is known whether
+     *  the letter or the reminder comes. Everything runs off the receiver's main thread, since the core is asked. */
+    fun fireNotification(context: Context, decided: () -> Unit = {}) {
+        val app = context.applicationContext
+        Thread {
+            // With the coach on, its evening letter comes at this time instead (2026-12-12): no second reminder.
+            val letter = runCatching {
+                com.noop.ui.NoopPrefs.coachEnabled(app) && com.noop.core.CoreCoach.letterSwitches().second
+            }.getOrDefault(false)
+            decided()
+            if (letter) com.noop.notif.DailyLetterNotifier.check(app)
+            // The dial, a pause and the reminder's own switch govern it (decision 3, `ConversationGate`).
+            else runCatching { postVoiced(app) }
+        }.start()
+    }
+
+    private fun postVoiced(context: Context) {
+        val answer = com.noop.notif.ConversationGate.voice("wind-down", "wind-down.${java.time.LocalDate.now()}")
+        if (!answer.speak) return
         ensureChannel(context)
         runCatching {
             val open = PendingIntent.getActivity(
-                context, 0, appLaunchIntent(context),
+                context, 0, appLaunchIntent(context).opensVoice("wind-down"),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_heart)
-                .setContentTitle("Time to wind down")
-                .setContentText("A calm hour now helps you hit your wake time well-rested.")
+                .setContentTitle(context.getString(R.string.notif_winddown_title))
+                .setContentText(context.getString(R.string.notif_winddown_body))
                 .setContentIntent(open)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .stage(answer)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
                 .build()
-            (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .notify(NOTIF_ID, n)
+            com.noop.notif.WristNotifications.post(context, NOTIF_ID, n)
         }
     }
 
@@ -127,10 +145,11 @@ object WindDownScheduler {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
+            // Set every time, so a channel made in English earlier takes the wearer's language.
             mgr.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Wind-down nudge", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                    description = "An optional evening reminder to start winding down before bed."
+                NotificationChannel(CHANNEL_ID, context.getString(R.string.l10n_smart_alarm_screen_wind_down_nudge_5ca87a0f),
+                                    NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = context.getString(R.string.notif_winddown_channel_desc)
                     setShowBadge(false)
                 },
             )
@@ -190,6 +209,8 @@ object WindDownScheduler {
 class WindDownReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != WindDownScheduler.ACTION_NUDGE) return
-        WindDownScheduler.fireNotification(context)
+        // The process stays up while the core answers, as it did when this waited here.
+        val pending = goAsync()
+        WindDownScheduler.fireNotification(context) { pending.finish() }
     }
 }

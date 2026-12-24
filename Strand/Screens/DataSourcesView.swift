@@ -3,8 +3,12 @@ import UniformTypeIdentifiers
 import StrandDesign
 import StrandImport
 import StrandAnalytics
+import StrandCore
 import WhoopStore
 import WhoopProtocol   // #137: Streams / HRSample, to persist an imported activity's per-sample HR
+
+/// A page of many imports has no single main action, so in the new design none of them shouts.
+private var importButtonKind: NoopButtonKind { NoopVisualStyle.skin == .forge ? .secondary : .primary }
 
 struct DataSourcesView: View {
     @EnvironmentObject var model: AppModel
@@ -22,6 +26,16 @@ struct DataSourcesView: View {
     @State private var liftingImporting = false
     @State private var liftingSummary: String?
     @State private var liftingFailed = false
+    /// The Hevy API lane. A `@StateObject` because it owns an async sync whose progress the card
+    /// renders; `Repository` is passed into each action rather than captured, since the environment
+    /// is not resolved when this initialiser runs.
+    @StateObject private var hevy = HevyConnectModel()
+    @State private var hevyKeyDraft = ""
+    @State private var confirmHevyForget = false
+    @State private var hevyAutoInterval = HevySyncState.autoInterval
+    /// The intervals.icu row's state ("Not connected", "Connected as …"), read when the page appears rather than on
+    /// every redraw, since it reads the Keychain.
+    @State private var intervalsICULine = ""
     // Activity-file (GPX / TCX / FIT) import state — same lightweight, self-contained pattern: parse the
     // file, upsert one workout row under the "activity-file" source, and persist optional measured
     // summaries like file steps under that source, refresh. No HR Effort is touched.
@@ -64,77 +78,50 @@ struct DataSourcesView: View {
     @State private var confirmDeleteAppleHealth = false
     @State private var appleHealthDeletedSummary: String?
 
-    // "Broadcast heart rate" (opt-in, OFF by default): make NOOP a standard BLE Heart Rate peripheral
-    // (0x180D / 0x2A37) so a gym treadmill / Zwift / Peloton can read the live strap HR NOOP receives.
-    // LOCAL Bluetooth only — nothing leaves the device. The toggle is persisted; the broadcaster is owned
-    // here (a pure consumer of LiveState, isolated from the WHOOP/central path).
-    @AppStorage(HrBroadcaster.defaultsKey) private var broadcastHrEnabled = false
-    @AppStorage(PuffinExperiment.broadcastHrKey) private var strapBroadcastHrEnabled = false
-
-    // The broadcaster's diagnostic sink forwards to THIS box, which `onAppear` points at the screen's
-    // `live`. A reference box lets the `@StateObject` capture a stable target at init even though the
-    // `@EnvironmentObject` `live` isn't available until the view runs — so the broadcast-out lifecycle
-    // lines (advertised / who subscribed / why the radio refused) reach the SAME exported strap log the
-    // WHOOP path writes, mirroring Android's `HrBroadcaster(log = { ble.externalLog(it) })`. Every line is
-    // already prefixed "HR-out: " inside HrBroadcaster; privacy-safe (statuses + a subscriber COUNT only).
-    private final class LogSink { weak var live: LiveState? }
-    private let broadcastLogSink: LogSink
-    @StateObject private var hrBroadcaster: HrBroadcaster
-
-    init() {
-        let sink = LogSink()
-        self.broadcastLogSink = sink
-        _hrBroadcaster = StateObject(wrappedValue: HrBroadcaster(log: { [weak sink] line in
-            // HrBroadcaster is @MainActor, so it only ever calls this closure from the main actor — assume
-            // that isolation to forward straight into LiveState (also @MainActor) without an extra runloop
-            // hop, matching Android's synchronous `ble.externalLog(it)`.
-            MainActor.assumeIsolated { sink?.live?.append(log: line) }
-        }))
-    }
+    // Heart rate sharing (phone broadcaster + strap broadcast) moved to Settings › Strap › Heart rate
+    // sharing (`HeartRateSharingView`) in the 2026-10 Settings reorganisation.
 
     var body: some View {
         ScreenScaffold(title: "Data Sources",
-                       subtitle: "Everything stays on \(Platform.deviceNounPhrase). Bring your history in once, then it's yours.",
+                       subtitle: classicOnlySubtitle("Everything stays on \(Platform.deviceNounPhrase). Bring your history in once, then it's yours."),
                        onRefresh: { await repo.refresh() },
-                       // PERF: a ten-card import/source column (WHOOP, Apple Health, Xiaomi, nutrition,
-                       // lifting, activity files, wearables, Oura cloud, broadcast-out, live strap). The LazyVStack
+                       // PERF: a nine-card import/source column (WHOOP, Apple Health, Xiaomi, nutrition,
+                       // lifting, activity files, wearables, Oura cloud, live strap). The LazyVStack
                        // path is byte-identical layout. The cards stay in their inner VStack(sectionSpacing)
                        // for pixel-identical spacing, so the lazy win is partial until they're promoted to
-                       // direct children. NOTE: this screen still observes `LiveState` for the broadcaster
-                       // lifecycle binding in onAppear/onDisappear, so a ~1 Hz tick still re-evaluates the
-                       // built cards — that observation can't be removed here (see the lane-B2 note).
+                       // direct children. NOTE: this screen still observes `LiveState` for the live strap
+                       // card, so a ~1 Hz tick still re-evaluates the built cards (see the lane-B2 note).
                        lazy: true) {
-            VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
+            VStack(alignment: .leading, spacing: NoopVisualStyle.skin == .forge ? NoopMetrics.gap : NoopMetrics.sectionSpacing) {
+                if NoopVisualStyle.skin == .forge {
+                    SettingsSymbolBanner(
+                        symbol: "tray.and.arrow.down.fill", tint: .blue,
+                        text: Text("Everything stays on \(Platform.deviceNounPhrase). Bring your history in once, then it's yours."))
+                    liveCard
+                }
+                switcherNote
                 whoopCard.staggeredAppear(index: 0)
                 appleHealthCard.staggeredAppear(index: 1)
                 xiaomiCard.staggeredAppear(index: 2)
                 nutritionCard.staggeredAppear(index: 3)
-                liftingCard.staggeredAppear(index: 4)
-                activityFileCard.staggeredAppear(index: 5)
-                wearableCard.staggeredAppear(index: 6)
+                hevyCard.staggeredAppear(index: 4)
+                #if os(iOS)
+                intervalsICUCard.staggeredAppear(index: 4)
+                #endif
+                liftingCard.staggeredAppear(index: 5)
+                activityFileCard.staggeredAppear(index: 6)
+                wearableCard.staggeredAppear(index: 7)
                 #if OURA_CLOUD_IMPORT
-                ouraCloudCard.staggeredAppear(index: 7)
+                ouraCloudCard.staggeredAppear(index: 8)
                 #endif
+                // Fork: Cloud Sync lane (personal noop-cloud server), compiled in only with CLOUD_SYNC.
                 #if CLOUD_SYNC
-                cloudSyncCard.staggeredAppear(index: 8)
+                cloudSyncCard.staggeredAppear(index: 9)
                 #endif
-                broadcastHrCard.staggeredAppear(index: 9)
-                liveCard.staggeredAppear(index: 10)
+                if NoopVisualStyle.skin != .forge { liveCard.staggeredAppear(index: 10) }
             }
         }
-        .onAppear {
-            // Point the broadcaster's diagnostic sink at this screen's `live` so its broadcast-out
-            // lifecycle lines land in the same exported strap log the WHOOP path uses (issue #421 parity).
-            broadcastLogSink.live = live
-            // Bind the broadcaster to the live HR once, and resume broadcasting if the user left it on.
-            hrBroadcaster.bind(to: live)
-            if broadcastHrEnabled { hrBroadcaster.start() }
-        }
-        .onDisappear {
-            // The broadcast is a foreground convenience tied to this screen's owned object — release the
-            // radio when the screen goes away; toggling it back on (or revisiting) re-starts it.
-            hrBroadcaster.stop()
-        }
+        .pagePicture("tray.and.arrow.down.fill", accent: "doc.fill", tint: .blue, forgeUsesBanner: true)
         // A single target-aware importer avoids SwiftUI collapsing competing importers on the same screen.
         .fileImporter(isPresented: $showingImporter,
                       allowedContentTypes: importTarget.allowedContentTypes,
@@ -148,6 +135,30 @@ struct DataSourcesView: View {
         } message: {
             Text("This permanently deletes everything imported from Apple Health: heart rate, HRV, sleep, steps, workouts and more. Your live strap data is untouched. This can't be undone.")
         }
+    }
+
+    /// For someone bringing a history from another app: what happens to the imported values, and where
+    /// NOOP's own scores come from. One card, because it answers the question before any import is chosen.
+    private var switcherNote: some View {
+        NoopCard {
+            HStack(alignment: .top, spacing: NoopMetrics.space3) {
+                Image(systemName: "arrow.left.arrow.right.circle.fill")
+                    .font(.system(.title3))
+                    .foregroundStyle(StrandPalette.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: NoopMetrics.space1) {
+                    Text("Coming from another app?")
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.textPrimary)
+                    Text("Values you import keep that app's name as their source. NOOP works out its own scores from your strap's data.")
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var whoopCard: some View {
@@ -165,13 +176,13 @@ struct DataSourcesView: View {
                     Label(importingWhoop ? "Importing…" : "Choose export…",
                           systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting)
                 if importingWhoop { ProgressView().controlSize(.small) }
             }
             if let s = model.whoopImportSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(model.whoopImportFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(model.whoopImportFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
             Text("\(repo.days.count) days · \(repo.sleeps.count) sleeps stored")
                 .font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary)
@@ -187,13 +198,13 @@ struct DataSourcesView: View {
                 Button { presentImporter(.appleHealth) } label: {
                     Label(importingAppleHealth ? "Working…" : "Choose export.zip…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting || appleHealthDeleting)
                 if importingAppleHealth { ProgressView().controlSize(.small) }
             }
             if let s = model.appleHealthImportSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(model.appleHealthImportFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(model.appleHealthImportFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
             // ah-delete (#616): a destructive "Remove imported data" action wired to
             // DeviceRegistryStore.deleteAllData(deviceId: "apple-health"). Always offered (the user may
@@ -212,7 +223,7 @@ struct DataSourcesView: View {
             }
             if let s = appleHealthDeletedSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.statusPositive)
+                    .foregroundStyle(StrandPalette.statusPositive.legibleText)
             }
         }
     }
@@ -226,13 +237,13 @@ struct DataSourcesView: View {
                 Button { presentImporter(.xiaomi) } label: {
                     Label(importingXiaomi ? "Importing…" : "Choose Mi Fitness export…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting)
                 if importingXiaomi { ProgressView().controlSize(.small) }
             }
             if let s = model.xiaomiImportSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(model.xiaomiImportFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(model.xiaomiImportFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
         }
     }
@@ -245,13 +256,175 @@ struct DataSourcesView: View {
                 Button { presentImporter(.nutrition) } label: {
                     Label(nutritionImporting ? "Importing…" : "Choose .csv…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting)
                 if nutritionImporting { ProgressView().controlSize(.small) }
             }
             if let s = nutritionSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(nutritionFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(nutritionFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
+            }
+        }
+    }
+
+    /// The Hevy API lane: a key, a sync, and an honest state.
+    ///
+    /// Deliberately separate from `liftingCard` (the CSV/JSON file import) rather than folded into it.
+    /// They are different things — one is a live connection to an account, the other a file the user
+    /// picks — and the file import stays the way in for anyone without Hevy Pro, which the API requires.
+    private var hevyCard: some View {
+        card(title: String(localized: "Hevy (API sync)"), icon: "dumbbell.fill",
+             tint: DomainTheme.effort.color,
+             status: hevyStatusPill,
+             subtitle: String(localized: "Sync your strength training from Hevy: every set, rep, weight and RPE, plus the exercise list. NOOP reads it and never writes to your Hevy log. Lifting volume is reported on its own and never becomes cardio Effort. Needs Hevy Pro — the key is at hevy.com/settings?developer.")) {
+            if hevy.isConnected {
+                connectedHevyControls
+            } else {
+                hevyKeyEntry
+            }
+            if let message = hevy.message {
+                Text(message).font(StrandFont.subhead)
+                    .foregroundStyle(hevy.failed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .confirmationDialog(String(localized: "Remove every synced Hevy session?"),
+                            isPresented: $confirmHevyForget, titleVisibility: .visible) {
+            Button(String(localized: "Remove everything"), role: .destructive) {
+                hevy.disconnectAndForget(repo: repo)
+            }
+            Button(String(localized: "Cancel"), role: .cancel) {}
+        } message: {
+            Text("This deletes the sessions, sets and exercises NOOP synced from Hevy. Your Hevy account is untouched.")
+        }
+    }
+
+    #if os(iOS)
+    /// The intervals.icu lane: its own page (`IntervalsICUView`), reached from here like the other sources.
+    private var intervalsICUCard: some View {
+        card(title: "intervals.icu", icon: "figure.run",
+             subtitle: String(localized: "Send your values and workouts to your own intervals.icu account, and fetch activities and your plan back.")) {
+            NavigationLink {
+                IntervalsICUView()
+            } label: {
+                SettingsLinkLabel(title: Text(verbatim: "intervals.icu"), value: intervalsICULine)
+            }
+            .buttonStyle(.plain)
+        }
+        .onAppear {
+            intervalsICULine = IntervalsICUApp.isConnected
+                ? String(localized: "Connected as \(IntervalsICUApp.athleteName ?? IntervalsICUSettings.load().athleteID)")
+                : String(localized: "Not connected")
+        }
+    }
+    #endif
+
+    /// Connection state at a glance. `nil` while the card is idle and unconnected — an empty pill is
+    /// noise on a source nobody has set up.
+    @ViewBuilder
+    private var hevyStatusPill: some View {
+        if hevy.isBusy {
+            StatePill("Syncing", tone: .accent, pulsing: true)
+        } else if hevy.status.lastError != nil {
+            StatePill("Needs attention", tone: .warning)
+        } else if hevy.isConnected {
+            StatePill("Connected", tone: .positive)
+        } else {
+            EmptyView()
+        }
+    }
+
+    private var hevyKeyEntry: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            // A secure field, not a plain one: the key is a live credential and has no business
+            // sitting legible on screen or in a screenshot.
+            SecureField(String(localized: "Hevy API key"), text: $hevyKeyDraft)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 420)
+                .disabled(hevy.isBusy)
+            HStack(spacing: NoopMetrics.space3) {
+                Button {
+                    hevy.connect(key: hevyKeyDraft, repo: repo)
+                    hevyKeyDraft = ""
+                } label: {
+                    Label(hevy.isBusy ? "Connecting…" : "Connect", systemImage: "link")
+                }
+                .buttonStyle(NoopButtonStyle(importButtonKind))
+                .disabled(hevy.isBusy || hevyKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if hevy.isBusy { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
+    private var connectedHevyControls: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            if let key = hevy.redactedKey {
+                Text("Key \(key)").font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+            }
+            hevySyncDetail
+            hevyAutoImportPicker
+            HStack(spacing: NoopMetrics.space3) {
+                Button {
+                    Task { await hevy.sync(repo: repo) }
+                } label: {
+                    Label(hevy.isBusy ? "Syncing…" : "Sync now", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(NoopButtonStyle(importButtonKind))
+                .disabled(hevy.isBusy)
+                Button(String(localized: "Disconnect")) { hevy.disconnect() }
+                    .buttonStyle(NoopButtonStyle(.secondary))
+                    .disabled(hevy.isBusy)
+                Button(String(localized: "Remove data…"), role: .destructive) { confirmHevyForget = true }
+                    .buttonStyle(NoopButtonStyle(.secondary))
+                    .disabled(hevy.isBusy)
+                if hevy.isBusy { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
+    /// How often Hevy is asked on its own (`HevyAutoImport`). Off until the wearer picks an interval.
+    private var hevyAutoImportPicker: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space1) {
+            Picker(String(localized: "Import automatically"), selection: Binding(
+                get: { hevyAutoInterval },
+                set: { choice in
+                    hevyAutoInterval = choice
+                    HevySyncState.autoInterval = choice
+                    #if os(iOS)
+                    HevyAutoImportBackgroundScheduler.schedule()
+                    #endif
+                    Task { await HevyAutoImportRunner.runIfDue(repo: repo) }
+                })) {
+                Text("Off").tag(HevyAutoImport.Interval.off)
+                Text("Every 6 hours").tag(HevyAutoImport.Interval.sixHours)
+                Text("Every 12 hours").tag(HevyAutoImport.Interval.twelveHours)
+                Text("Daily").tag(HevyAutoImport.Interval.daily)
+            }
+            .disabled(hevy.isBusy)
+            Text("New Hevy workouts come in on their own. In the background the system picks the moment; opening NOOP catches up on anything it skipped.")
+                .font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// What the last run did, in the card rather than in a log. A background sync that fails silently
+    /// leaves someone looking at stale numbers with no way to find out why.
+    @ViewBuilder
+    private var hevySyncDetail: some View {
+        if case .syncing(let step) = hevy.phase {
+            Text(step).font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                if let last = hevy.status.lastSuccess {
+                    Text("Last synced \(last.formatted(date: .abbreviated, time: .shortened)) · \(hevy.status.storedWorkouts) sessions")
+                        .font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary)
+                }
+                if let error = hevy.status.lastError {
+                    Text(error).font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.statusWarningForeground)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -264,13 +437,13 @@ struct DataSourcesView: View {
                 Button { presentImporter(.lifting) } label: {
                     Label(liftingImporting ? "Importing…" : "Choose export…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting)
                 if liftingImporting { ProgressView().controlSize(.small) }
             }
             if let s = liftingSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(liftingFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(liftingFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
         }
     }
@@ -283,13 +456,13 @@ struct DataSourcesView: View {
                 Button { presentImporter(.activityFile) } label: {
                     Label(activityFileImporting ? "Importing…" : "Choose .gpx / .tcx / .fit…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting)
                 if activityFileImporting { ProgressView().controlSize(.small) }
             }
             if let s = activityFileSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(activityFileFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(activityFileFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
         }
     }
@@ -302,13 +475,13 @@ struct DataSourcesView: View {
                 Button { presentImporter(.wearable) } label: {
                     Label(wearableImporting ? "Importing…" : "Choose export…", systemImage: "tray.and.arrow.down")
                 }
-                .buttonStyle(NoopButtonStyle(.primary))
+                .buttonStyle(NoopButtonStyle(importButtonKind))
                 .disabled(model.hasActiveImport || nutritionImporting || liftingImporting || activityFileImporting || wearableImporting)
                 if wearableImporting { ProgressView().controlSize(.small) }
             }
             if let s = wearableSummary {
                 Text(s).font(StrandFont.subhead)
-                    .foregroundStyle(wearableFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                    .foregroundStyle(wearableFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
             }
         }
     }
@@ -326,15 +499,16 @@ struct DataSourcesView: View {
                 if oura.isConnected {
                     HStack {
                         Button { oura.connectAndImport(repo: repo) } label: { Label("Import again", systemImage: "arrow.clockwise") }
-                            .buttonStyle(NoopButtonStyle(.primary))
+                            .buttonStyle(NoopButtonStyle(importButtonKind))
                         Button(role: .destructive) { oura.disconnect(repo: repo) } label: { Label("Forget Oura access", systemImage: "xmark.circle") }
                             .buttonStyle(NoopButtonStyle(.destructive))
                     }.disabled(oura.busy)
                 } else {
                     Button { oura.connectAndImport(repo: repo) } label: {
-                        Label(oura.busy ? "Working…" : "Import your Oura history", systemImage: "square.and.arrow.down")
+                        Label(oura.busy ? String(localized: "Working…") : String(localized: "Import your Oura history"),
+                              systemImage: "square.and.arrow.down")
                     }
-                    .buttonStyle(NoopButtonStyle(.primary))
+                    .buttonStyle(NoopButtonStyle(importButtonKind))
                     .disabled(oura.busy || !oura.isConfigured)
                     if !oura.isConfigured {
                         Text("Add your Oura app credentials to OuraSecrets.xcconfig to enable this.")
@@ -501,8 +675,35 @@ struct DataSourcesView: View {
         case .failure(let error):
             // Surface the failure instead of swallowing it (#179) — a silent return read as
             // "import does nothing", with no clue why.
-            NSLog("Import: file picker failed for \(target) — \(error.localizedDescription)")
+            pickFailed(ImportFailure(error), for: target)
         }
+    }
+
+    /// A picker that could not hand the file over says so on the card it was opened from.
+    private func pickFailed(_ failure: ImportFailure, for target: ImportTarget) {
+        switch target {
+        case .whoop: model.failImport(.whoop, failure)
+        case .appleHealth: model.failImport(.appleHealth, failure)
+        case .xiaomi: model.failImport(.xiaomi, failure)
+        case .nutrition:
+            nutritionSummary = said(failure, .nutrition)
+            nutritionFailed = true
+        case .lifting:
+            liftingSummary = said(failure, .lifting)
+            liftingFailed = true
+        case .activityFile:
+            activityFileSummary = said(failure, .activity)
+            activityFileFailed = true
+        case .wearable:
+            wearableSummary = said(failure, .wearable)
+            wearableFailed = true
+        }
+    }
+
+    /// The words for a failed import. The technical text goes to the log with it, so no caller can forget it.
+    private func said(_ failure: ImportFailure, _ source: ImportProblemText.Source) -> String {
+        logImport("\(source.rawValue) failed: \(failure.problem.rawValue) (\(failure.technical))")
+        return ImportProblemText.message(failure.problem, source)
     }
 
     private func handlePickedURL(_ url: URL, for target: ImportTarget) {
@@ -546,14 +747,14 @@ struct DataSourcesView: View {
                 let data = try Data(contentsOf: url)
                 let result = NutritionCsvImporter.parse(data: data)
                 guard result.importedDays > 0 else {
-                    nutritionSummary = String(localized: "No usable rows found. Check the file has a date column (yyyy-MM-dd) and daily totals.")
+                    nutritionSummary = ImportProblemText.message(.nothingUsable, .nutrition)
                     nutritionFailed = true
                     logImport("Nutrition CSV: no usable rows (\(result.skippedRows) skipped)")
                     nutritionImporting = false
                     return
                 }
                 guard let store = await repo.storeHandle() else {
-                    nutritionSummary = String(localized: "Couldn't open the local store.")
+                    nutritionSummary = said(ImportFailure(problem: .storeUnavailable, technical: "store not open"), .nutrition)
                     nutritionFailed = true
                     nutritionImporting = false
                     return
@@ -573,9 +774,8 @@ struct DataSourcesView: View {
                 nutritionFailed = false
                 logImport("Nutrition CSV: \(result.importedDays) days, \(points.count) values, \(result.skippedRows) rejected")
             } catch {
-                nutritionSummary = String(localized: "Import failed: \(error.localizedDescription)")
+                nutritionSummary = said(ImportFailure(error), .nutrition)
                 nutritionFailed = true
-                logImport("Nutrition CSV failed: \(error.localizedDescription)")
             }
             nutritionImporting = false
         }
@@ -593,37 +793,22 @@ struct DataSourcesView: View {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
+                guard data.count <= LiftingHistoryImport.maximumBytes else { throw ImportError.tooLarge("lifting log") }
                 let result = LiftingImporter.parse(data: data)
                 guard result.sessionCount > 0 else {
-                    liftingSummary = String(localized: "No workouts found. Point at a Hevy CSV export or a Liftosaur JSON export.")
+                    liftingSummary = ImportProblemText.message(.nothingUsable, .lifting)
                     liftingFailed = true
                     logImport("Lifting log: no workouts found (\(result.skipped) skipped)")
                     liftingImporting = false
                     return
                 }
                 guard let store = await repo.storeHandle() else {
-                    liftingSummary = String(localized: "Couldn't open the local store.")
+                    liftingSummary = said(ImportFailure(problem: .storeUnavailable, technical: "store not open"), .lifting)
                     liftingFailed = true
                     liftingImporting = false
                     return
                 }
-                let rows = result.sessions.map { s in
-                    WorkoutRow(
-                        startTs: Int(s.start.timeIntervalSince1970),
-                        endTs: Int(s.end.timeIntervalSince1970),
-                        sport: LiftingImporter.sport,
-                        source: LiftingImporter.sourceId,
-                        durationS: s.durationS,
-                        energyKcal: nil,
-                        avgHr: nil,
-                        maxHr: nil,
-                        strain: nil,                 // never a fabricated cardiovascular strain
-                        distanceM: nil,
-                        zonesJSON: nil,
-                        notes: s.volumeLoadNote(), steps: nil
-                    )
-                }
-                try await store.upsertWorkouts(rows, deviceId: LiftingImporter.sourceId)
+                try await LiftingHistoryImport.save(result, store: store)
                 await repo.refresh()
                 let totalVolume = result.sessions.reduce(0.0) { $0 + $1.volumeLoadKg }
                 // Whole-phrase variants per count so translators never see a stitched plural.
@@ -631,7 +816,7 @@ struct DataSourcesView: View {
                     ? String(localized: "Imported 1 workout")
                     : String(localized: "Imported \(result.sessionCount) workouts")
                 if totalVolume > 0 {
-                    msg += " · " + String(localized: "\(LiftingImporter.groupedKg(totalVolume)) kg total volume")
+                    msg += " · \(TrainingPreferences.formattedWeight(totalVolume)) " + String(localized: "total volume")
                 }
                 if let a = result.earliest, let b = result.latest {
                     let span = liftingDayFormatter
@@ -643,9 +828,8 @@ struct DataSourcesView: View {
                 liftingFailed = false
                 logImport("Lifting log: \(result.sessionCount) workouts, \(result.skipped) rejected")
             } catch {
-                liftingSummary = String(localized: "Import failed: \(error.localizedDescription)")
+                liftingSummary = said(ImportFailure(error), .lifting)
                 liftingFailed = true
-                logImport("Lifting log failed: \(error.localizedDescription)")
             }
             liftingImporting = false
         }
@@ -653,7 +837,8 @@ struct DataSourcesView: View {
 
     /// Parse a single GPX / TCX / FIT activity file and upsert it as one workout (source
     /// "activity-file"). The route polyline isn't persisted on macOS (the shared WorkoutRow has no route
-    /// column), but distance / HR / energy / ascent and an honest "N GPS points · M HR samples" note are.
+    /// column), but distance / HR / energy and an honest "N GPS points · M HR samples" note are, and the
+    /// file's ascent is kept beside the row (v78).
     ///
     /// #137: the imported ride's REAL per-sample HR is now ALSO persisted as an HR stream under the
     /// `activity-file` deviceId, and `activity-file` is registered as an `.activityFile` device. Together
@@ -676,7 +861,7 @@ struct DataSourcesView: View {
                 // Cap the read so a hostile huge file can't OOM us before the parser's own guards.
                 let data = try Data(contentsOf: url, options: [.mappedIfSafe])
                 if data.count > ActivityFileImporter.maxBytes {
-                    activityFileSummary = String(localized: "That file is too large to import.")
+                    activityFileSummary = ImportProblemText.message(.tooLarge, .activity)
                     activityFileFailed = true
                     logImport("Workout file failed: file too large")
                     activityFileImporting = false
@@ -684,14 +869,14 @@ struct DataSourcesView: View {
                 }
                 let result = ActivityFileImporter.parse(data: data, filename: url.lastPathComponent)
                 guard let activity = result.activity, let s = activity.durationS, s > 0 else {
-                    activityFileSummary = String(localized: "No usable activity found. Point at a .gpx, .tcx or .fit workout file.")
+                    activityFileSummary = ImportProblemText.message(.nothingUsable, .activity)
                     activityFileFailed = true
                     logImport("Workout file: no usable activity found")
                     activityFileImporting = false
                     return
                 }
                 guard let store = await repo.storeHandle() else {
-                    activityFileSummary = String(localized: "Couldn't open the local store.")
+                    activityFileSummary = said(ImportFailure(problem: .storeUnavailable, technical: "store not open"), .activity)
                     activityFileFailed = true
                     activityFileImporting = false
                     return
@@ -710,50 +895,28 @@ struct DataSourcesView: View {
                     distanceM: activity.distanceM,
                     zonesJSON: nil,
                     notes: activity.importNote(),
-                    steps: activity.steps                 // #1058: per-session steps, summed into the day below
+                    steps: activity.steps                 // #1058: per-session steps, summed into the day
                 )
-                try await store.upsertWorkouts([row], deviceId: ActivityFileImporter.sourceId)
+                // #1058: the row and the day's activity-file step total (the sum over all that day's sessions)
+                // land in one transaction (`ActivityFileImport.upsertKeepingDaySteps`, shared with Android): a
+                // corrected file without steps takes its old steps out of the day instead of leaving them there.
+                try await ActivityFileImport.upsertKeepingDaySteps(row, start: activity.start, store: store)
+                // v78: the file's climb sits beside the row, where every reader of elevation looks for it.
+                if let ascent = activity.ascentM {
+                    try await store.upsertWorkoutElevations([WorkoutElevationRow(
+                        key: WorkoutKey(deviceId: ActivityFileImporter.sourceId, startTs: row.startTs, sport: row.sport),
+                        ascentM: ascent, descentM: nil, source: WorkoutElevationSource.file,
+                        updatedAtTs: Int(Date().timeIntervalSince1970))])
+                }
 
                 // #137 (A): persist the ride's real per-sample HR under the activity-file source. The
                 // insert is keyed on (deviceId, ts), so re-importing the same file is idempotent (an
-                // identical ts overwrites, never duplicates). Skipped when the file carried no
-                // timestamped HR (a pure GPS track) — nothing to store, so day Effort stays honestly dark.
+                // identical ts keeps the reading already stored, never duplicates). Skipped when the file
+                // carried no timestamped HR (a pure GPS track) — nothing to store, so day Effort stays
+                // honestly dark.
                 if !activity.hrSamples.isEmpty {
                     let hr = activity.hrSamples.map { HRSample(ts: $0.ts, bpm: $0.bpm) }
                     _ = try? await store.insert(Streams(hr: hr), deviceId: ActivityFileImporter.sourceId)
-                }
-                // #1058: recompute the day's activity-file step total as the SUM over ALL that day's
-                // sessions (now that each carries its own steps), so a second file for the same day ADDS
-                // to the first instead of clobbering it. Idempotent on re-import: the file's workout row
-                // (keyed on startTs+sport) is replaced, not duplicated, so the re-summed total is unchanged.
-                // Only recompute when THIS file contributed steps (a foot sport); a cycling import leaves
-                // the day's step total untouched.
-                if (activity.steps ?? 0) > 0 {
-                    let dayStart = Calendar.current.startOfDay(for: activity.start)
-                    let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)
-                        ?? dayStart.addingTimeInterval(86_400)
-                    let daySteps = (try? await store.sumWorkoutSteps(
-                        deviceId: ActivityFileImporter.sourceId,
-                        from: Int(dayStart.timeIntervalSince1970),
-                        to: Int(dayEnd.timeIntervalSince1970))) ?? 0
-                    if daySteps > 0 {
-                        let metric = DailyMetric(
-                            day: Repository.localDayKey(activity.start),
-                            totalSleepMin: nil,
-                            efficiency: nil,
-                            deepMin: nil,
-                            remMin: nil,
-                            lightMin: nil,
-                            disturbances: nil,
-                            restingHr: nil,
-                            avgHrv: nil,
-                            recovery: nil,
-                            strain: nil,
-                            exerciseCount: nil,
-                            steps: daySteps
-                        )
-                        try? await store.upsertDailyMetrics([metric], deviceId: ActivityFileImporter.sourceId)
-                    }
                 }
 
                 // #137 (B1): register `activity-file` as an `.activityFile` device so the per-day owner
@@ -778,13 +941,12 @@ struct DataSourcesView: View {
                 )
 
                 await repo.refresh()
-                activityFileSummary = ActivityFileImporter.summaryText(activity)
+                activityFileSummary = String(localized: "Imported 1 workout")
                 activityFileFailed = false
                 logImport("Workout file (\(sport)): 1 workout imported")
             } catch {
-                activityFileSummary = String(localized: "Import failed: \(error.localizedDescription)")
+                activityFileSummary = said(ImportFailure(error), .activity)
                 activityFileFailed = true
-                logImport("Workout file failed: \(error.localizedDescription)")
             }
             activityFileImporting = false
         }
@@ -802,7 +964,7 @@ struct DataSourcesView: View {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 guard let store = await repo.storeHandle() else {
-                    wearableSummary = String(localized: "Couldn't open the local store.")
+                    wearableSummary = said(ImportFailure(problem: .storeUnavailable, technical: "store not open"), .wearable)
                     wearableFailed = true
                     wearableImporting = false
                     return
@@ -834,13 +996,12 @@ struct DataSourcesView: View {
                                 domain: .dataImport)
                 }
                 await repo.refresh()
-                wearableSummary = WearableExportImporter.summaryText(result)
+                wearableSummary = result.brand.displayName + " · " + ImportProblemText.done(result.summary)
                 wearableFailed = false
                 logImport("\(result.brand.displayName) export: \(result.days.count) days, \(result.sleeps.count) sleeps, \(result.summary.skippedSpans) rejected")
             } catch {
-                wearableSummary = String(localized: "Import failed: \(error.localizedDescription)")
+                wearableSummary = said(ImportFailure(error, file: url), .wearable)
                 wearableFailed = true
-                logImport("Wearable export failed: \(error.localizedDescription)")
             }
             wearableImporting = false
         }
@@ -867,7 +1028,8 @@ struct DataSourcesView: View {
                 // delete runs on the actor's OWN (off-main) executor. Calling the synchronous
                 // `DeviceRegistryStore(...).deleteAllData` directly here ran the whole transaction on the
                 // main actor and froze the UI on a large Apple Health dataset.
-                try await store.deleteAllData(deviceId: model.appleDeviceId)
+                // No re-score may write around the delete; one runs after it.
+                try await model.intelligence.withScoringHeld { try await store.deleteAllData(deviceId: model.appleDeviceId) }
                 await repo.refresh()
                 // #833/v7.7.2: this purge clears the body-composition series (weight/body_fat/lean_mass/bmi/
                 // vo2max) that live in metricSeries OUTSIDE refresh()'s diff, so refresh() may not bump
@@ -881,8 +1043,8 @@ struct DataSourcesView: View {
                 appleHealthDeletedSummary = String(localized: "Removed all Apple Health imported data.")
                 logImport("Apple Health: imported data removed")
             } catch {
-                appleHealthDeletedSummary = String(localized: "Couldn't remove the data: \(error.localizedDescription)")
-                logImport("Apple Health delete failed: \(error.localizedDescription)")
+                appleHealthDeletedSummary = String(localized: "The data could not be removed. Try again.")
+                logImport("Apple Health delete failed: \(ImportFailure(error).technical)")
             }
             appleHealthDeleting = false
         }
@@ -957,107 +1119,6 @@ struct DataSourcesView: View {
             }
         }
     }
-    private var broadcastHrCard: some View {
-        // Status pill reflects the real broadcast state once it's on: advertising vs starting up.
-        let status: StatePill? = broadcastHrEnabled
-            ? StatePill(hrBroadcaster.advertising ? "Broadcasting" : "Starting…",
-                        tone: hrBroadcaster.advertising ? .positive : .warning,
-                        pulsing: !hrBroadcaster.advertising)
-            : nil
-        return card(title: String(localized: "Broadcast HR from this phone"), icon: "dot.radiowaves.up.forward",
-             tint: DomainTheme.effort.color,
-             status: status ?? StatePill("Off", tone: .neutral, showsDot: false),
-             subtitle: String(localized: "Re-share your live strap heart rate over Bluetooth as a standard heart-rate sensor, so a gym treadmill, bike, Zwift, Peloton or any fitness app nearby can read it. Local Bluetooth only. Nothing leaves \(Platform.deviceNounPhrase). Off by default.")) {
-            Toggle(isOn: $broadcastHrEnabled) {
-                Text("Broadcast HR from this phone")
-                    .font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.textPrimary)
-            }
-            .toggleStyle(.switch)
-            .tint(DomainTheme.effort.color)
-            .accessibilityLabel("Broadcast heart rate as a Bluetooth sensor")
-            .onChangeCompat(of: broadcastHrEnabled) { on in
-                if on { hrBroadcaster.start() } else { hrBroadcaster.stop() }
-            }
-            Text("Acts as a standard Bluetooth heart-rate strap. Pair NOOP from your treadmill, bike or app to see your strap's heart rate there.")
-                .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            // FI-2 (#490) — the 4.0-vs-5.0 explainer. Broadcast works for BOTH strap generations because it
-            // re-shares whatever LIVE heart rate NOOP already has off the strap; it doesn't depend on the
-            // 5/MG-only deep-data path. The honest distinction is WHERE that live HR comes from (4.0 = the
-            // strap's standard HR characteristic; 5/MG = PPG-derived once connected), not whether broadcast
-            // works at all. Stated plainly so a 4.0 owner knows this is for them too.
-            generationExplainer
-
-            // Honest live status only while it's on: a warning note if the radio can't run, else either
-            // who's reading it or that we're waiting (never a fabricated "connected").
-            if broadcastHrEnabled {
-                if let note = hrBroadcaster.statusNote {
-                    Text(note)
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.statusWarning)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if hrBroadcaster.subscriberCount > 0 {
-                    let n = hrBroadcaster.subscriberCount
-                    // Whole-phrase variants per count so translators never see a stitched plural.
-                    Text(n == 1 ? "1 device reading your heart rate"
-                                : "\(n) devices reading your heart rate")
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textSecondary)
-                } else if let hr = live.heartRate {
-                    Text("Sharing \(hr) bpm. Waiting for a device to pair.")
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                } else {
-                    Text("No live heart rate yet. Open Live to pair your strap.")
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                }
-            }
-        }
-    }
-
-    /// FI-2 (#490) — a compact, honest "works with both strap generations" explainer under the broadcast
-    /// toggle. Two short lines (4.0 / 5.0·MG) frame WHERE the live HR comes from on each, so a WHOOP 4.0
-    /// owner knows broadcast is for them and a 5/MG owner understands the PPG-derived source — without
-    /// over-promising. Plain copy, no claim that either generation is "better".
-    private var generationExplainer: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            generationRow(title: "WHOOP 4.0",
-                          detail: String(localized: "Broadcasts the strap's own live heart rate over Bluetooth."))
-            generationRow(title: "WHOOP 5.0 & MG",
-                          detail: String(localized: "Broadcasts the live heart rate NOOP derives from the strap once connected."))
-        }
-        .padding(.top, 2)
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(DomainTheme.effort.color.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private func generationRow(title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(DomainTheme.effort.color)
-                .padding(.top, 1)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(StrandFont.footnote.weight(.semibold))
-                    .foregroundStyle(StrandPalette.textSecondary)
-                Text(detail)
-                    .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title): \(detail)")
-    }
-
     private var liveCard: some View {
         // Three-state, consistent with the Live screen's connection pill — a connected-but-
         // not-yet-streaming strap (e.g. an experimental WHOOP 5/MG link) no longer reads as
@@ -1080,20 +1141,10 @@ struct DataSourcesView: View {
              tint: StrandPalette.accent,
              status: StatePill(label, tone: tone, pulsing: live.connected && !live.bonded),
              subtitle: String(localized: "Pairs directly with your strap over Bluetooth: no WHOOP app, no cloud.")) {
-            Toggle(isOn: $strapBroadcastHrEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Broadcast heart rate from the strap")
-                        .font(StrandFont.subhead)
-                        .foregroundStyle(StrandPalette.textPrimary)
-                    Text("Broadcasts the strap's own live heart rate over Bluetooth.")
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                }
-            }
-            .toggleStyle(.switch)
-            .tint(StrandPalette.accent)
-            .accessibilityLabel("Broadcast heart rate from the strap")
-            .onChangeCompat(of: strapBroadcastHrEnabled) { model.ble.setBroadcastHr($0) }
+            Text("Heart rate sharing with other devices is in Settings, under Strap.")
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1107,22 +1158,46 @@ struct DataSourcesView: View {
                               status: S = EmptyView(),
                               subtitle: String,
                               @ViewBuilder content: @escaping () -> C) -> some View {
-        NoopCard(padding: 18, tint: tint) {
-            VStack(alignment: .leading, spacing: NoopMetrics.cardInnerSpacing) {
-                HStack(spacing: NoopMetrics.space2 + 2) {
-                    Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(tint)
-                        .frame(width: 30, height: 30)
-                        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .accessibilityHidden(true)
-                    Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
-                    Spacer(minLength: 8)
-                    status
+        if NoopVisualStyle.skin == .forge {
+            // The new design's settings group: the source's name as a small header above the card, its
+            // connection state first on the card (a long state no longer squeezes the header), the actions
+            // under it, the explanation as the footer.
+            VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                Text(title)
+                    .font(StrandFont.footnote.weight(.semibold))
+                    .textCase(.uppercase)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, NoopMetrics.space4)
+                NoopCard {
+                    VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                        status
+                        content()
+                    }
+                    .font(SettingsRowFont.value)
                 }
-                Text(subtitle).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                content()
+                Text(subtitle)
+                    .settingsCaption()
+                    .padding(.horizontal, NoopMetrics.space4)
+            }
+        } else {
+            NoopCard(padding: 18, tint: tint) {
+                VStack(alignment: .leading, spacing: NoopMetrics.cardInnerSpacing) {
+                    HStack(spacing: NoopMetrics.space2 + 2) {
+                        Image(systemName: icon)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .frame(width: 30, height: 30)
+                            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .accessibilityHidden(true)
+                        Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                        Spacer(minLength: 8)
+                        status
+                    }
+                    Text(subtitle).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    content()
+                }
             }
         }
     }

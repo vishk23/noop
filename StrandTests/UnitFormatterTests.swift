@@ -91,6 +91,45 @@ final class UnitFormatterTests: XCTestCase {
         XCTAssertEqual(UnitFormatter.massFromKilograms(74.5, system: .imperial), "164.2 lb")
     }
 
+    /// The one source of a weight sentence's number and unit: an Imperial wearer reads pounds, never "kg".
+    func testMassTextFollowsTheUnitSystem() {
+        XCTAssertEqual(UnitFormatter.massText(80, system: .metric), "80 kg")
+        XCTAssertEqual(UnitFormatter.massText(96, system: .imperial, maxDigits: 0), "212 lb")
+        XCTAssertEqual(UnitFormatter.kilograms(fromMass: UnitFormatter.massValue(80, system: .imperial),
+                                               system: .imperial), 80, accuracy: 1e-9)
+        XCTAssertEqual(UnitFormatter.massValue(80, system: .metric), 80)
+    }
+
+    /// Body circumferences read in inches under Imperial and go back to centimetres unchanged.
+    func testLengthTextFollowsTheUnitSystem() {
+        XCTAssertEqual(UnitFormatter.lengthText(84, system: .metric), "84 cm")
+        XCTAssertEqual(UnitFormatter.lengthText(83.82, system: .imperial, maxDigits: 0), "33 in")
+        XCTAssertEqual(UnitFormatter.centimeters(fromLength: UnitFormatter.lengthValue(84, system: .imperial),
+                                                 system: .imperial), 84, accuracy: 1e-9)
+    }
+
+    /// A coach weight goal is shown and typed in pounds under Imperial and stored in kilograms; other kinds
+    /// keep their own unit.
+    func testCoachWeightGoalShowsPoundsAndStoresKilograms() {
+        let defaults = UserDefaults.standard
+        let saved = defaults.string(forKey: UnitPrefs.systemKey)
+        defer { defaults.set(saved, forKey: UnitPrefs.systemKey) }
+        defaults.set(UnitSystem.imperial.rawValue, forKey: UnitPrefs.systemKey)
+        XCTAssertEqual(CoachGoal.Kind.weight.shownUnit, "lb")
+        XCTAssertEqual(CoachGoal.Kind.weight.shown(80), 80 * UnitFormatter.poundsPerKilogram, accuracy: 1e-9)
+        XCTAssertEqual(CoachGoal.Kind.weight.stored(fromShown: 176.3696), 80, accuracy: 1e-4)
+        XCTAssertEqual(CoachGoal.Kind.run.shownUnit, CoachGoal.Kind.run.unit)
+        defaults.set(UnitSystem.metric.rawValue, forKey: UnitPrefs.systemKey)
+        XCTAssertEqual(CoachGoal.Kind.weight.shownUnit, "kg")
+    }
+
+    /// The coach is told about pounds only when a pound unit is in use; a metric context stays unchanged.
+    func testCoachWeightUnitNoteOnlyForPounds() {
+        XCTAssertNil(AICoachEngine.weightUnitNote(body: .metric, training: .kilograms))
+        XCTAssertNotNil(AICoachEngine.weightUnitNote(body: .imperial, training: .kilograms))
+        XCTAssertNotNil(AICoachEngine.weightUnitNote(body: .metric, training: .pounds))
+    }
+
     // MARK: - Height formatting
 
     func testHeightFromCentimetersMetric() {

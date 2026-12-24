@@ -29,6 +29,9 @@ final class InactivityPrefs: ObservableObject {
     @Published var reNudgeMinutes: Int   { didSet { d.set(reNudgeMinutes, forKey: K.reNudge) } }
     /// Buzz strength in loops (UI 1–4).
     @Published var buzzLoops: Int        { didSet { d.set(buzzLoops, forKey: K.buzzLoops) } }
+    /// Repeat the buzz until the strap is double-tapped (`WristAlertRepeat`, default OFF), as Android's "Until
+    /// tapped" pattern for the inactivity channel.
+    @Published var buzzUntilTapped: Bool { didSet { d.set(buzzUntilTapped, forKey: K.untilTapped) } }
     /// Only nudge during the active-hours window (default ON).
     @Published var activeHoursEnabled: Bool { didSet { d.set(activeHoursEnabled, forKey: K.activeOn) } }
     /// Active-hours start, minutes since local midnight (default 09:00).
@@ -42,6 +45,7 @@ final class InactivityPrefs: ObservableObject {
         static let threshold   = "inactivity.thresholdMinutes"
         static let reNudge     = "inactivity.reNudgeMinutes"
         static let buzzLoops   = "inactivity.buzzLoops"
+        static let untilTapped = "inactivity.buzzUntilTapped"
         static let activeOn    = "inactivity.activeHoursEnabled"
         static let activeStart = "inactivity.activeStartMinutes"
         static let activeEnd   = "inactivity.activeEndMinutes"
@@ -58,6 +62,7 @@ final class InactivityPrefs: ObservableObject {
         thresholdMinutes   = d.object(forKey: K.threshold) as? Int ?? SedentaryDetector.defaultThresholdMinutes  // 45
         reNudgeMinutes     = d.object(forKey: K.reNudge) as? Int ?? SedentaryDetector.defaultReNudgeMinutes      // 30
         buzzLoops          = d.object(forKey: K.buzzLoops) as? Int ?? SedentaryDetector.defaultBuzzLoops         // 2
+        buzzUntilTapped    = d.object(forKey: K.untilTapped) as? Bool ?? false
         activeHoursEnabled = d.object(forKey: K.activeOn) as? Bool ?? true
         activeStartMinutes = d.object(forKey: K.activeStart) as? Int ?? SedentaryDetector.defaultActiveStartMin  // 09:00
         activeEndMinutes   = d.object(forKey: K.activeEnd) as? Int ?? SedentaryDetector.defaultActiveEndMin      // 17:00
@@ -81,7 +86,8 @@ final class InactivityPrefs: ObservableObject {
     /// Materialise the user knobs + the reused notification gates into the engine's `SedentaryConfig`.
     /// The detector tunables (move threshold / smoothing) keep the engine defaults.
     static func loadConfig(_ d: UserDefaults = .standard) -> SedentaryConfig {
-        SedentaryConfig(
+        let quiet = QuietHoursReader.window(d)
+        return SedentaryConfig(
             enabled: d.object(forKey: K.enabled) as? Bool ?? false,
             notificationsMasterOn: d.object(forKey: NotifK.master) as? Bool ?? false,
             thresholdMinutes: d.object(forKey: K.threshold) as? Int ?? SedentaryDetector.defaultThresholdMinutes,
@@ -90,9 +96,10 @@ final class InactivityPrefs: ObservableObject {
             activeHoursEnabled: d.object(forKey: K.activeOn) as? Bool ?? true,
             activeStartMinutes: d.object(forKey: K.activeStart) as? Int ?? SedentaryDetector.defaultActiveStartMin,
             activeEndMinutes: d.object(forKey: K.activeEnd) as? Int ?? SedentaryDetector.defaultActiveEndMin,
-            quietHoursEnabled: d.object(forKey: NotifK.quiet) as? Bool ?? false,
-            quietStartMinutes: d.object(forKey: NotifK.quietStart) as? Int ?? SedentaryDetector.defaultQuietStartMin,
-            quietEndMinutes: d.object(forKey: NotifK.quietEnd) as? Int ?? SedentaryDetector.defaultQuietEndMin,
+            // The one quiet-hours resolver (`QuietHours`): the sleep window's times unless the wearer set their own.
+            quietHoursEnabled: quiet != nil,
+            quietStartMinutes: quiet?.start ?? SedentaryDetector.defaultQuietStartMin,
+            quietEndMinutes: quiet?.end ?? SedentaryDetector.defaultQuietEndMin,
             onlyWhenWorn: d.object(forKey: NotifK.worn) as? Bool ?? true
         )
     }
@@ -100,6 +107,11 @@ final class InactivityPrefs: ObservableObject {
     /// Whether the feature toggle is on (cheap pre-check so the hook can bail before any DB read).
     static func isEnabled(_ d: UserDefaults = .standard) -> Bool {
         d.object(forKey: K.enabled) as? Bool ?? false
+    }
+
+    /// Whether the nudge repeats until the strap is double-tapped.
+    static func buzzesUntilTapped(_ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: K.untilTapped) as? Bool ?? false
     }
 
     /// Rehydrate the persisted de-dup state (the LAST_* keys) the engine feeds back into `evaluate`.

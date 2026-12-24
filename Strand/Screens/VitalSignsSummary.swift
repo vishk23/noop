@@ -35,6 +35,10 @@ struct BodyVitalReading: Identifiable {
     /// knowing it runs high for you. Pure formatted data (a number and a unit), never a sentence.
     /// Defaulted so existing call sites keep compiling unchanged.
     var secondary: String? = nil
+    /// The newest stored value, formatted with its unit, when it lies past the carry window and `value` is
+    /// therefore nil. Never a headline: a screen may name it beside its date ("Last 55 ms · 28 Nov") so an
+    /// old night is not read as today's, which is why `value` stays nil.
+    var lastKnownText: String? = nil
 
     var id: String { key }
 
@@ -74,7 +78,7 @@ struct BodyVitalReading: Identifiable {
 
     /// Which yardstick judged the value: your own baseline vs the typical adult range. String(localized:)
     /// — StatTile's caption is a plain String rendered via Text(String), which never consults the catalog.
-    private var stateText: String {
+    var stateText: String {
         // Raw SpO₂ is a device-dependent ADC, not a clinical value — never claim an in/out-of-range
         // judgment. Show a plain "uncalibrated" note when a value decoded, "No data" otherwise. (#93)
         if key == "spo2raw" {
@@ -129,6 +133,38 @@ enum BodyVitalSigns {
         return readings(sourceRows: sourceRows, temperatureUnit: temperatureUnit)
     }
 
+    /// Resolve one metric to a per-day series, taking the FIRST source (by precedence) that carries a value
+    /// for each day: imported wins over computed wins over Apple, per `vitalPrecedence`. The tiles and the page
+    /// a vital's tile opens both read this, so the two cannot name different figures for one day.
+    fileprivate static func precedencePoints(key: String, sourceRows: [SourcedDailyMetric],
+                                             _ value: (DailyMetric) -> Double?) -> [VitalPoint] {
+        let allowedSources = DailyMetricSource.vitalPrecedence(for: key)
+        var byDay: [String: VitalPoint] = [:]
+        for source in allowedSources {
+            for row in sourceRows where row.source == source {
+                guard let v = value(row.metric), byDay[row.metric.day] == nil else { continue }
+                byDay[row.metric.day] = VitalPoint(day: row.metric.day, value: v, source: row.source)
+            }
+        }
+        return byDay.values.sorted { $0.day < $1.day }
+    }
+
+    /// The daily series a vital's tile resolves, for the page the tile opens, keyed by the catalogue's metric key
+    /// (`hrv`, `rhr`, `resp_rate`, `spo2`). `fromAppleHealth` marks a day the strap had no value for. Nil for any
+    /// other key.
+    static func tileSeries(metricKey: String, sourceRows: [SourcedDailyMetric])
+        -> [(day: String, value: Double, fromAppleHealth: Bool)]? {
+        let pts: [VitalPoint]
+        switch metricKey {
+        case "hrv": pts = precedencePoints(key: "hrv", sourceRows: sourceRows, \.avgHrv)
+        case "rhr": pts = precedencePoints(key: "rhr", sourceRows: sourceRows) { $0.restingHr.map(Double.init) }
+        case "resp_rate": pts = precedencePoints(key: "resp", sourceRows: sourceRows, \.respRateBpm)
+        case "spo2": pts = precedencePoints(key: "spo2", sourceRows: sourceRows, \.spo2Pct)
+        default: return nil
+        }
+        return pts.map { (day: $0.day, value: $0.value, fromAppleHealth: $0.source == .appleHealth) }
+    }
+
     static func readings(sourceRows: [SourcedDailyMetric],
                          temperatureUnit: TemperatureUnit,
                          now: Date = Date(),
@@ -139,18 +175,8 @@ enum BodyVitalSigns {
                          skinTempPreferred: SkinTempDisplay.Kind = .absolute) -> [BodyVitalReading] {
         let logicalDay = logicalDayKey(now)
 
-        // Resolve one metric to a per-day series, taking the FIRST source (by precedence) that carries
-        // a value for each day — imported wins over computed wins over Apple, per `vitalPrecedence`.
         func points(key: String, _ value: (DailyMetric) -> Double?) -> [VitalPoint] {
-            let allowedSources = DailyMetricSource.vitalPrecedence(for: key)
-            var byDay: [String: VitalPoint] = [:]
-            for source in allowedSources {
-                for row in sourceRows where row.source == source {
-                    guard let v = value(row.metric), byDay[row.metric.day] == nil else { continue }
-                    byDay[row.metric.day] = VitalPoint(day: row.metric.day, value: v, source: row.source)
-                }
-            }
-            return byDay.values.sorted { $0.day < $1.day }
+            precedencePoints(key: key, sourceRows: sourceRows, value)
         }
 
         // Prefer the logical day's value; otherwise the most recent day that has one — so a vital still
@@ -203,7 +229,7 @@ enum BodyVitalSigns {
 
         let respRow = latest(respPoints)
         // #103/queue-11a: fall back to the spo2_candidate mean when no calibrated spo2Pct exists. The
-        // candidate is labelled "strap estimate (unverified)" in the tile caption so it is never read as
+        // candidate is labelled "from the strap" in the tile caption so it is never read as
         // a calibrated blood-oxygen percentage.
         let spo2Row = latest(spo2Points) ?? latest(spo2CandidatePoints)
         let spo2IsCandidate = spo2Row != nil && latest(spo2Points) == nil
@@ -284,25 +310,25 @@ enum BodyVitalSigns {
             ? String(localized: "Skin Temp")
             : String(localized: "Skin Temp Δ")
         let skinFormat: (Double) -> String = { c in
-            SkinTempDisplay.numberString(c, kind: skinKind, fahrenheit: fahrenheit, decimals: 1)
+            VitalNumber.localized(SkinTempDisplay.numberString(c, kind: skinKind, fahrenheit: fahrenheit, decimals: 1))
         }
         // #1636: the deviation for THE DISPLAYED NIGHT — not the freshest one anywhere. A calibrating
         // night carries an absolute and no deviation, and reaching for the latest deviation there would
         // print a previous night's number under tonight's temperature.
         let skinSecondary: String? = skinAbsRow == nil ? nil
             : skinPoints.last(where: { $0.day == skinRow?.day }).map { dev in
-                let n = SkinTempDisplay.numberString(dev.value, kind: .deviation,
-                                                     fahrenheit: fahrenheit, decimals: 1)
+                let n = VitalNumber.localized(SkinTempDisplay.numberString(dev.value, kind: .deviation,
+                                                     fahrenheit: fahrenheit, decimals: 1))
                 return "\(n) \(SkinTempDisplay.unitSymbol(kind: .deviation, fahrenheit: fahrenheit))"
             }
 
-        return [
+        let rows: [BodyVitalReading] = [
             BodyVitalReading(
                 key: "resp",
                 label: String(localized: "Resp Rate"),
-                unit: "rpm",
+                unit: "/min",
                 value: respRow?.value,
-                format: { String(format: "%.1f", $0) },
+                format: { VitalNumber.localized(String(format: "%.1f", $0)) },
                 banding: VitalBands.band(
                     value: respRow?.value,
                     history: history(before: respRow?.day, respPoints),
@@ -345,7 +371,7 @@ enum BodyVitalSigns {
                 // where Android resolves the selected day — so the ROW differs across platforms by design
                 // and the parity contract is the relationship between the two tiles, not the row.
                 missingCaption: spo2IsCandidate
-                    ? String(localized: "strap estimate (unverified)")
+                    ? PuffinExperiment.spo2CandidateCaption
                     : (PuffinExperiment.spo2CandidateDisplayEnabled && spo2Row == nil
                        ? String(localized: "toggle ON · no estimate yet")
                        : (spo2rawRow != nil
@@ -433,6 +459,17 @@ enum BodyVitalSigns {
                 secondary: skinSecondary
             ),
         ]
+        // A vital whose newest night lies past the carry window keeps that night's figure aside, so a screen can
+        // name it with its date instead of showing a bare dash. Skin temperature is left out: its stored series
+        // is the deviation, which is not the figure its tile leads with.
+        let storedByKey: [String: [VitalPoint]] = ["resp": respPoints, "spo2": spo2Points, "rhr": rhrPoints,
+                                                   "hrv": hrvPoints]
+        return rows.map { row in
+            guard row.value == nil, let last = storedByKey[row.key]?.last else { return row }
+            var row = row
+            row.lastKnownText = "\(row.format(last.value)) \(row.unit)"
+            return row
+        }
     }
 
     /// The newest day any resolved reading was sourced from — drives the section's "Latest" trailing label.
@@ -491,10 +528,11 @@ enum BodyVitalSigns {
         return f
     }()
 
+    /// UTC, the zone `dayParser` reads the key in: midnight UTC is still the day before in every zone west of it.
     static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "d MMM"
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.setLocalizedDateFormatFromTemplate("dMMM")
         return f
     }()
 }
@@ -516,5 +554,15 @@ private extension DailyMetricSource {
         default:
             return [.whoopImport, .noopComputed, .appleHealth, .localCache]
         }
+    }
+}
+
+/// A vital's figure in the reader's decimal style. The shared formatters print a fixed "34.3" so stored and
+/// logged values stay comparable; a screen shows "34,3" where the language writes a comma, as every other
+/// figure beside it does.
+enum VitalNumber {
+    static func localized(_ figure: String, locale: Locale = AppLanguage.activeLocale) -> String {
+        let separator = locale.decimalSeparator ?? "."
+        return separator == "." ? figure : figure.replacingOccurrences(of: ".", with: separator)
     }
 }

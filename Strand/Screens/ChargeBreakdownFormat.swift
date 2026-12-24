@@ -1,6 +1,7 @@
 import SwiftUI
 import StrandDesign
 import StrandAnalytics
+import WhoopStore
 
 // MARK: - Charge breakdown presentation (pure, testable)
 //
@@ -16,6 +17,26 @@ import StrandAnalytics
 // supporting term reads green and a limiting term reads red, matching the Charge colour world.
 
 enum ChargeBreakdownFormat {
+
+    // MARK: - Charge-driver composition (shared by classic Today + Heute redesign)
+
+    /// The ordered "What shaped it" Charge drivers for a displayed Charge row, PLUS the confidence tier,
+    /// composed from the SAME folded HRV/RHR/resp baselines the engine scored with. Extracted verbatim from
+    /// `TodayView.chargeBreakdown()` so classic Today and the Heute redesign share ONE composition and can't
+    /// drift (the P5 shared-selector principle — see docs/fork/decisions.md). PURE: it folds the passed `days`
+    /// history and surfaces `RecoveryScorer.chargeDrivers` + `ScoreConfidence.charge` verbatim; it never
+    /// recomputes a score or reads a store. `row` is the row the ring shows (today's own or the carried
+    /// last-scored day); `restScore` is the merged Rest composite (0…100) the Rest ring reads, so the
+    /// sleep-quality term stays consistent. Returns nil for a calibrating / cold-start night (no HRV or RHR,
+    /// or no usable HRV baseline), so the caller gates through to the calibration copy instead.
+    static func compute(row: DailyMetric?, baselines: ChargeBaselines.Resolved?, restScore: Double?)
+        -> (drivers: [ChargeDriver], confidence: ScoreConfidence)? {
+        // The baselines the Charge headline was scored against (`Repository.chargeBaselines`, #2525): the
+        // breakdown used to fold the whole visible history itself, every imported night included, and
+        // could show one baseline in its rows while the headline scored against another.
+        guard let row, let baselines else { return nil }
+        return ChargeBreakdownWiring.breakdown(baselines: baselines, row: row, sleepPerfPercent: restScore)
+    }
 
     // MARK: - Signed point-delta chip (A1)
 
@@ -163,12 +184,42 @@ enum ChargeBreakdownFormat {
 
     // MARK: - Relative skin-temp label (A5)
 
-    /// The relative skin-temp read-out, e.g. "+0.3 C vs your normal" / "-0.4 C vs your normal".
+    /// A signed skin-temperature deviation in the reader's unit, e.g. "+0.3 °C" / "-0.7 °F". A difference
+    /// converts to °F by 9/5 with no +32 offset (`UnitFormatter.celsiusDeltaToFahrenheit`), from the unrounded
+    /// figure. Pure.
+    ///
+    /// Rounded once, explicitly, half away from zero (the shared Swift/Kotlin display rule, as
+    /// `RecoveryScorer.displayRounded` applies to breathing), because Foundation's locale formatter rounds a
+    /// tie the other way from Java's (0.25 printed "+0.2" here and "+0.3" on Android). Anything that rounds
+    /// to zero prints "+0.0", as Kotlin's `displayRounded` (which never yields a negative zero) does; that
+    /// formatter prints "-+0.0" for a negative zero, and a hand-built "+" printed "+-0.0".
+    static func skinTempDeviationFigure(_ deviationC: Double, unit: TemperatureUnit) -> String {
+        let raw = unit == .fahrenheit ? UnitFormatter.celsiusDeltaToFahrenheit(deviationC) : deviationC
+        let shown = (raw * 10).rounded(.toNearestOrAwayFromZero) / 10
+        let number = shown == 0
+            ? "+0.0"
+            : String(format: "%+.1f", locale: Locale(identifier: "en_US_POSIX"), shown)
+        return number + " " + UnitFormatter.temperatureUnit(unit)
+    }
+
+    /// The relative skin-temp read-out, e.g. "+0.3 °C vs your normal" / "-0.7 °F vs your normal".
     /// Built from the engine's signed deviation; one decimal, explicit sign, never a fake absolute.
     /// Pure + unit-tested.
-    static func skinTempDeviationLabel(_ rel: SkinTempRelative) -> String {
-        let sign = rel.deviationC >= 0 ? "+" : ""
-        return String(localized: "\(sign)\(String(format: "%.1f", rel.deviationC)) C vs your normal")
+    static func skinTempDeviationLabel(_ rel: SkinTempRelative, unit: TemperatureUnit = .celsius) -> String {
+        let figure = skinTempDeviationFigure(rel.deviationC, unit: unit)
+        return String(localized: "\(figure) vs your normal")
+    }
+
+    /// The driver as the breakdown shows it: the skin-temperature row's figure in the reader's unit, from the
+    /// night's raw deviation. The engine's text ("+0.4 C vs baseline") is Celsius-only by contract (pinned
+    /// byte-for-byte with Kotlin), so a Fahrenheit reader saw Celsius. Every other driver passes through
+    /// unchanged, and so does this one when the raw deviation is not supplied. Pure.
+    static func displayDriver(_ driver: ChargeDriver, skinTempDevC: Double?, unit: TemperatureUnit) -> ChargeDriver {
+        guard driver.label == "Skin temperature", let dev = skinTempDevC else { return driver }
+        let figure = skinTempDeviationFigure(dev, unit: unit)
+        return ChargeDriver(label: driver.label, deltaPoints: driver.deltaPoints,
+                            valueText: String(localized: "\(figure) vs baseline"),
+                            baselineText: driver.baselineText, verdict: driver.verdict)
     }
 
     /// The plain-English tier word for the relative skin-temp marker. Pure.
@@ -202,47 +253,6 @@ enum ChargeBreakdownFormat {
     /// VoiceOver plain string (title + detail).
     static var chargeDeepWindowGapAccessibility: String {
         "\(chargeDeepWindowGapTitle). \(chargeDeepWindowGapDetail)"
-    }
-
-    // MARK: - Legacy WHOOP 5 R-R units gap (#1505)
-
-    /// The short title for a night the WHOOP 5 unit policy has to leave unscored.
-    static let chargeLegacyRRGapTitle = String(localized: "Earlier beats cannot be scored")
-
-    /// The explanatory detail. It names the cause and stops there, deliberately: the beats are already
-    /// on the phone and the strap has long since trimmed that night from its own flash, so there is no
-    /// honest "do this and it comes back" step to offer. What it CAN promise is that the night is not
-    /// lost from history and that the problem does not continue, and it says both.
-    static let chargeLegacyRRGapDetail = String(localized: "This night was recorded before NOOP labelled which WHOOP 5 transport each heartbeat came from, so its intervals mix two different units with nothing stored to tell them apart. The night stays in your history, and nights recorded from now on score normally.")
-
-    /// VoiceOver plain string (title + detail).
-    static var chargeLegacyRRGapAccessibility: String {
-        "\(chargeLegacyRRGapTitle). \(chargeLegacyRRGapDetail)"
-    }
-}
-
-/// The same legacy R-R explanation on classic and Liquid Today.
-struct ChargeLegacyRRGapNote: View {
-    var body: some View {
-        NoopCard(padding: 14, tint: StrandPalette.chargeColor) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(StrandPalette.chargeColor)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(ChargeBreakdownFormat.chargeLegacyRRGapTitle)
-                        .font(StrandFont.headline)
-                        .foregroundStyle(StrandPalette.textPrimary)
-                    Text(ChargeBreakdownFormat.chargeLegacyRRGapDetail)
-                        .font(StrandFont.subhead)
-                        .foregroundStyle(StrandPalette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(ChargeBreakdownFormat.chargeLegacyRRGapAccessibility)
     }
 }
 
@@ -299,6 +309,25 @@ struct ChargeBreakdownSection: View {
     let confidence: ScoreConfidence
     var skinTempRel: SkinTempRelative? = nil
 
+    /// The label `RecoveryScorer.chargeDrivers` gives its skin-temperature row, pinned against the scorer's
+    /// own output by `ChargeBreakdownSkinTempOnceTests`.
+    static let skinTempDriverLabel = "Skin temperature"
+
+    /// Whether the separate relative skin-temperature row adds anything. `RecoveryScorer.chargeDrivers`
+    /// lists a skin-temperature driver for every night that carries a deviation, read from the same
+    /// `skinTempDevC` the callers pass as `skinTempRel`, so drawing `SkinTempDeviationRow` as well printed one
+    /// reading twice ("two readouts of one fact", AGENTS.md). Android's sheet draws the driver row only.
+    static func showsSeparateSkinTempRow(drivers: [ChargeDriver]) -> Bool {
+        !drivers.contains { $0.label == skinTempDriverLabel }
+    }
+
+    // The reader's temperature unit, resolved the way every other temperature read-out resolves it.
+    @AppStorage(UnitPrefs.systemKey) private var unitSystemRaw = UnitSystem.metric.rawValue
+    @AppStorage(UnitPrefs.temperatureKey) private var temperatureRaw = ""
+    private var temperatureUnit: TemperatureUnit {
+        UnitPrefs.resolveTemperature(system: UnitSystem(rawValue: unitSystemRaw) ?? .metric, override: temperatureRaw)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.cardInnerSpacing) {
             Divider().overlay(StrandPalette.hairline)
@@ -309,14 +338,18 @@ struct ChargeBreakdownSection: View {
             }
             VStack(spacing: NoopMetrics.rowSpacing) {
                 let maxMag = drivers.map { abs($0.deltaPoints) }.max() ?? 1
+                // Every caller builds `skinTempRel` from the same row's deviation the drivers were scored on.
                 ForEach(Array(drivers.enumerated()), id: \.offset) { _, driver in
-                    ChargeDriverRow(driver: driver, maxMagnitude: maxMag)
+                    ChargeDriverRow(driver: ChargeBreakdownFormat.displayDriver(
+                                        driver, skinTempDevC: skinTempRel?.deviationC, unit: temperatureUnit),
+                                    maxMagnitude: maxMag)
                 }
             }
             // A5 , the night's relative skin-temp marker, tagged REL., shown as a deviation from the
-            // personal normal rather than a fake clinical absolute. Only when the night carries one.
-            if let rel = skinTempRel {
-                SkinTempDeviationRow(rel: rel)
+            // personal normal rather than a fake clinical absolute. Only when the night carries one AND no
+            // driver row above already reports it.
+            if let rel = skinTempRel, Self.showsSeparateSkinTempRow(drivers: drivers) {
+                SkinTempDeviationRow(rel: rel, unit: temperatureUnit)
                     .padding(.top, NoopMetrics.space1)
             }
         }
@@ -377,13 +410,14 @@ struct ChargeDriverRow: View {
     }
 }
 
-/// A5 , the relative skin-temp deviation row: "Skin temperature · +0.3 C vs your normal" with a REL.
+/// A5 , the relative skin-temp deviation row: "Skin temperature · +0.3 °C vs your normal" with a REL.
 /// tag pill (the relative tier is reliable presentation, never a clinical absolute). Tinted amber to
 /// match the skin-temp accent used in the Charge model explainer.
 struct SkinTempDeviationRow: View {
     let rel: SkinTempRelative
+    var unit: TemperatureUnit = .celsius
 
-    private var deviationText: String { ChargeBreakdownFormat.skinTempDeviationLabel(rel) }
+    private var deviationText: String { ChargeBreakdownFormat.skinTempDeviationLabel(rel, unit: unit) }
     private var tierWord: String { ChargeBreakdownFormat.skinTempTierWord(rel.tier) }
 
     var body: some View {

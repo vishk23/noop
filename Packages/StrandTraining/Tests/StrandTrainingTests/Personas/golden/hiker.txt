@@ -1,0 +1,225 @@
+# Persona hiker
+engine 4
+Hikes and wants the legs for it: four days, a long Sunday, a gym.
+
+## primaryFirst: 147 min a week, 12 weeks
+phases base×6 build×6
+coverage hiking 0.50, health 0.80
+gives up hiking, health
+week 1: 147 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 35' Easy hike | steady s(2100)
+  6 hiking easy 45' key Long hike | steady s(2700)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 2: 154 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 38' Easy hike | steady s(2280)
+  6 hiking easy 49' key Long hike | steady s(2932)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 3: 119 min
+  2 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 28' Easy hike | steady s(1680)
+  6 hiking easy 36' key Long hike | steady s(2160)
+  7 strength hard 22' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 4: 161 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 41' Easy hike | steady s(2476)
+  6 hiking easy 53' key Long hike | steady s(3184)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 5: 170 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 45' Easy hike | steady s(2689)
+  6 hiking easy 58' key Long hike | steady s(3457)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 6: 119 min
+  2 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 28' Easy hike | steady s(1680)
+  6 hiking easy 36' key Long hike | steady s(2160)
+  7 strength hard 22' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 7: 172 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 45' Easy hike | steady s(2700)
+  6 hiking easy 60' key Long hike | steady s(3600)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 8: 172 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 45' Easy hike | steady s(2700)
+  6 hiking easy 60' key Long hike | steady s(3600)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 9: 139 min
+  2 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 36' Easy hike | steady s(2160)
+  6 hiking easy 48' key Long hike | steady s(2880)
+  7 strength hard 22' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 10: 172 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 45' Easy hike | steady s(2700)
+  6 hiking easy 60' key Long hike | steady s(3600)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 11: 172 min
+  2 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 45' Easy hike | steady s(2700)
+  6 hiking easy 60' key Long hike | steady s(3600)
+  7 strength hard 28' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+week 12: 139 min
+  2 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  2 mobility recovery 9' Mobility | 6 drills
+  4 hiking easy 36' Easy hike | steady s(2160)
+  6 hiking easy 48' key Long hike | steady s(2880)
+  7 strength hard 22' Full body B | noop:deadlift 2×6-8@3, noop:overhead-press 2×6-8@3, exdb:2133 1×40s@3, exdb:0431 1×8-12@3, exdb:0017 2×6-8@3
+content d6ee6d780952a13a
+
+## balanced: 158 min a week, 12 weeks
+phases base×6 build×6
+coverage hiking 0.42, health 0.68
+gives up hiking, health
+week 1: 158 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 37' Easy hike | steady s(2220)
+  7 hiking easy 37' Easy hike | steady s(2220)
+week 2: 166 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 41' Easy hike | steady s(2442)
+  7 hiking easy 41' Easy hike | steady s(2442)
+week 3: 129 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 30' Easy hike | steady s(1776)
+  7 hiking easy 30' Easy hike | steady s(1776)
+week 4: 174 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 45' Easy hike | steady s(2686)
+  7 hiking easy 45' Easy hike | steady s(2686)
+week 5: 182 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 49' Easy hike | steady s(2955)
+  7 hiking easy 49' Easy hike | steady s(2955)
+week 6: 129 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 30' Easy hike | steady s(1776)
+  7 hiking easy 30' Easy hike | steady s(1776)
+week 7: 182 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 45' Easy hike | steady s(2700)
+  7 hiking easy 53' Easy hike | steady s(3180)
+week 8: 190 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 49' Easy hike | steady s(2916)
+  7 hiking easy 57' Easy hike | steady s(3434)
+week 9: 147 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 36' Easy hike | steady s(2160)
+  7 hiking easy 42' Easy hike | steady s(2544)
+week 10: 198 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 52' Easy hike | steady s(3149)
+  7 hiking easy 62' Easy hike | steady s(3709)
+week 11: 208 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 30' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 57' Easy hike | steady s(3401)
+  7 hiking easy 67' Easy hike | steady s(4006)
+week 12: 147 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 24' Full body A | noop:back-squat 2×6-8@3, noop:barbell-bench-press 2×6-8@3, exdb:0431 2×8-12@3, exdb:1410 1×8-12@3, exdb:0027 2×6-8@3
+  4 mobility recovery 9' Mobility | 6 drills
+  6 hiking easy 36' Easy hike | steady s(2160)
+  7 hiking easy 42' Easy hike | steady s(2544)
+content 57dfa7bf4103e686
+
+## minimal: 143 min a week, 12 weeks
+phases base×6 build×6
+coverage hiking 0.25, health 0.68
+gives up hiking, health
+week 1: 143 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 37' Easy hike | steady s(2220)
+  7 hiking easy 37' Easy hike | steady s(2220)
+week 2: 151 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 41' Easy hike | steady s(2442)
+  7 hiking easy 41' Easy hike | steady s(2442)
+week 3: 115 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 19' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 30' Easy hike | steady s(1776)
+  7 hiking easy 30' Easy hike | steady s(1776)
+week 4: 159 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 45' Easy hike | steady s(2686)
+  7 hiking easy 45' Easy hike | steady s(2686)
+week 5: 167 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 49' Easy hike | steady s(2955)
+  7 hiking easy 49' Easy hike | steady s(2955)
+week 6: 115 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 19' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 30' Easy hike | steady s(1776)
+  7 hiking easy 30' Easy hike | steady s(1776)
+week 7: 167 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 45' Easy hike | steady s(2700)
+  7 hiking easy 53' Easy hike | steady s(3180)
+week 8: 175 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 49' Easy hike | steady s(2916)
+  7 hiking easy 57' Easy hike | steady s(3434)
+week 9: 133 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 19' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 36' Easy hike | steady s(2160)
+  7 hiking easy 42' Easy hike | steady s(2544)
+week 10: 183 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 52' Easy hike | steady s(3149)
+  7 hiking easy 62' Easy hike | steady s(3709)
+week 11: 193 min
+  2 hiking easy 45' key Long hike | steady s(2700)
+  4 strength hard 24' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 57' Easy hike | steady s(3401)
+  7 hiking easy 67' Easy hike | steady s(4006)
+week 12: 133 min
+  2 hiking easy 36' key Long hike | steady s(2160)
+  4 strength hard 19' Full body A | noop:back-squat 1×6-8@3, noop:barbell-bench-press 1×6-8@3, exdb:0431 2×8-12@3, exdb:1410 2×8-12@3, exdb:0027 1×6-8@3
+  6 hiking easy 36' Easy hike | steady s(2160)
+  7 hiking easy 42' Easy hike | steady s(2544)
+content 42f7e59367b0c4e2

@@ -9,6 +9,90 @@ final class StrainScorerTests: XCTestCase {
         (0..<n).map { HRSample(ts: start + $0, bpm: bpm) }
     }
 
+    // MARK: - Training Load cardio lane (Banister, P4)
+
+    /// An hour at ΔHRR 0.5 (125 bpm, resting 60, maximum 190), male coefficient. Worked independently:
+    /// 60 × 0.5 × 0.64 × e^(1.92 × 0.5) = 50.1446 TRIMP.
+    func testBanisterLaneMatchesTheWorkedValue() throws {
+        let load = try XCTUnwrap(StrainScorer.banisterTrainingLoad(hr(125, 3_600), maxHR: 190, restingHR: 60,
+                                                                   sex: "male"))
+        XCTAssertEqual(load.trimp, 50.1446, accuracy: 0.001)
+        XCTAssertEqual(load.sampleCount, 3_600)
+    }
+
+    /// A recording gap contributes nothing: two ten-minute islands an hour apart price 1,199 covered
+    /// seconds at ΔHRR 90/130, 33.4522 TRIMP — never the hour between them.
+    func testBanisterLaneDoesNotPriceARecordingGap() throws {
+        let load = try XCTUnwrap(StrainScorer.banisterTrainingLoad(hr(150, 600) + hr(150, 600, start: 4_200),
+                                                                   maxHR: 190, restingHR: 60, sex: "male"))
+        XCTAssertEqual(load.trimp, 33.4522, accuracy: 0.001)
+    }
+
+    /// Q13: the men's pair for "male", the women's for "female", the neutral pair for anyone else —
+    /// including an unset or nonbinary profile.
+    ///
+    /// REPINNED with the published women's multiplier (upstream #2835): at ΔHRR 0.69 the larger multiplier
+    /// more than offsets the smaller exponent (0.86·e^1.156 = 2.73 against 0.64·e^1.329 = 2.42), so the
+    /// order is now women, neutral, men. With one shared 0.64 it was the reverse, decided by the exponent alone.
+    func testBanisterCoefficientFollowsTheProfile() {
+        XCTAssertEqual(StrainScorer.banisterCoefficients(sex: "male").b, 1.92)
+        XCTAssertEqual(StrainScorer.banisterCoefficients(sex: " Female ").b, 1.67)
+        XCTAssertEqual(StrainScorer.banisterCoefficients(sex: "nonbinary").b, 1.795)
+        XCTAssertEqual(StrainScorer.banisterCoefficients(sex: "").b, 1.795)
+        let male = StrainScorer.banisterTrainingLoad(hr(150, 1_800), maxHR: 190, restingHR: 60, sex: "male")!.trimp
+        let neutral = StrainScorer.banisterTrainingLoad(hr(150, 1_800), maxHR: 190, restingHR: 60, sex: "nonbinary")!.trimp
+        let female = StrainScorer.banisterTrainingLoad(hr(150, 1_800), maxHR: 190, restingHR: 60, sex: "female")!.trimp
+        XCTAssertGreaterThan(female, neutral)
+        XCTAssertGreaterThan(neutral, male)
+    }
+
+    /// An hour at ΔHRR 0.5 (125 bpm, resting 60, maximum 190) with each published pair, worked
+    /// independently: women 60 × 0.5 × 0.86 × e^(1.67 × 0.5) = 59.4642 TRIMP (44.2524 with the men's 0.64
+    /// beside her exponent, the old lane), men 50.1446 as before, neutral 60 × 0.5 × 0.75 × e^(1.795 × 0.5)
+    /// = 55.2029.
+    func testBanisterLanePricesEachSexWithItsPublishedPair() throws {
+        let trimp = { (sex: String) in
+            try XCTUnwrap(StrainScorer.banisterTrainingLoad(self.hr(125, 3_600), maxHR: 190, restingHR: 60,
+                                                            sex: sex)).trimp
+        }
+        XCTAssertEqual(try trimp("female"), 59.4642, accuracy: 0.001)
+        XCTAssertEqual(try trimp("male"), 50.1446, accuracy: 0.001)
+        XCTAssertEqual(try trimp("nonbinary"), 55.2029, accuracy: 0.001)
+        let average = try XCTUnwrap(StrainScorer.banisterAverageTRIMP(minutes: 60, averageHR: 125, maxHR: 190,
+                                                                      restingHR: 60, sex: "female"))
+        XCTAssertEqual(average, 59.4642, accuracy: 0.001, "the average estimate reads the same pair")
+    }
+
+    /// The reason for the switch (B8): Edwards moved a whole weight step when one beat crossed a zone
+    /// edge. Banister follows the input continuously — it recovers each of several injected intensities
+    /// in order, and one beat moves the result by a few percent at most.
+    func testBanisterLaneTracksIntensityContinuously() throws {
+        let values = try [100, 120, 139, 140, 160, 180].map {
+            try XCTUnwrap(StrainScorer.banisterTrainingLoad(hr($0, 1_800), maxHR: 190, restingHR: 60, sex: "male")).trimp
+        }
+        XCTAssertEqual(values, values.sorted(), "more intensity is never less load")
+        XCTAssertLessThan(values[3] / values[2], 1.05, "one beat is not a weight step")
+    }
+
+    /// Below the resting rate there is no work; a profile whose resting rate reaches its maximum cannot price.
+    func testBanisterLaneGuards() {
+        XCTAssertEqual(StrainScorer.banisterTrainingLoad(hr(55, 3_600), maxHR: 190, restingHR: 60, sex: "male")?.trimp, 0)
+        XCTAssertNil(StrainScorer.banisterTrainingLoad(hr(150, 3_600), maxHR: 60, restingHR: 60, sex: "male"))
+        XCTAssertNil(StrainScorer.banisterTrainingLoad(hr(150, 5), maxHR: 190, restingHR: 60, sex: "male"),
+                     "five readings are not a session")
+    }
+
+    /// For a constant trace the average-heart-rate estimate equals the measured result; it is the same
+    /// formula applied to one number.
+    func testAverageHeartRateEstimateMatchesAConstantTrace() throws {
+        let trace = try XCTUnwrap(StrainScorer.banisterTrainingLoad(hr(125, 3_600), maxHR: 190, restingHR: 60,
+                                                                    sex: "female")).trimp
+        let estimate = try XCTUnwrap(StrainScorer.banisterAverageTRIMP(minutes: 60, averageHR: 125, maxHR: 190,
+                                                                       restingHR: 60, sex: "female"))
+        XCTAssertEqual(estimate, trace, accuracy: 1e-6)
+        XCTAssertNil(StrainScorer.banisterAverageTRIMP(minutes: 0, averageHR: 125, maxHR: 190, restingHR: 60, sex: "male"))
+    }
+
     func testTanakaAndDefaultMax() {
         XCTAssertEqual(StrainScorer.tanakaHRmax(age: 30), 187.0, accuracy: 1e-9)
         XCTAssertEqual(StrainScorer.defaultMaxHR(age: 30), 190)
@@ -49,11 +133,12 @@ final class StrainScorerTests: XCTestCase {
         XCTAssertEqual(StrainScorer.trimpToStrain(100), 51.96, accuracy: 1e-2)
     }
 
-    func testStrainGoldenEdwardsZone5() {
-        // 600 z5 samples at 1 Hz, resting 60, max 190. TRIMP = 600*5*(1/60)=50.
-        // Effort = 100*ln(51)/ln(7201) = 44.27 (was 9.3 on the 0–21 axis).
+    func testStrainGoldenZone5() {
+        // 600 samples at 1 Hz at 185 bpm, resting 60, max 190: x = 125 / 130 = 96.15 % HRR.
+        // Load = 10 min × e^(0.5646 × 4.115) ≈ 102.1; b = 5.4591 × ln(1 + 102.1 / 12.2245) ≈ 12.20;
+        // 21 × b / (b^8 + 21^8)^(1/8) ≈ 12.18 on 0–21, so Effort ≈ 58.03 (Edwards gave 44.27).
         let s = StrainScorer.strain(hr(185, 600), maxHR: 190, restingHR: 60)
-        XCTAssertEqual(s!, 44.27, accuracy: 1e-2)
+        XCTAssertEqual(s!, 58.03, accuracy: 1e-2)
     }
 
     /// #137 (partial-day sanity, PR #236 review): an imported ride is a short HR ISLAND — a 1–2 h
@@ -104,12 +189,6 @@ final class StrainScorerTests: XCTestCase {
         let z3 = StrainScorer.strain(hr(155, 600), maxHR: 190, restingHR: 60)!  // ~73% HRR → w3
         let z5 = StrainScorer.strain(hr(185, 600), maxHR: 190, restingHR: 60)!  // ~96% HRR → w5
         XCTAssertGreaterThan(z5, z3)
-    }
-
-    func testStrainBanisterAlsoBounded() {
-        let s = StrainScorer.strain(hr(185, 600), maxHR: 190, restingHR: 60, method: .banister)!
-        XCTAssertGreaterThan(s, 0)
-        XCTAssertLessThanOrEqual(s, 100.0)
     }
 
     // MARK: - #482/#480 sparse-strap acceptance + honest-zero (regression guards)

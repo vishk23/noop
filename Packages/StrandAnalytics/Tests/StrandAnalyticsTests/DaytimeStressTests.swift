@@ -21,6 +21,18 @@ final class DaytimeStressTests: XCTestCase {
             plain.hours.count)
     }
 
+    /// A broken gravity record (NaN or infinite axis, CRC-valid) must not crash the Stress screen: the cache key
+    /// converted each axis with `Int(_:)`, which traps on a non-finite value.
+    func testANonFiniteGravityAxisDoesNotCrash() {
+        let (hr, rr) = wornMorning()
+        let gravity = [GravitySample(ts: 7 * 3_600, x: .nan, y: 0, z: 1),
+                       GravitySample(ts: 7 * 3_600 + 1, x: 0, y: .infinity, z: 1),
+                       GravitySample(ts: 7 * 3_600 + 2, x: 0, y: 0, z: 1e300)]
+        let res = DaytimeStress.analyze(hr: hr, rr: rr, gravity: gravity)
+        XCTAssertFalse(res.hours.isEmpty)
+        XCTAssertNotEqual(DaytimeStress.gravityQuant(.nan), DaytimeStress.gravityQuant(0))
+    }
+
     // MARK: - the half-step display timeline
 
     /// A plain worn morning: several waking hours of steady HR with a little R-R jitter.
@@ -98,14 +110,15 @@ final class DaytimeStressTests: XCTestCase {
             points.map { "\($0.startTs):" + ($0.level.map { String(format: "%.6f", $0) } ?? "nil") }
                 .joined(separator: " ")
         }
+        // Floor = P10 of 60/64/68/72/76 = 61.6 bpm; each hour is its excess through `level(excessBPM:)`.
         XCTAssertEqual(render(res.hours),
-                       "25200:0.990715 28800:1.500000 32400:2.009285 36000:2.413289 39600:2.678875")
+                       "25200:0.500557 28800:0.775613 32400:1.133281 36000:1.541578 39600:1.943802")
         XCTAssertEqual(render(res.timeline),
-                       "23400:0.990715 25200:0.990715 27000:1.500000 28800:1.500000 30600:2.009285 "
-                       + "32400:2.009285 34200:2.413289 36000:2.413289 37800:2.678875 39600:2.678875")
-        XCTAssertEqual(res.highStressMinutes, 180)
-        XCTAssertTrue(res.sustainedHigh)
-        XCTAssertEqual(res.sustainedRun, 3)
+                       "23400:0.500557 25200:0.500557 27000:0.775613 28800:0.775613 30600:1.133281 "
+                       + "32400:1.133281 34200:1.541578 36000:1.541578 37800:1.943802 39600:1.943802")
+        XCTAssertEqual(res.highStressMinutes, 0)
+        XCTAssertFalse(res.sustainedHigh)
+        XCTAssertEqual(res.sustainedRun, 0)
         XCTAssertEqual(res.peak?.startTs, 39600)
     }
 
@@ -167,8 +180,8 @@ final class DaytimeStressTests: XCTestCase {
         for h in 8...16 { hr += hourHR(h, bpm: 64) }
         let r = DaytimeStress.analyze(hr: hr, rr: [])
         XCTAssertFalse(r.sustainedHigh)
-        // A flat day sits around the baseline (≈1.5), not pinned high.
-        if let mean = r.dayMean { XCTAssertLessThan(mean, DaytimeStress.highBandFloor) }
+        // A flat day sits at its own calm floor: calm, not pinned high.
+        if let mean = r.dayMean { XCTAssertLessThan(mean, DaytimeStress.calmBandCeiling) }
     }
 
     func testSleepHoursInTheWindowDoNotShiftTheWakingTimeline() {
@@ -209,9 +222,10 @@ final class DaytimeStressTests: XCTestCase {
         XCTAssertTrue(r.hours.contains { $0.hour == 7 })
     }
 
-    func testRMSSDLowersStressDirectionMatchesDailyScore() {
-        // Same HR across hours; the hour with the LOWEST HRV (RMSSD) should read more
-        // stressed — the same directionality as the daily score (HRV down = stress).
+    func testDayRelativeIgnoresDaytimeRMSSD() {
+        // Daytime RMSSD off the wrist is artifact-dominated (`daytimeRMSSDScoringEnabled`), so the
+        // day-relative read is HR only: same HR, different variability, same level. RMSSD is still
+        // reported per hour for display.
         var hr: [HRSample] = []
         var rr: [RRInterval] = []
         for h in [8, 9, 10, 11] { hr += hourHR(h, bpm: 65) }
@@ -221,9 +235,80 @@ final class DaytimeStressTests: XCTestCase {
         rr += hourRRVariable(10, rrMs: 900, jitter: 40)
         rr += hourRRVariable(11, rrMs: 900, jitter: 2)   // suppressed HRV
         let r = DaytimeStress.analyze(hr: hr, rr: rr)
-        let relaxed = r.scored.first { $0.hour == 9 }!.level!
-        let tense = r.scored.first { $0.hour == 11 }!.level!
-        XCTAssertGreaterThan(tense, relaxed)
+        let relaxed = r.scored.first { $0.hour == 9 }!
+        let tense = r.scored.first { $0.hour == 11 }!
+        XCTAssertEqual(tense.level!, relaxed.level!, accuracy: 1e-12)
+        XCTAssertNotNil(tense.rmssd)
+        XCTAssertLessThan(tense.rmssd!, relaxed.rmssd!)
+    }
+
+    // MARK: - Additional heart rate in bpm (2026-12 rework)
+
+    /// A day held between `low` and `high` bpm across every waking hour, alternating per hour.
+    private func flatDay(_ low: Int, _ high: Int) -> [HRSample] {
+        (6...21).flatMap { hourHR($0, bpm: $0 % 3 == 0 ? low : ($0 % 3 == 1 ? (low + high) / 2 : high)) }
+    }
+
+    func testLevelCurveLandsExactlyOnTheBandEdges() {
+        XCTAssertEqual(DaytimeStress.level(excessBPM: DaytimeStress.calmExcessBPM),
+                       DaytimeStress.calmBandCeiling, accuracy: 1e-12)
+        XCTAssertEqual(DaytimeStress.level(excessBPM: DaytimeStress.baselineRelativeHighMarginBPM),
+                       DaytimeStress.highBandFloor, accuracy: 1e-12)
+        XCTAssertLessThan(DaytimeStress.level(excessBPM: 0), DaytimeStress.calmBandCeiling,
+                          "an hour at the calm floor itself must read calm")
+    }
+
+    func testACalmDayOf55To57ReadsCalmNotHigh() {
+        // The audit case: the old day-relative read divided by the day's own ~1 bpm spread and put
+        // 88 % of this day's hours in the HIGH band. In bpm, a 2 bpm wobble is calm.
+        let r = DaytimeStress.analyze(hr: flatDay(55, 57), rr: [])
+        XCTAssertEqual(r.scored.count, 16)
+        for p in r.scored {
+            XCTAssertLessThan(p.level!, DaytimeStress.calmBandCeiling, "hour \(p.hour) at \(p.meanHR!) bpm")
+        }
+        XCTAssertEqual(DaytimeStress.calmShare(r.hours), 1.0)
+        XCTAssertEqual(r.highStressMinutes, 0)
+        // The same day against a personal floor of 56 bpm is calm too.
+        let floor = Baselines.foldHistory(Array(repeating: 56.0, count: 20), cfg: Baselines.daytimeHRCfg)
+        let personal = DaytimeStress.analyze(hr: flatDay(55, 57), rr: [],
+                                             mode: .baselineRelative(hr: floor, rmssd: nil))
+        XCTAssertEqual(DaytimeStress.calmShare(personal.hours), 1.0)
+    }
+
+    func testWarmerDaysReadHigherAgainstTheSameFloor() {
+        // Tracks a varying input: the SAME personal floor, six synthetic days at different pulse
+        // levels. Each must recover a different, ordered stress, not the same one.
+        let floor = Baselines.foldHistory(Array(repeating: 60.0, count: 20), cfg: Baselines.daytimeHRCfg)
+        let pulses = [58, 62, 66, 70, 75, 85]
+        let means: [Double] = pulses.map { bpm in
+            DaytimeStress.analyze(hr: flatDay(bpm - 1, bpm + 1), rr: [],
+                                  mode: .baselineRelative(hr: floor, rmssd: nil)).dayMean!
+        }
+        for i in 1..<means.count {
+            XCTAssertGreaterThan(means[i], means[i - 1] + 0.05, "\(pulses[i]) bpm vs \(pulses[i - 1]) bpm: \(means)")
+        }
+        XCTAssertLessThan(means[0], DaytimeStress.calmBandCeiling)      // at the floor: calm
+        XCTAssertLessThan(means[2], DaytimeStress.highBandFloor)        // +6: medium
+        XCTAssertGreaterThan(means[2], DaytimeStress.calmBandCeiling)
+        XCTAssertGreaterThan(means[5], DaytimeStress.highBandFloor)     // +25: high
+    }
+
+    func testDayRelativeRecoversSeveralInjectedElevations() {
+        // Without history the day is its own floor, still in bpm: hours injected at +0, +4, +10,
+        // +16 and +30 over a calm 60 bpm morning come back in order and in their bands.
+        var hr: [HRSample] = []
+        for h in 6...9 { hr += hourHR(h, bpm: 60) }
+        let injected: [(hour: Int, bpm: Int)] = [(11, 64), (13, 70), (15, 76), (17, 90)]
+        for (h, bpm) in injected { hr += hourHR(h, bpm: bpm) }
+        let r = DaytimeStress.analyze(hr: hr, rr: [])
+        let levels = injected.map { pair in r.scored.first { $0.hour == pair.hour }!.level! }
+        for i in 1..<levels.count { XCTAssertGreaterThan(levels[i], levels[i - 1]) }
+        XCTAssertLessThan(r.scored.first { $0.hour == 6 }!.level!, DaytimeStress.calmBandCeiling)
+        XCTAssertLessThan(levels[0], DaytimeStress.calmBandCeiling)       // +4
+        XCTAssertGreaterThan(levels[1], DaytimeStress.calmBandCeiling)    // +10
+        XCTAssertLessThan(levels[1], DaytimeStress.highBandFloor)
+        XCTAssertGreaterThan(levels[2], DaytimeStress.highBandFloor)      // +16
+        XCTAssertGreaterThan(levels[3], levels[2])                        // +30
     }
 
     /// R-R for one hour with a controllable beat-to-beat jitter (drives RMSSD).
@@ -310,6 +395,27 @@ final class DaytimeStressTests: XCTestCase {
         let r = DaytimeStress.analyze(hr: hr, rr: [], gravity: gravity)
         XCTAssertEqual(r.activityMaskedHours, 0,
             "10 % ambulatory is below activityMaskFraction (0.30) and must not mask the hour")
+    }
+
+    func testTheGateReadsTheSmoothedIntensityTheWalkFloorIsCalibratedOn() {
+        // A 1 Hz walk whose single records cross the 0.20 g floor only one time in four (25 %, under
+        // the 30 % fraction) while its 10-second mean sits above it all hour, as `WorkoutDetector`
+        // reads motion. Real walks looked like this, and the raw per-record count left them scored.
+        var hr: [HRSample] = []
+        var gravity: [GravitySample] = []
+        for h in [8, 9, 10] {
+            hr += hourHR(h, bpm: 60)
+            gravity += hourGravity(h, activeFraction: 0.0)
+        }
+        hr += hourHR(11, bpm: 105)
+        var x = 0.0
+        for i in 0..<3_600 {
+            x += i % 4 == 0 ? 0.5 : 0.12
+            gravity.append(GravitySample(ts: 11 * 3_600 + i, x: x, y: 0, z: 1))
+        }
+        let r = DaytimeStress.analyze(hr: hr, rr: [], gravity: gravity)
+        XCTAssertTrue(r.hours.first { $0.hour == 11 }?.maskedForActivity ?? false)
+        XCTAssertNil(r.hours.first { $0.hour == 11 }?.level)
     }
 
     func testPostActivityShadowMasksOnlyWhileHRStaysElevated() {
@@ -432,15 +538,6 @@ final class DaytimeStressTests: XCTestCase {
     // `DaytimeStress.baselineRelativeHighMarginBPM`) and elevations measured from it in terms of
     // that validated ~15 bpm margin, so the expected band crossings are exact, not approximate.
 
-    func testMarginToSigmaLandsExactlyOnBand() {
-        // The validated 15 bpm margin over baseline must land EXACTLY on highBandFloor (2.0) on
-        // the shared squash curve — the core identity `.baselineRelative` scoring relies on.
-        let sd = DaytimeStress.marginToSigma(marginBPM: DaytimeStress.baselineRelativeHighMarginBPM,
-                                             atBand: DaytimeStress.highBandFloor)
-        XCTAssertEqual(DaytimeStress.squash(DaytimeStress.baselineRelativeHighMarginBPM / sd),
-                      DaytimeStress.highBandFloor, accuracy: 1e-9)
-    }
-
     func testBaselineRelativeModeRecoversMultipleInjectedElevations() {
         // Personal daytime-HR baseline: 20 constant "days" at 65 bpm converges the EWMA center
         // to exactly 65 (spread is folded but NOT used for the HR high-band threshold — see
@@ -464,9 +561,9 @@ final class DaytimeStressTests: XCTestCase {
             XCTAssertGreaterThan(scores[i], scores[i - 1],
                 "hour \(levels[i].hour) (\(levels[i].bpm) bpm) should score higher than hour \(levels[i - 1].hour) (\(levels[i - 1].bpm) bpm)")
         }
-        // The at-baseline hour reads at the 1.5 midpoint; +15 bpm (the validated margin) lands
-        // exactly on highBandFloor; the most-elevated hour clears well past it.
-        XCTAssertEqual(scores[0], 1.5, accuracy: 0.05)
+        // The at-baseline hour reads calm (the floor IS the calm level); +15 bpm (the compared
+        // margin) lands exactly on highBandFloor; the most-elevated hour clears well past it.
+        XCTAssertLessThan(scores[0], DaytimeStress.calmBandCeiling)
         XCTAssertEqual(scores[2], DaytimeStress.highBandFloor, accuracy: 0.01,
             "the validated +15 bpm margin should land exactly on highBandFloor")
         XCTAssertGreaterThan(scores.last!, DaytimeStress.highBandFloor)
@@ -480,8 +577,8 @@ final class DaytimeStressTests: XCTestCase {
         let r = DaytimeStress.analyze(hr: hr, rr: [], mode: .baselineRelative(hr: hrBaseline, rmssd: nil))
 
         for p in r.scored {
-            XCTAssertEqual(p.level!, 1.5, accuracy: 0.05,
-                "a day flat at the personal baseline should read ~1.5, not elevated")
+            XCTAssertLessThan(p.level!, DaytimeStress.calmBandCeiling,
+                "a day flat at the personal calm floor should read calm, not medium")
         }
         XCTAssertEqual(r.highStressMinutes, 0)
         XCTAssertFalse(r.sustainedHigh)

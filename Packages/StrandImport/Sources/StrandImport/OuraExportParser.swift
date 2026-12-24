@@ -292,7 +292,7 @@ enum OuraExportParser {
                         row.efficiencyPct = efficiency
                         row.avgHrvMs = hrv
                         row.respRateBpm = resp
-                        row.restingHr = restingHr.flatMap { $0 > 0 ? Int($0) : nil }
+                        row.restingHr = restingHr.flatMap { $0 > 0 ? $0.importInt : nil }
                     }
                 }
                 if let temp = cells.double("temperature_deviation", "skin_temperature_deviation") {
@@ -306,7 +306,7 @@ enum OuraExportParser {
                 }
                 // VO2max: the real `vo2max` CSV column is `vo2_max` (mL/kg/min) → feeds Fitness Age.
                 if let v = cells.double("vo2_max", "vo2max"), v > 0 { row.vo2max = row.vo2max ?? v }
-                if let steps = cells.double("steps"), steps >= 0 { row.steps = row.steps ?? Int(steps) }
+                if let steps = cells.double("steps"), steps >= 0 { row.steps = row.steps ?? steps.importInt }
                 if let kcal = cells.double("active_calories", "activity_burn", "active_burn"), kcal > 0 {
                     row.activeKcal = row.activeKcal ?? kcal
                 }
@@ -325,17 +325,17 @@ enum OuraExportParser {
                 // contributors present with no sleep durations / steps -> sleep score; an activity-score row
                 // (bare `score` with `steps`) is left out rather than mislabelled (#862).
                 if let r = cells.double("readiness_score", "readiness"), r > 0 {
-                    row.readinessScore = row.readinessScore ?? Int(r)
+                    row.readinessScore = row.readinessScore ?? r.importInt
                 }
-                if let s = cells.double("sleep_score"), s > 0 { row.sleepScore = row.sleepScore ?? Int(s) }
+                if let s = cells.double("sleep_score"), s > 0 { row.sleepScore = row.sleepScore ?? s.importInt }
                 if let bare = cells.double("score"), bare > 0 {
                     let isReadiness = cells.cell("temperature_deviation") != nil
                     let isSleepScore = !isReadiness && total == nil
                         && cells.cell("steps") == nil && cells.cell("contributors") != nil
                     if isReadiness {
-                        row.readinessScore = row.readinessScore ?? Int(bare)
+                        row.readinessScore = row.readinessScore ?? bare.importInt
                     } else if isSleepScore {
-                        row.sleepScore = row.sleepScore ?? Int(bare)
+                        row.sleepScore = row.sleepScore ?? bare.importInt
                     }
                 }
 
@@ -355,7 +355,7 @@ enum OuraExportParser {
                         deepMin: deep, lightMin: light, remMin: rem, awakeMin: awake,
                         totalSleepMin: total, efficiencyPct: efficiency,
                         avgHr: nil,
-                        lowestHr: restingHr.flatMap { $0 > 0 ? Int($0) : nil },
+                        lowestHr: restingHr.flatMap { $0 > 0 ? $0.importInt : nil },
                         avgHrvMs: hrv,
                         respRateBpm: resp,
                         sleepScore: nil, stages: []))

@@ -192,6 +192,16 @@ class Backfiller(
     var sessionRowsPersisted = 0
         private set
 
+    /**
+     * The newest heart-rate record a history chunk has banked, across sessions: how far the oldest-first drain has
+     * come, for the first-sync line on Today (`FirstWeekLine.historyPercent` in the core). Only history counts; live
+     * readings are stored elsewhere in time and would read as done. Display only, never a sync decision. Twin of the
+     * Swift `Backfiller.historyFrontierUnix`.
+     */
+    @Volatile
+    var historyFrontierUnix: Long? = null
+        private set
+
     /** #1008/#1118 PRE-STORAGE R-R census, accumulated across the session. Twin of the Swift fields.
      *  `offered` is what the decoder handed over; `inserted` is what survived the store's conflict key.
      *  The per-second histogram sums per chunk (a second split across chunks counts in both — an edge
@@ -211,6 +221,10 @@ class Backfiller(
      *  false-fires on the empty tail of a sync that just offloaded real records. */
     var continuedAfterRows = false
         private set
+    /** The strap's last wrist event on this link was WRIST_OFF when this session began. Taken once per session so the
+     *  no-cursor line and the client's empty-sync verdict read the same wrist state. Mirrors Swift. */
+    var strapOffWrist = false
+        private set
     /** #57: set true the moment ANY chunk's persist (decoded rows / reject archive / trim cursor) fails
      *  this session. While set, [finishChunk] must NOT ack — not even a subsequent EMPTY/metadata END, which
      *  skips the insert and would otherwise advance the strap's trim PAST the held records-carrying chunks,
@@ -219,6 +233,15 @@ class Backfiller(
      *  Exposed read-only so the client can surface a "history isn't persisting" signal in the debug export
      *  (#57 was invisible to a report — the UI just showed "0 synced"). */
     var persistStalled = false
+
+    /**
+     * Moves when the next offload session begins or the link ends ([begin], [linkEnded]). A chunk's END reads it on
+     * entry and again after each suspension, and stops when it moved: an END that outlived its session writes nothing
+     * into the next one's state and acks nothing, since on a new link the ack would reach the strap out of sequence
+     * and an ack frees flash. Rows it already stored stay and dedupe when the strap re-sends the chunk. The idle
+     * timeout does not move it. Adapted from ayiskakov/noop (W06-135); mirrors Swift `Backfiller.session`.
+     */
+    @Volatile private var session = 0
         private set
     var sessionMotionRows = 0
         private set
@@ -343,6 +366,9 @@ class Backfiller(
      * `Backfiller.sessionDynAccel`.
      */
     var sessionDynAccel = DynAccelDiag()
+
+    /** #2945: the WHOOP 4.0 tail candidates over the session, logged once at its end. Twin of Swift. */
+    var sessionWhoop4Tail = com.noop.protocol.Whoop4TailProbe()
         private set
 
     /**
@@ -351,10 +377,12 @@ class Backfiller(
      * HISTORY_START then repeated HISTORY_ENDs, so we must accumulate from the outset.
      * Port of Swift `begin()`.
      */
-    fun begin(family: DeviceFamily = DeviceFamily.WHOOP4, continuedAfterRows: Boolean = false) {
+    fun begin(family: DeviceFamily = DeviceFamily.WHOOP4, continuedAfterRows: Boolean = false, strapOffWrist: Boolean = false) {
         this.family = family
         this.continuedAfterRows = continuedAfterRows
+        this.strapOffWrist = strapOffWrist
         isBackfilling = true
+        session += 1
         sessionRowsPersisted = 0
         sessionPpgWindows = 0
         sessionPpgWithBase = 0
@@ -384,6 +412,7 @@ class Backfiller(
         sessionDroppedImplausible = 0
         sessionUnhandledPacketTypes.clear()   // #891: a second offload must re-log its first sighting
         sessionDynAccel = DynAccelDiag()
+        sessionWhoop4Tail = com.noop.protocol.Whoop4TailProbe()
         // #547: the range markers belong to a connection's GET_DATA_RANGE, which the client re-sets per
         // connect; clear them so a fresh session never reuses a previous strap's window (the client
         // re-publishes them as soon as the range reply arrives).
@@ -432,6 +461,7 @@ class Backfiller(
      */
     private suspend fun finishChunk(unix: Long, trim: Long, endFrame: ByteArray) {
         val endData = endData(endFrame, family) ?: return
+        val token = session
 
         // #773: corrupt future-RTC detection. A HISTORY_END carries the strap's own clock; a genuine offload
         // is always PAST-dated (it's banked history), so an end dated days into the future can only be a
@@ -594,6 +624,7 @@ class Backfiller(
             // #520: accumulate the motion-magnitude diagnostic across the session; logged once at the
             // session boundary, never per batch.
             sessionDynAccel.merge(decoded.dynAccel)
+            sessionWhoop4Tail.merge(decoded.whoop4Tail)
             // #547: the strap is emitting records with implausible timestamps (a bad clock/flash —
             // far-past, a year-2027 spike, or future-dated `unix`). The ingest gate dropped them so they
             // can't pollute the day-windowed analytics; surface it ONCE per session so a bad-clock strap
@@ -714,13 +745,16 @@ class Backfiller(
                 // emission can be measured, since every existing R-R number is taken after the conflict
                 // key has already absorbed part of it.
                 val rrCensus = com.noop.analytics.RrEmissionStats.compute(decoded.rr.map { it.ts.toInt() to it.rrMs })
-                val counts = repository.insert(decoded, deviceId)
+                val counts = repository.insert(decoded, deviceId, bankedByCore = true)
+                // Past this point everything belongs to the session: its tallies, the archive, the cursor and the ack.
+                if (outlived(token, trim, stored = true)) return
                 onBankedOffload(counts)
                 committed = decoded
                 // Success-side observability (#150): tally what actually persisted so the session can emit
                 // "persisted N rows (M with motion) across K night(s)" — the win-rate signal we never logged.
                 val (rows, motion, nights) = chunkTally(counts, decoded.gravity.map { it.ts } + decoded.hr.map { it.ts })
                 sessionRowsPersisted += rows
+                decoded.hr.maxOfOrNull { it.ts }?.let { newest -> historyFrontierUnix = maxOf(historyFrontierUnix ?: newest, newest) }
                 // #2019: the v26 optical census, folded per chunk. Counted on what the DECODER produced
                 // rather than on what the store kept, because an un-reconstructable window is a decode
                 // fact: the base is either on the wire or it is not.
@@ -756,6 +790,7 @@ class Backfiller(
                         "sessionRows=$sessionRowsPersisted sessionMotion=$sessionMotionRows nights=$sessionNights"
                 }
             } catch (t: Throwable) {
+                if (outlived(token, trim, stored = false)) return   // not this session's stall
                 // Diag (#601 / #13): the decoded rows couldn't be written, the "history stalls but live HR
                 // works" class. We return WITHOUT acking so the strap keeps this chunk and re-sends it next
                 // session (no data loss), but a silent return left a strap log with no trace of the stall.
@@ -792,7 +827,7 @@ class Backfiller(
         // session (loggedNoCursor) and the ack still proceeds below.
         if (trim == 0xFFFFFFFFL && !loggedNoCursor) {
             loggedNoCursor = true
-            log(noCursorLine(sessionRowsPersisted, continuedAfterRows))
+            log(noCursorLine(sessionRowsPersisted, continuedAfterRows, strapOffWrist))
             // Connection test mode: the no-cursor sentinel as a compact tagged line (gated zero-cost).
             emitConnection { com.noop.analytics.ConnectionTrace.noCursorLine() }
         }
@@ -814,6 +849,7 @@ class Backfiller(
         try {
             cursorStore.set(STRAP_TRIM_CURSOR, trim)
         } catch (t: Throwable) {
+            if (outlived(token, trim, stored = committed != null)) return
             // Diag (#601 / #13): decoded rows are durable but the strap_trim cursor write failed. We return
             // WITHOUT acking, acking now would let the strap trim past records the cursor hasn't recorded, so
             // on reconnect the offload could replay or skip. Holding the ack keeps it safe; the strap re-offers
@@ -824,9 +860,27 @@ class Backfiller(
             return
         }
 
+        // The cursor write is the last suspension; the ack and lastAckedTrim must not follow a stale one.
+        if (outlived(token, trim, stored = committed != null)) return
         ackTrim(trim, endData)
         lastAckedTrim = trim   // #364: record the advanced cursor for the auto-continue spin-detector
         committed?.takeIf { !it.isEmpty }?.let(onChunkCommitted)
+    }
+
+    /** True when the session [token] was read in has ended, with the one line that says so (always-on: rare, and
+     *  the only trace). Mirrors Swift `outlived`. */
+    private fun outlived(token: Int, trim: Long, stored: Boolean): Boolean {
+        if (token == session) return false
+        log("Backfill: the offload session ended while chunk trim=$trim was in progress; " +
+            (if (stored) "its rows are stored, " else "") +
+            "nothing more of it is written and it is not acked, so the strap keeps it to re-send")
+        return true
+    }
+
+    /** The link ended. An END still in its writes stops at its next resume; the chunk being assembled is left for
+     *  [begin] to clear, as before. Mirrors Swift `linkEnded`. */
+    fun linkEnded() {
+        session += 1
     }
 
     /**
@@ -959,12 +1013,18 @@ class Backfiller(
 
         /**
          * The one-line session success summary (#150) — the success-side log that never existed. Null
-         * when nothing persisted, so a console-only / caught-up session stays quiet and the existing
-         * empty-banking diagnostics speak instead.
+         * when the session decoded nothing, so a console-only / caught-up session stays quiet and the
+         * existing empty-banking diagnostics speak instead.
+         *
+         * It says DECODED, where the Swift twin says persisted, and the two are not interchangeable here:
+         * [chunkTally] adds up `InsertCounts`, which on Android is what a batch OFFERED the store, because
+         * the shared core is its only writer (CORE-ONLY-PLAN). A row the store already held is counted all
+         * the same, so claiming it was persisted would overstate a caught-up resync and, worse, would read
+         * healthy while a core that stores nothing is the actual fault.
          */
         fun sessionSummaryLine(rows: Int, motion: Int, skinTemp: Int, nights: Int): String? =
             if (rows <= 0) null
-            else "Backfill: session persisted $rows rows ($motion with motion, $skinTemp skin-temp) across $nights night(s)."
+            else "Backfill: session decoded $rows rows ($motion with motion, $skinTemp skin-temp) across $nights night(s)."
 
         /**
          * The trim=0xFFFFFFFF sentinel line (#783). 0xFFFFFFFF means two different things depending on
@@ -976,7 +1036,7 @@ class Backfiller(
          * > 0 gives a neutral caught-up line; 0 gives the genuine no-history guidance. Pure so a fixture pins both.
          * Twin of the Swift `Backfiller.noCursorLine(rowsPersisted:)`.
          */
-        fun noCursorLine(rowsPersisted: Int, continuedAfterRows: Boolean = false): String =
+        fun noCursorLine(rowsPersisted: Int, continuedAfterRows: Boolean = false, strapOffWrist: Boolean = false): String =
             when {
                 rowsPersisted > 0 ->
                     "Backfill: reached the end of available history (trim=0xFFFFFFFF) - caught up after " +
@@ -987,6 +1047,11 @@ class Backfiller(
                 continuedAfterRows ->
                     "Backfill: reached the end of available history (trim=0xFFFFFFFF) - caught up; the " +
                         "strap handed over its banked history earlier this sync. Nothing more to offload."
+                // An off-wrist strap's empty offload is not a clock/charge state: say the wrist fact, no charge advice.
+                strapOffWrist ->
+                    "Backfill: no history to offload (trim=0xFFFFFFFF) and the strap's last wrist event was " +
+                        "WRIST_OFF - an off-wrist strap may have nothing new to bank, so this is not read as a " +
+                        "clock or charge state."
                 else ->
                     "Backfill: strap reported no flash cursor (trim=0xFFFFFFFF) - it has no banked history " +
                         "to offload. This is a clock/charge state on the strap, not a decode problem; fully " +
@@ -1062,50 +1127,6 @@ class Backfiller(
                 "does not help forget and re-pair. If the official WHOOP app is also missing these days, " +
                 "the strap is the cause and not NOOP."
         }
-
-        /**
-         * #1683: the same honesty as [staleRecordLine], for the message the user actually READS.
-         *
-         * The standing banner says "fully charge it to 100%, then reconnect, and it should start banking
-         * again". It omits the one fact that makes the situation legible - how long the strap has been
-         * silent - and it PROMISES a recovery that has already failed every session for weeks, because
-         * NOOP re-sends SET_CLOCK on every connect and the charge advice has therefore been retried all
-         * along. A banner that keeps promising something that keeps not happening teaches people to
-         * distrust the app rather than their strap.
-         *
-         * Shorter than the log line: a banner is glanced at, not read. Same discipline though - state the
-         * age, condition the diagnosis on having worn it, and name the check that says whether NOOP is
-         * even involved.
-         *
-         * Byte-identical to the Swift twin. Not localized, matching the sibling `lastSyncError` copy on
-         * both platforms; localizing that surface is its own change. No em-dash (project rule).
-         */
-        fun staleRecordBanner(newestUnix: Long, wallNowUnix: Long): String {
-            val ageDays = maxOf(0L, wallNowUnix - newestUnix) / 86_400L
-            return "Synced, but your strap handed over no stored history, and its newest saved record is " +
-                "about $ageDays day(s) old. If you have been wearing it since then, it has stopped saving " +
-                "to flash. Charge it to 100% and reconnect; NOOP already re-sets its clock every connect, " +
-                "so if that does not help, try Restart strap in Devices, then forget and re-pair. If the " +
-                "official WHOOP app is missing these days too, the strap is the cause and not NOOP."
-        }
-
-        /** #1754: the banner for an empty offload whose flash cursor is VALID and ADVANCING — the strap
-         *  is writing pages but banking no sensor records, so the clock/charge advice does not apply. The
-         *  cause points at the sensor front-end or power state, not the RTC. Byte-identical to the Swift
-         *  twin (`Backfiller.noSensorRecordsBanner`). No em-dash (project rule). */
-        val noSensorRecordsBanner =
-            "Synced, but your strap handed over no sensor records - only its diagnostic output. The " +
-                "strap's flash cursor is valid and advancing, so this is not a clock problem; it points " +
-                "at the sensor front-end or power state. If this persists across reconnects, please " +
-                "share a strap log so the cause can be identified."
-
-        /** #1754: the banner for an empty offload whose flash cursor is the 0xFFFFFFFF sentinel — the
-         *  strap has no banked history at all, the clock/charge advice IS correct. Byte-identical to the
-         *  Swift twin (`Backfiller.noFlashCursorBanner`). */
-        val noFlashCursorBanner =
-            "Synced, but your strap had no stored history to hand over - only its diagnostic output. " +
-                "This usually means its clock has lost sync, so it isn't saving data to flash. Fully " +
-                "charge it to 100%, then reconnect, and it should start banking again."
     }
 }
 

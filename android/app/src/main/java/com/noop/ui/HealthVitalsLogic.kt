@@ -1,5 +1,6 @@
 package com.noop.ui
 
+import com.noop.core.StudioText
 import androidx.compose.ui.graphics.Color
 import com.noop.R
 import com.noop.analytics.Baselines
@@ -41,6 +42,10 @@ internal data class Vital(
      *  Kotlin twin of `BodyVitalReading.caveat` (VitalSignsSummary.swift). Defaulted so other vitals are
      *  unaffected. */
     val caveat: String? = null,
+    /** The vital's own calendar series before the shown night, as [banding] read it: the core places the value on
+     *  its usual band from this (`CoreForgeDisplay.usualBand`, the heart page's "Against your usual" rows).
+     *  For skin temperature the series of the kind shown, absolute or deviation. */
+    val bandHistory: List<Double?> = emptyList(),
     /** #1636: a second reading shown with the caption, under the headline value.
      *
      *  Distinct from [caveat], which says the value is unreliable; this says what it MEANS. Skin
@@ -326,7 +331,10 @@ internal fun vitalsFor(
     val previousSkin = history.asReversed().asSequence()
         .mapNotNull { row -> skinSelector(row)?.takeIf { VitalBands.isAbsoluteSkinTemp(it) == skinIsAbsolute } }
         .firstOrNull()
-    val respRangeCaption = rangeCaption(days.mapNotNull { it.respRateBpm }, "rpm") { String.format(Locale.US, "%.1f", it) }
+    // "/min" as iOS writes it, in the app's language; "rpm" was the only English unit on the German Health tab
+    // (design critique 2026-11-28).
+    val perMinute = uiString(R.string.forge_sl_per_min)
+    val respRangeCaption = rangeCaption(days.mapNotNull { it.respRateBpm }, perMinute) { String.format(Locale.US, "%.1f", it) }
     val spo2RangeCaption = rangeCaption(days.mapNotNull { it.spo2Pct }, "%") { String.format(Locale.US, "%.0f", it) }
     val rhrRangeCaption = rangeCaption(days.mapNotNull { it.restingHr?.toDouble() }, "bpm") { it.roundToInt().toString() }
     val hrvRangeCaption = rangeCaption(days.mapNotNull { it.avgHrv }, "ms") { it.roundToInt().toString() }
@@ -346,19 +354,20 @@ internal fun vitalsFor(
         rangeCaption(days.mapNotNull(spo2RawMean), "ADC") { String.format(Locale.US, "%.0f", it) }
     return listOf(
         Vital(
-            key = "resp", label = uiString(R.string.l10n_health_screen_resp_rate_1c48dbd8), unit = "rpm",
-            missingCaption = "No respiratory-rate value",
+            key = "resp", label = uiString(R.string.today_driver_respiratory), unit = perMinute,
+            missingCaption = StudioText.t("No respiratory-rate value"),
             value = d?.respRateBpm, format = { String.format("%.1f", it) },
             deltaText = deltaText(d?.respRateBpm, previous { it.respRateBpm }),
             readingDay = todayKey,
             asOfLabel = asOfLabel(todayKey),
             rangeCaption = respRangeCaption,
             banding = VitalBands.band(d?.respRateBpm, series { it.respRateBpm }, 12.0..20.0, Baselines.respCfg),
+            bandHistory = series { it.respRateBpm },
             metricColor = Palette.metricCyan,
             sparkline = trail(d?.respRateBpm) { it.respRateBpm },
         ),
         Vital(
-            key = "spo2", label = uiString(R.string.l10n_health_screen_blood_o_9bf5ed9b), unit = "%",
+            key = "spo2", label = uiString(R.string.today_metric_blood_oxygen), unit = "%",
             // #103: fall back to the spo2_candidate_82 strap estimate when no calibrated spo2Pct exists
             // and the experimental display toggle is ON (candidate map is non-empty). The candidate is
             // an unverified strap-computed value (split cross-device evidence), so it ships behind a
@@ -370,7 +379,7 @@ internal fun vitalsFor(
             // Android per selected day, Apple `logicalDay ?? most recent` — so the ROW is not the
             // parity contract here; the relationship between the two tiles is.
             missingCaption = if (d?.spo2Pct == null && d?.day?.let { spo2CandidateByDay[it] } != null)
-                uiString(R.string.spo2_strap_estimate_caption)
+                uiString(Spo2CandidateCaption.res)
             else if (d?.spo2Pct == null && spo2ToggleOn && spo2CandidateByDay.isEmpty())
                 uiString(R.string.spo2_toggle_on_no_data)
             else uiString(spo2MissingCaptionRes(d?.let(spo2RawMean) != null)),
@@ -395,7 +404,7 @@ internal fun vitalsFor(
             // full u16 span just keeps the tile cyan (never "off range"); `stateCaption` labels it
             // uncalibrated, so we never assert an in/out-of-range clinical judgment on raw sensor data.
             key = "spo2raw", label = uiString(R.string.l10n_health_screen_raw_spo_ccfe80c1), unit = "ADC",
-            missingCaption = "No raw SpO₂ decode for the night",
+            missingCaption = StudioText.t("No raw SpO₂ decode for the night"),
             value = d?.let(spo2RawMean), format = { String.format("%.0f", it) },
             deltaText = deltaText(d?.let(spo2RawMean), previous(spo2RawMean), decimals = 0),
             readingDay = todayKey,
@@ -407,7 +416,7 @@ internal fun vitalsFor(
         ),
         Vital(
             key = "rhr", label = uiString(R.string.l10n_health_screen_resting_hr_26677094), unit = "bpm",
-            missingCaption = "No resting HR value",
+            missingCaption = StudioText.t("No resting HR value"),
             value = d?.restingHr?.toDouble(), format = { it.roundToInt().toString() },
             deltaText = deltaText(d?.restingHr?.toDouble(), previous { it.restingHr?.toDouble() }, decimals = 0),
             readingDay = todayKey,
@@ -417,6 +426,7 @@ internal fun vitalsFor(
                 d?.restingHr?.toDouble(), series { it.restingHr?.toDouble() }, 40.0..60.0,
                 Baselines.restingHRCfg,
             ),
+            bandHistory = series { it.restingHr?.toDouble() },
             metricColor = Palette.metricRose,
             sparkline = trail(d?.restingHr?.toDouble()) { it.restingHr?.toDouble() },
         ),
@@ -434,6 +444,7 @@ internal fun vitalsFor(
             asOfLabel = asOfLabel(todayKey),
             rangeCaption = hrvRangeCaption,
             banding = VitalBands.band(d?.avgHrv, series { it.avgHrv }, 40.0..120.0, Baselines.hrvCfg),
+            bandHistory = series { it.avgHrv },
             metricColor = Palette.metricPurple,
             sparkline = trail(d?.avgHrv) { it.avgHrv },
             // #1118: mark HRV "unverified" on an over-counted night — the WHOOP 4.0 two-optical-channel
@@ -457,7 +468,7 @@ internal fun vitalsFor(
             } else {
                 skinRangeCaption
             },
-            banding = skinResult, metricColor = Palette.metricAmber,
+            banding = skinResult, bandHistory = series(skinSelector), metricColor = Palette.metricAmber,
             // Keep the trail on the displayed value's kind — absolute °C and ±deviation must not mix.
             sparkline = trail(skin) { row ->
                 skinSelector(row)?.takeIf { VitalBands.isAbsoluteSkinTemp(it) == skinIsAbsolute }
@@ -518,10 +529,11 @@ private fun latestVital(
     skinTempPreferred: SkinTempDisplay.Kind = SkinTempDisplay.Kind.ABSOLUTE,   // #1846
     hasValue: (DailyMetric) -> Boolean,
 ): Vital {
-    val row = Baselines.freshestCarried(
-        days.filter(hasValue).map { it.day to it },
-        todayKey,
-    )?.second
+    val readings = days.filter(hasValue)
+    // The logical day's own value first, as iOS's `BodyVitalSigns.latest`: between midnight and 04:00 a night that
+    // already ended carries the next date, and the tile then named another figure than Today for the same vital.
+    val row = readings.lastOrNull { it.day == todayKey }
+        ?: Baselines.freshestCarried(readings.map { it.day to it }, todayKey)?.second
     return row
         ?.let { latestRow ->
             vitalsFor(latestRow, days, tempUnit, spo2CandidateByDay, spo2ToggleOn, hrvOverCountByDay,

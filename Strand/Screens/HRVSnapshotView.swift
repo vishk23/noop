@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import Foundation
 import StrandDesign
@@ -216,7 +217,7 @@ struct HRVSnapshotView: View {
     }
 
     private var dialUnit: String {
-        phase == .idle ? "RMSSD" : "MS RMSSD"
+        phase == .idle ? "HRV" : "MS HRV"
     }
 
     private var instruction: String {
@@ -240,7 +241,7 @@ struct HRVSnapshotView: View {
         case .idle:      return String(localized: "HRV reading not started")
         case .capturing: return String(localized: "Capturing. \(secondsRemaining) seconds remaining, \(captureBuffer.count) beats collected.")
         case .done:
-            return result?.rmssd.map { String(localized: "RMSSD \(Int($0.rounded())) milliseconds") } ?? String(localized: "Reading incomplete")
+            return result?.rmssd.map { String(localized: "HRV \(Int($0.rounded())) milliseconds") } ?? String(localized: "Reading incomplete")
         }
     }
 
@@ -256,7 +257,7 @@ struct HRVSnapshotView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.noopProminent)
             .tint(phase == .capturing ? StrandPalette.statusCritical : StrandPalette.accent)
             .disabled(!bonded && phase != .capturing)
             .help(bonded
@@ -273,7 +274,7 @@ struct HRVSnapshotView: View {
                         .padding(.horizontal, 8)
                 }
                 .buttonStyle(.bordered)
-                .tint(StrandPalette.accent)
+                .appleInspiredTint("hrv")
                 .disabled(saved)
             }
         }
@@ -301,7 +302,7 @@ struct HRVSnapshotView: View {
                 if result.rmssd == nil {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(StrandPalette.statusWarning)
+                            .foregroundStyle(StrandPalette.statusWarningForeground)
                             .accessibilityHidden(true)
                         Text("Not enough clean beats. Sit still and try again. \(result.nClean) of \(result.nInput) beats survived filtering (need \(HRVAnalyzer.minBeats)).")
                             .font(StrandFont.footnote)
@@ -310,7 +311,7 @@ struct HRVSnapshotView: View {
                     }
                 } else {
                     HStack(spacing: NoopMetrics.gap) {
-                        metricTile("RMSSD", Self.format(result.rmssd, "%.0f"), "ms", StrandPalette.metricPurple)
+                        metricTile("HRV", Self.format(result.rmssd, "%.0f"), "ms", StrandPalette.metricPurple)
                         metricTile("SDNN", Self.format(result.sdnn, "%.0f"), "ms", StrandPalette.restBright)
                         metricTile(String(localized: "Mean HR"), Self.format(Self.meanHR(meanNN: result.meanNN), "%.0f"), "bpm", StrandPalette.metricRose)
                         metricTile(String(localized: "Beats"), "\(result.nClean)", String(localized: "used"), StrandPalette.metricCyan)
@@ -367,7 +368,7 @@ struct HRVSnapshotView: View {
     private var notBondedHint: some View {
         HStack(spacing: 10) {
             Image(systemName: "applewatch.radiowaves.left.and.right")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             Text("An HRV reading needs the live R-R stream. Open the Live screen and connect your strap, then come back.")
                 .font(StrandFont.footnote)

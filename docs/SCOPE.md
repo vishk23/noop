@@ -9,15 +9,53 @@ features so the boundary is discoverable.
 
 ## The constraints this follows from
 
-NOOP is **offline-first, on-device, and anonymous**: no NOOP-operated server, no account, no cloud
-dependency, no telemetry, and **not a medical device** (see the
-[Disclaimer](../DISCLAIMER.md#5-not-a-medical-device)). Those are hard constraints, not preferences.
-The one explicit network-export exception is the default-off Experimental self-hosted push described
-below. Everything else on this page is a consequence of these constraints, not a separate rule.
+NOOP is **offline-first, on-device, and anonymous**: no NOOP server, account, cloud sync, or telemetry,
+and **not a medical device** (see the [Disclaimer](../DISCLAIMER.md#5-not-a-medical-device)). The
+user-controlled exceptions are narrow: Coach requests go directly to the configured provider, a
+source-built Oura lane imports data from the user's own account, an opt-in Hevy lane imports the user's
+own strength training from theirs, an opt-in intervals.icu lane (the user's own account and API key, off until
+connected) sends their daily wellness values and workouts to that account, automatically only if they choose it and
+otherwise after a preview, and reads back their activities and planned workouts ([plan](fork/intervals-icu/PLAN.md)), an explicit download fetches the optional exercise media pack or
+exercise definitions from a source the user picks, the update checker reads public GitHub release
+metadata manually or, when enabled, at most once per day, and the in-app Project page (Roadmap, Problems,
+Wishes) reads two public files from this repository while it is open (`docs/roadmap.json`, `docs/app-feed.json`). The Android
+app (released with 13.0) adds the default-off Experimental self-hosted push from #1314; since protocol 1.1
+(2026-12-16) the iPhone has it too, from the same shared code, and it can include the food diary. There is
+no such export on iPad or Mac. Its agent inbox (fetching food blocks for the preview from the same
+endpoint, [AGENT_BRIDGE.md](AGENT_BRIDGE.md)) reads data back, the one exception the owner accepted on
+2026-12-16 (`docs/fork/decisions.md`). These are hard boundaries, not permission to
+add general cloud features. The food log adds one more, default off: after the wearer chooses, branded
+products come either from Open Food Facts' public search (search words and barcodes only, no account) or
+from country packs downloaded as public files from this repository's `food-packs` release; with no choice
+nothing leaves the phone (decision 2026-11-08).
+
+**Weather for races and outdoor training** (decision 2026-12-22) is one more, default off: after the wearer said yes
+once, the phone asks Open-Meteo, a free weather service without an account, for the forecast and for the same days of
+earlier years. The request holds a place rounded to about 10 km and dates, nothing about the wearer. Everything that
+uses it works without it.
+
+**Sending things from this device.** The Project page can also send, but only when the person acts: a vote
+on a roadmap item, a wish, a problem report (optionally with a redacted log they review first) and, from
+Help build it, a short recording of raw wrist motion for a sport detector. Nothing is sent at install, in
+the background or by default, the project hosts no account for it (a random device key with no identity
+only stops a second vote), and the one switch **Send things from this device** turns every one of these
+off, the donation included. This is a feedback channel, not health-data sync: apart from a motion recording the person chose to
+donate, it carries no scores, sleep or database. It exists on every platform, and the strap log of a problem report leaves only
+after the person has seen what it contains.
+
+Each exception shares one shape, which is what makes it an exception rather than a precedent: the
+user's own account or an explicit action, their own credential, no hosted copy of the user's health data, and default off or not sent until the user acts. The media pack, the project feed
+and the update check need no account, but keep the rest: inbound only, no health data sent. The
+self-hosted push is the one continuous outbound stream, one way to an endpoint the user owns and
+configures, Android and iPhone, Experimental. Its optional agent inbox (accepted by the owner on 2026-12-16) is
+the one way back, and only this narrow: food blocks only, only into the preview the wearer confirms, only
+from that same endpoint, off by default and only while push is set up; everything else is discarded. The Hevy lane adds an outbound write in the app, a training
+routine the coach drafted, and it is gated the same way every irreversible action here is: a review screen
+showing exactly what would change, and a button the person has to press.
 
 ## Out of scope
 
-These map to features visible in WHOOP-app reverse-engineering, but they conflict with the constraints
+These are features of the WHOOP app that conflict with the constraints
 above. They are out of scope **unless the project deliberately changes its scope** in a tracked issue.
 
 | Feature (WHOOP parity) | Why it's out of scope | Ref |
@@ -25,7 +63,7 @@ above. They are out of scope **unless the project deliberately changes its scope
 | Possible-arrhythmia / diagnostic-style alerts | A medical-device-style claim. NOOP is explicitly **not a medical device** and must not tell a user they may have a health condition. | #752 |
 | Community feeds, team chat, social graph, leaderboards, cloud messaging | Require a **server, accounts, and an identity** — the opposite of anonymous and offline. | #755 |
 | Cloud- or account-dependent coaching / notification parity | Requires cloud identity and server sync. NOOP's coach is strictly bring-your-own-key and on-device. | — |
-| Anything requiring telemetry, an app-dependent/hosted server sync, user identity, or medical claims | Fails a hard constraint directly. The default-off self-hosted export below is the narrow exception: NOOP never depends on its receiver. | — |
+| Anything requiring telemetry, server sync, user identity, or medical claims | Fails a hard constraint directly. | — |
 
 ## In scope — the local, non-diagnostic equivalents
 
@@ -38,37 +76,12 @@ on-device from NOOP's own data and make no medical claim.
   downstream gate. This mirrors the physiological-signal rule in
   [AGENTS.md](../AGENTS.md): an unproven derivation lands as instrumentation, not a shipped feature.
 - **Local notifications from NOOP's own metrics** — charge, alarm, sync state — computed on-device.
-- **Local export / import / reporting** — your data leaves only when *you* export it, including the
-  explicit, default-off standing export described below.
+- **Local export / import / reporting** — your data leaves only when *you* export it.
 - **Offline insights and explainers** that need no cloud identity.
-
-## Experimental exception — self-hosted one-way push
-
-Issue #1314 deliberately changed the scope for one narrow export path. NOOP may offer a
-**default-off Experimental** client that sends incremental data to an HTTP(S) endpoint the user owns
-and configures. It remains in scope only while all of these boundaries hold:
-
-- With no endpoint configured, it never runs: no network egress and no change to current battery,
-  screens, scores, or local behaviour.
-- It runs in an independent background job after a successful strap offload. Receiver latency,
-  failure, or misconfiguration must never delay or interfere with the strap sync path.
-- It only exports rows. NOOP does not fetch rows, commands, settings, URLs, schemas, or conflict
-  decisions from the receiver; the local on-device database remains the sole authority. The receiver
-  may advertise only a subset of the client's fixed versioned stream registry so unsupported data is
-  not read or sent.
-- Identity is local to the installation and device. There is no NOOP account, hosted service,
-  third-party destination, or telemetry channel. Endpoint and bearer credential are user supplied.
-- This repository ships the client and the versioned [push format](PUSH_PROTOCOL.md), not a server.
-  A receiver, dashboard, vault, or agent belongs to the user and lives outside this repository.
-
-This is automated export, not restore or two-way sync. A NOOP-operated receiver, accounts, server
-read-back, remote writes, or making app behaviour depend on endpoint availability remain out of
-scope. The feature stays Experimental until its Android background behaviour is proven quiet and
-reliable in real-world use.
 
 ## Proposing a scope change
 
 Scope changes are deliberate, not incidental. If you believe one of the out-of-scope areas should move,
 open an issue that names the constraint it touches and how it would be satisfied — don't open the PR
-first. A "WHOOP has it" argument, on its own, is not a reason: NOOP is a clean-room, offline, anonymous
+first. A "WHOOP has it" argument, on its own, is not a reason: NOOP is a clean-room, offline-first, anonymous
 tool, not a WHOOP clone.

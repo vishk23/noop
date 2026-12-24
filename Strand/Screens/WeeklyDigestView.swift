@@ -3,6 +3,7 @@ import StrandDesign
 import StrandAnalytics
 import WhoopStore
 import Foundation
+import StrandCore
 
 // MARK: - Weekly Digest (#208)
 //
@@ -29,6 +30,7 @@ enum WeeklyDigestSource {
     /// it to the pure engine.
     static func digest(from days: [DailyMetric],
                        anchorDay: String,
+                       restTraits: RestTraitLookup,
                        effortDisplayFactor: Double = UnitPrefs.currentEffortDisplayFactor()) -> WeeklyDigest {
         var charge: [String: Double] = [:]
         var effort: [String: Double] = [:]
@@ -39,22 +41,24 @@ enum WeeklyDigestSource {
             if let v = d.recovery { charge[d.day] = v }
             if let v = d.strain   { effort[d.day] = v }
             // Rest = the sleep-performance composite, recomputed on the persisted day.
-            if let r = restScore(for: d) { rest[d.day] = r }
+            if let r = restScore(for: d, restTraits: restTraits) { rest[d.day] = r }
             if let v = d.restingHr { rhr[d.day] = Double(v) }
             if let v = d.avgHrv    { hrv[d.day] = v }
         }
         return WeeklyDigestEngine.build(
             byMetric: [.charge: charge, .effort: effort, .rest: rest, .rhr: rhr, .hrv: hrv],
             anchorDay: anchorDay,
-            effortDisplayFactor: effortDisplayFactor)
+            effortDisplayFactor: effortDisplayFactor,
+            // The training-week choice, so this digest and the weekly goals count the same days.
+            firstWeekday: TrainingPreferences.firstWeekday)
     }
 
     /// The 0–100 Rest composite for a persisted day, via AnalyticsEngine's display-path
     /// helper (duration-vs-need / efficiency / restorative / consistency). Returns nil
     /// for a day with no in-bed sleep / missing efficiency, so non-sleep days are simply
     /// absent from the Rest series.
-    private static func restScore(for d: DailyMetric) -> Double? {
-        AnalyticsEngine.Rest.composite(daily: d)
+    private static func restScore(for d: DailyMetric, restTraits: RestTraitLookup) -> Double? {
+        AnalyticsEngine.Rest.composite(daily: d, inputs: restTraits.inputs(forDay: d.day))
     }
 }
 
@@ -66,7 +70,8 @@ struct WeeklyDigestCard: View {
     @EnvironmentObject var repo: Repository
 
     var body: some View {
-        let digest = WeeklyDigestSource.digest(from: repo.days, anchorDay: Repository.localDayKey(Date()))
+        let digest = WeeklyDigestSource.digest(from: repo.days, anchorDay: Repository.localDayKey(Date()),
+                                                restTraits: repo.restTraits)
         if digest.isEmpty {
             EmptyView()
         } else {
@@ -83,6 +88,9 @@ struct WeeklyDigestCard: View {
 /// The weekly digest as a full screen (for a sidebar `.digest` case).
 struct WeeklyDigestView: View {
     @EnvironmentObject var repo: Repository
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
 
     var body: some View {
         ScreenScaffold(title: "Week in review",
@@ -94,17 +102,24 @@ struct WeeklyDigestView: View {
                        // until those rows are promoted to direct children.
                        lazy: true) {
             if repo.days.isEmpty {
-                ComingSoon(what: repo.loaded
-                    ? "A weekly digest needs a few days of history. Wear your strap or import your WHOOP export in Data Sources."
-                    : "Loading your history…")
+                if repo.loaded {
+                    ComingSoon(what: "A weekly digest needs a few days of history. Wear your strap or import your WHOOP export in Data Sources.",
+                               action: ("Open Data Sources", { router.openDataSources() }))
+                } else {
+                    ComingSoon.loading("Loading your history…", title: "Reading your history")
+                }
             } else {
-                let digest = WeeklyDigestSource.digest(from: repo.days, anchorDay: Repository.localDayKey(Date()))
+                let digest = WeeklyDigestSource.digest(from: repo.days, anchorDay: Repository.localDayKey(Date()),
+                                                restTraits: repo.restTraits)
                 if digest.isEmpty {
                     DataPendingNote(
                         title: "No readings this week yet",
                         message: "Once this week has a day or two of data, your week-in-review appears here.")
                 } else {
                     VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+                        // The goals review lives here rather than in a second review screen (goals
+                        // plan §12.4): last week's goals, how they went, and next week's adjustments.
+                        GoalsReviewBlock(period: .week)
                         WeeklyDigestContent(digest: digest, compact: false)
                     }
                 }
@@ -117,12 +132,13 @@ struct WeeklyDigestView: View {
 
 extension WeeklyMetric {
     /// The display name in the current locale. `WeeklyMetric.label` is the English name the
-    /// pure StrandAnalytics narration uses, so the UI resolves its own through the catalogue.
+    /// pure StrandAnalytics narration uses, so the UI resolves its own: the three scores through
+    /// `DomainTheme.productName`, the name Today's rings show, and the rest through the catalogue.
     var localizedName: String {
         switch self {
-        case .charge: return String(localized: "Charge")
-        case .effort: return String(localized: "Effort")
-        case .rest:   return String(localized: "Rest")
+        case .charge: return DomainTheme.charge.productName
+        case .effort: return DomainTheme.effort.productName
+        case .rest:   return DomainTheme.rest.productName
         case .rhr:    return String(localized: "Resting HR")
         case .hrv:    return String(localized: "HRV")
         }
@@ -136,15 +152,12 @@ func weeklyDigestRangeLabel(_ digest: WeeklyDigest) -> String {
     "\(weeklyDigestShortDate(digest.weekStart))–\(weeklyDigestShortDate(digest.weekEnd))"
 }
 
-/// "Jun 8" from "2026-06-08", via the engine's own pure parse (no Calendar).
+/// "Jun 8" or "8. Nov." from "2026-06-08", through the engine's own pure parse.
 private func weeklyDigestShortDate(_ ymd: String) -> String {
-    guard let (_, month, day) = WeeklyDigestEngine.parseYMD(ymd) else { return ymd }
-    let months = [String(localized: "Jan"), String(localized: "Feb"), String(localized: "Mar"),
-                  String(localized: "Apr"), String(localized: "May"), String(localized: "Jun"),
-                  String(localized: "Jul"), String(localized: "Aug"), String(localized: "Sep"),
-                  String(localized: "Oct"), String(localized: "Nov"), String(localized: "Dec")]
-    let name = (1...12).contains(month) ? months[month - 1] : "\(month)"
-    return "\(name) \(day)"
+    guard let (year, month, day) = WeeklyDigestEngine.parseYMD(ymd),
+          let date = Calendar(identifier: .gregorian).date(from: DateComponents(year: year, month: month, day: day))
+    else { return ymd }
+    return date.formatted(.dateTime.month(.abbreviated).day().locale(AppLanguage.activeLocale))
 }
 
 /// The inner content shared by the card and the full screen. `compact` trims the
@@ -153,6 +166,15 @@ struct WeeklyDigestContent: View {
     let digest: WeeklyDigest
     var compact: Bool = false
     var showsHeader: Bool = true
+    /// iOS compact row only: draw the three week means as Liquid Today's organic rings instead of the
+    /// gauges. Trends sets it while Liquid is the Today style; the shared PNG and other hosts keep gauges.
+    var liquidRings: Bool = false
+    /// Optional content placed directly under the three scores, before the focal points (Trends puts
+    /// the week's goal results here).
+    var afterScores: AnyView? = nil
+    /// Off where the page already says what changed (Trends' "What changed" in the new design), so the
+    /// week's focal sentences do not repeat it over a different span.
+    var showsDetail: Bool = true
 
     /// The Effort display scale (#268), so the Week-in-review Effort gauge matches the Today tile
     /// and the Trends small-multiple instead of being stuck on "of 100". Charge/Rest stay 0–100.
@@ -187,8 +209,10 @@ struct WeeklyDigestContent: View {
             // The three headline scores, each with a domain-tinted gauge and week-over-week context.
             scoreRow
 
+            if let afterScores { afterScores }
+
             // Focal points + secondary signals + balance footer in one frosted card.
-            detailCard
+            if showsDetail { detailCard }
         }
     }
 
@@ -252,6 +276,15 @@ struct WeeklyDigestContent: View {
                             }
                         }
                     }
+                } else if liquidRings {
+                    DigestOrganicRingRow(items: summaries.map { summary in
+                        DigestOrganicRingRow.Item(
+                            summary: summary,
+                            domain: domain(for: summary.metric),
+                            deltaSigned: DigestScoreCard.signedDelta(summary, deltaText: deltaText(summary)),
+                            deltaTone: chipTone(summary),
+                            accessibility: rowAccessibility(summary, effortScale: effortScale))
+                    }, effortScale: effortScale)
                 } else {
                     // Align from the shared label/gauge rows. Optional content below one gauge must
                     // never shift that gauge relative to its neighbours.
@@ -306,8 +339,8 @@ struct WeeklyDigestContent: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if hasFocal {
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(digest.focalPoints.enumerated()), id: \.offset) { _, line in
-                                focalRow(line)
+                            ForEach(Array(digest.focalDetails.enumerated()), id: \.offset) { _, point in
+                                focalRow(point.localizedLine)
                             }
                         }
                     }
@@ -406,7 +439,7 @@ struct WeeklyDigestContent: View {
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textTertiary)
             }
-            Text(digest.balance.sentence)
+            Text(digest.balance.localizedSentence)
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -440,9 +473,9 @@ struct WeeklyDigestContent: View {
         // used to fall back to a bare "0.1" which, once the card prepended "−", looked like a
         // truncated number rather than a change.
         if let pct = s.weekOverWeek.pctChange {
-            return abs(pct) >= 1 ? "\(Int(abs(pct).rounded()))%" : "<1%"
+            return abs(pct) >= 1 ? UnitFormatter.percent(abs(pct)) : UnitFormatter.percentText("<1")
         }
-        return "<1%"
+        return UnitFormatter.percentText("<1")
     }
 
     /// Tone: good moves green, bad moves rose, flat/uncomparable grey — folding in
@@ -645,12 +678,115 @@ private struct DigestScoreCard: View {
     }
 
     /// The week-over-week delta carrying a +/− so the TrendChip infers its arrow.
-    private var deltaSigned: String {
+    private var deltaSigned: String { Self.signedDelta(summary, deltaText: deltaText) }
+
+    static func signedDelta(_ summary: WeeklyMetricSummary, deltaText: String) -> String {
         guard summary.weekOverWeek.current.n > 0, summary.weekOverWeek.previous.n > 0 else { return deltaText }
         let sign = summary.wowDelta > 0 ? "+" : (summary.wowDelta < 0 ? "−" : "")
         return "\(sign)\(deltaText)"
     }
 }
+
+// MARK: - Organic ring row (Liquid Today style)
+
+#if os(iOS)
+/// The compact digest's three week means drawn as Liquid Today's organic rings, under one shared frame
+/// clock like the Today hero. Same numbers, labels and week-over-week chips as the gauge row; only the
+/// gauge is swapped. No dividers: the rings' glow is meant to overlap a neighbour's slot.
+/// Analysis migration required: no. Presentation only.
+private struct DigestOrganicRingRow: View {
+    struct Item {
+        let summary: WeeklyMetricSummary
+        let domain: DomainTheme
+        let deltaSigned: String
+        let deltaTone: Color
+        let accessibility: String
+    }
+
+    let items: [Item]
+    let effortScale: EffortScale
+    @State private var rowWidth: CGFloat = 0
+
+    var body: some View {
+        let diameter = LiquidHeroRingLayout.diameter(rowWidth: rowWidth)
+        let hitDiameter = LiquidHeroRingLayout.hitDiameter(rowWidth: rowWidth)
+        OrganicScoreHeroClock(dataReady: true) { frame in
+            HStack(alignment: .top, spacing: LiquidHeroRingLayout.slotSpacing) {
+                ForEach(items, id: \.summary.metric.rawValue) { item in
+                    cell(item, frame: frame, diameter: diameter, hitDiameter: hitDiameter)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: DigestRingRowWidthKey.self, value: proxy.size.width)
+            }
+        )
+        .onPreferenceChange(DigestRingRowWidthKey.self) { measured in
+            Task { @MainActor in
+                guard measured > 0, abs(measured - rowWidth) > 0.5 else { return }
+                rowWidth = measured
+            }
+        }
+        .padding(.vertical, NoopMetrics.space2)
+    }
+
+    private func cell(_ item: Item, frame: OrganicScoreFrame, diameter: CGFloat, hitDiameter: CGFloat) -> some View {
+        let summary = item.summary
+        let isEffort = summary.metric == .effort
+        let mean: Double? = summary.thisWeek.n > 0 ? summary.thisWeek.mean : nil
+        // Effort follows the 0–100 / 0–21 toggle and reads to one decimal, as the gauge did.
+        let score = mean.map { isEffort ? UnitFormatter.effortValue($0, scale: effortScale) : $0 }
+        let maxValue: Double = isEffort && effortScale == .whoop ? 21 : 100
+        let metric: OrganicScoreMetric = summary.metric == .charge ? .charge : (isEffort ? .effort : .rest)
+        let tint: Color
+        switch metric {
+        // The new design keeps Charge in its one colour wherever it is drawn (Today, the Charge page, the weekly
+        // report), so the same week cannot read green on one page and orange here. The band is a word there.
+        case .charge: tint = mean.map { NoopVisualStyle.skin == .forge ? StrandPalette.chargeColor : StrandPalette.chargeRingColor($0) }
+            ?? StrandPalette.organicMissing
+        case .effort: tint = StrandPalette.organicEffort
+        default:      tint = StrandPalette.organicRest
+        }
+        return VStack(spacing: NoopMetrics.space1) {
+            Text(verbatim: summary.metric.localizedName)
+                .font(NoopVisualStyle.skin == .forge ? StrandFont.subhead.weight(.semibold) : StrandFont.overline)
+                .tracking(NoopVisualStyle.skin == .forge ? 0 : StrandFont.overlineTracking)
+                .textCase(NoopVisualStyle.skin == .forge ? nil : .uppercase)
+                .foregroundStyle(NoopVisualStyle.skin == .forge ? StrandPalette.textPrimary : item.domain.color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            ScoreRing(
+                model: OrganicScoreVisualModel.resolve(metric: metric, value: score, scaleMaximum: maxValue),
+                tint: tint,
+                score: score,
+                decimals: isEffort ? 1 : 0,
+                frame: frame,
+                diameter: diameter,
+                hitDiameter: hitDiameter,
+                // Its own memory, so returning to Today does not count the daily rings up from these.
+                memoKey: "weekly-digest-\(metric.rawValue)"
+            )
+            .frame(width: hitDiameter, height: diameter)
+            if summary.weekOverWeek.current.n > 0 && summary.weekOverWeek.previous.n > 0 {
+                TrendChip(text: item.deltaSigned, color: item.deltaTone)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.accessibility)
+    }
+}
+
+/// The width the compact digest gives its organic ring row.
+private struct DigestRingRowWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+#endif
 
 private extension View {
     @ViewBuilder
@@ -718,3 +854,69 @@ private func previewDigest() -> WeeklyDigest {
     .preferredColorScheme(.dark)
 }
 #endif
+
+// MARK: - Localized digest lines
+
+/// The digest's statements in the reader's language. The engine stays free of localisation and keeps
+/// its English sentences for logs and tests; the screen renders from the same facts.
+extension WeeklyFocalPoint {
+    var localizedLine: String {
+        switch self {
+        case let .mover(metric, rising, percent, points, thisAverage, lastAverage, goodness):
+            let label = metric.localizedLabel
+            let amount: String
+            if let percent {
+                amount = (Double(percent) / 100).formatted(.percent.locale(AppLanguage.activeLocale))
+            } else {
+                let number = UnitFormatter.localizedMark(String(format: "%.1f", points ?? 0))
+                amount = metric.unit.isEmpty ? String(localized: "\(number) points") : "\(number) \(metric.unit)"
+            }
+            let line = rising
+                ? String(localized: "\(label) is up \(amount) on last week (average \(thisAverage), was \(lastAverage)).")
+                : String(localized: "\(label) is down \(amount) on last week (average \(thisAverage), was \(lastAverage)).")
+            switch goodness {
+            case 1: return line + " " + String(localized: "A good sign.")
+            case -1: return line + " " + String(localized: "Worth a look.")
+            default: return line
+            }
+        case let .balance(read):
+            return read.localizedSentence
+        case let .tooEarly(days):
+            return String(localized: "Day \(days) of this week, too early to compare it with last week.")
+        case let .lastWeekSparse(days):
+            return String(localized: "Last week has data for only \(days) of 7 days, so the comparison is rough.")
+        case let .steadyRest(spread):
+            let number = UnitFormatter.localizedMark(String(format: "%.1f", spread))
+            return String(localized: "A steady week: Rest held even (±\(number) points) and nothing moved much.")
+        case .steady:
+            return String(localized: "A steady week: nothing moved much from last week.")
+        }
+    }
+}
+
+extension WeeklyMetric {
+    var localizedLabel: String {
+        switch self {
+        case .charge: return String(localized: "Charge")
+        case .effort: return String(localized: "Effort")
+        case .rest: return String(localized: "Rest")
+        case .rhr: return String(localized: "Resting HR")
+        case .hrv: return String(localized: "HRV")
+        }
+    }
+}
+
+extension BalanceRead {
+    var localizedSentence: String {
+        switch self {
+        case .overreaching:
+            return String(localized: "Your Effort outpaced your Charge this week. Watch for a dip in recovery.")
+        case .balanced:
+            return String(localized: "Effort and Charge tracked together this week, a load you can keep up.")
+        case .underloaded:
+            return String(localized: "You carried more Charge than you spent this week, so there is room to push if you want it.")
+        case .insufficient:
+            return String(localized: "Not enough Effort and Charge days this week to read your balance.")
+        }
+    }
+}

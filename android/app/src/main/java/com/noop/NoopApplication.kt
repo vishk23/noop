@@ -9,6 +9,7 @@ import com.noop.ble.SourceCoordinator
 import com.noop.ble.SourceIdentity
 import com.noop.ble.WhoopBleClient
 import com.noop.ble.WhoopModel
+import com.noop.data.ActiveDeviceResolution
 import com.noop.data.DeviceRegistry
 import com.noop.data.WhoopDatabase
 import com.noop.data.WhoopRepository
@@ -44,30 +45,91 @@ class NoopApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Cold start to Today's first values, for Perfetto (`NoopTrace`, W2-7).
+        NoopTrace.launchBegan()
         // Install before any app-owned startup work so even an early failure is preserved for the
         // recovery screen on the next launch.
         CrashCapture.install(this)
+        // A native crash, a hang or a memory kill on screen ended the last run without the handler (#81).
+        CrashCapture.recordSystemExit(this)
+        // Before any thread of the app's own: a screen must never meet state younger than itself.
+        com.noop.ui.SharedUiState.prepare(this)
+        // #91: the cache is trimmed once it passes its budget, off the main thread.
+        Thread({ runCatching { com.noop.storage.CacheJanitor.run(this) } }, "cache-janitor").start()
+        // The core's ChatGPT sign-in is copied to the encrypted store after every coach call.
+        com.noop.ai.ChatGptCredentialSync.install(this)
+        if (com.noop.core.CoreExerciseMedia.downloadId(this) > 0) com.noop.core.CoreExerciseMedia.enqueueInstall(this)
         // #1008: pin the pre-change Overnight-only default for existing installs before anything
         // reads it. Idempotent; a no-op on fresh installs and on every launch after the first.
         com.noop.ui.NoopPrefs.migrateContinuousHrvOvernightDefault(this)
+        // The Coach starts off on a fresh install, as on iOS, and stays on for an install that already used it.
+        com.noop.ui.NoopPrefs.migrateCoachEnabledDefault(this)
         // #2185: a stress widget placed by an older version fired its `onEnabled` long before the
         // scheduler existed, so the receiver hook alone would never reach it. Enqueued with KEEP, so
         // this is a no-op once a schedule exists, and the worker retires itself when no widget is
         // placed — which is what stops this costing anything for an install that has never had one.
         com.noop.widget.StressWidgetRefresh.ensureScheduled(this)
+        // The personal stress lens survives the process, so a widget wake after the app was killed reads it
+        // instead of folding thirty days of heart rate again (review 2026-12-08).
+        com.noop.ui.StressLensCache.disk = com.noop.ui.StressLensCache.PrefsDisk(this)
         // #2556: the stale-battery warning needs a wake that does NOT depend on the BLE link, because the
         // case it exists for is a strap that stopped talking. Scheduled here rather than beside a widget
         // so it does not inherit that widget's lifecycle. KEEP, so this is a no-op once scheduled.
         com.noop.notif.StaleBatteryWorker.ensureScheduled(this)
+        // The store gives its free pages back with a VACUUM at night while charging (the core decides when it is
+        // worth it). KEEP, so this is a no-op once scheduled.
+        com.noop.core.StoreCompactionWorker.ensureScheduled(this)
+        // Fork (DX23876), Android plan D-5: load the shared Swift core on the main thread (its main actor binds
+        // there) and log its recipe; nothing reads it yet.
+        com.noop.core.SwiftCore.start(this)
+        // The core's daily pass paces and spaces itself while no NOOP screen is in front, as on iOS.
+        com.noop.core.CoreForeground.install(this)
+        // The home-screen widgets follow what the store takes in, so a night scored in the background reaches them.
+        com.noop.widget.WidgetRefresh.start(this)
+        com.noop.ble.TrainingSensorHub.install(this) { ble.externalLog(it) }
+        // Android without Room (docs/fork/android/CORE-ONLY-PLAN.md): the data access runs in the core's store,
+        // and the core scores every day. There is no Kotlin scoring: a build without the core shows no scores.
+        com.noop.core.CoreDb.init(this)
+        // Quiet Hours can open the sleep store on its worker. Swift must load on the main thread first.
+        com.noop.notif.QuietHoursDnd.restore(this)
+        com.noop.core.CoreMath.enabled = { com.noop.core.SwiftCore.available }
+        // The Body page's and the journal's reminders re-arm at their clock time, as iOS refreshes them on launch.
+        // Off the main thread and after the core started: the weigh-in reminder asks the core (`weight.nextReminder`),
+        // which opens the store and runs on the core's main actor, and from here that hung the app on its splash
+        // screen at every launch (#101).
+        kotlin.concurrent.thread(name = "reminder-refresh", isDaemon = true) {
+            runCatching { com.noop.notif.BodyMeasurementReminder.refresh(this) }
+            runCatching { com.noop.notif.JournalReminder.refresh(this) }
+        }
+        // The tiles' fixed tables (units, colours), so the first Today draws with them and no screen waits for them.
+        kotlin.concurrent.thread(name = "tile-tables", isDaemon = true) { runCatching { com.noop.core.CoreTile.warm() } }
+        // The diet plan into the core's defaults, where the shared coach looks for it (2026-11-30), off the main thread.
+        kotlin.concurrent.thread(name = "plan-mirror", isDaemon = true) {
+            runCatching { com.noop.core.CoreDietPlan.mirror(com.noop.core.CoreDietPlan.load(this)) }
+        }
+        // The old journal catalogue and caffeine card intakes into the core's journal, once (journal plan
+        // 2026-12-07); the core's own cursor makes later launches a no-op. Off the main thread.
+        kotlin.concurrent.thread(name = "journal-adopt", isDaemon = true) {
+            runCatching { com.noop.core.CoreJournal.adoptLegacy(this) }
+        }
+        com.noop.analytics.SleepStageHealer.coreRestage = { id, start, end ->
+            val experiment = com.noop.ble.PuffinExperiment.from(this)
+            com.noop.core.CoreMath.restage(id, start, end, experiment.sleepStagerMethod, experiment.motionAwareWake,
+                                           experiment.sleepStagingRecipe)
+        }
     }
 
-    /** Process-wide Room-backed store. One instance shared by the UI and the background service. */
+    /** Process-wide repository: journal and water use the shared core; remaining classic data stays in Room. */
     val repository: WhoopRepository by lazy {
-        WhoopRepository(WhoopDatabase.get(this))
+        WhoopRepository.from(this)
     }
 
     /** Process-wide device registry over the same Room DB — the single source of the active device id. */
-    val deviceRegistry: DeviceRegistry by lazy { DeviceRegistry(WhoopDatabase.get(this)) }
+    val deviceRegistry: DeviceRegistry by lazy {
+        WhoopDatabase.get(this).let { db ->
+            DeviceRegistry(db, com.noop.core.CoreInputLanes(this, db), com.noop.core.CoreDeviceData)
+        }
+    }
 
     /**
      * Active device id, resolved once at startup from the registry and falling back to the legacy
@@ -106,6 +168,25 @@ class NoopApplication : Application() {
     }
 
     /**
+     * Follow the registry after something re-pointed the active device behind this process's back, and
+     * follow it with BOTH things that hold the id: this handle and the live source.
+     *
+     * The merge of several WHOOP entries used to move only the source. The registry then read
+     * `whoop-<serial>` while this handle still said `my-whoop`, an id the merge had just emptied, so the
+     * scoring pass and the screens worked under a device with no days and Today reported "No data" until
+     * the process was restarted (#53, finding 2). Which id that is, is [ActiveDeviceResolution]'s
+     * answer, so the merge and serial adoption cannot drift apart.
+     */
+    suspend fun adoptActiveDeviceFromRegistry() {
+        val active = ActiveDeviceResolution.resolve(
+            registrySays = runCatching { deviceRegistry.activeDeviceId() }.getOrNull(),
+            inUse = activeDeviceId,
+        )
+        onActiveDeviceAdopted(active)
+        sourceCoordinator.reconcileActiveDevice(active)
+    }
+
+    /**
      * The id the BLE client should stamp WHOOP samples with at startup (#1881).
      *
      * [activeDeviceId] answers "which device did the user select", which is NOT the same question once a
@@ -117,22 +198,60 @@ class NoopApplication : Application() {
      * Fail-open: an unreadable registry or an unclassifiable row keeps today's behaviour. Only a
      * POSITIVELY non-WHOOP active device falls back to the legacy id. Swift twin: `BLEManager.bootstrapStore`.
      */
-    private fun whoopStartupDeviceId(): String {
+    private fun whoopStartupDeviceId(): String = whoopStartupIdCache ?: resolveWhoopStartupDeviceId()
+
+    /** [whoopStartupDeviceId] as [warmStartupIds] resolved it off the main thread, or null before that ran. */
+    @Volatile private var whoopStartupIdCache: String? = null
+
+    /** Whether [warmStartupIds] has run, so the first screen and the BLE client read both ids without blocking. */
+    @Volatile var startupIdsReady: Boolean = false
+        private set
+
+    /**
+     * Resolves, OFF the main thread, the two registry reads the first screen needs: [activeDeviceId] and the BLE
+     * client's [whoopStartupDeviceId]. Both are blocking core queries, and on the first launch after an update the
+     * core is still opening (and migrating) its store, so on Main they parked the UI thread in `runBlocking` until
+     * Android killed the app (field ANR traces 2026-12-12: AppViewModel.<init> → `ble` → activeDeviceId →
+     * runBlocking, with SwiftCore.openStore still running). The core's main actor drains on that same thread, which
+     * can turn the wait into a deadlock, as in #101. MainActivity runs this before it composes the app.
+     */
+    fun warmStartupIds() {
+        check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) { "warmStartupIds blocks: call it off Main" }
+        if (startupIdsReady) return
+        activeDeviceId
+        whoopStartupIdCache = resolveWhoopStartupDeviceId()
+        startupIdsReady = true
+    }
+
+    private fun resolveWhoopStartupDeviceId(): String {
         val id = activeDeviceId
         val rows = runCatching { runBlocking { deviceRegistry.all() } }.getOrNull() ?: return id
         val row = rows.firstOrNull { it.id == id } ?: return id
         return if (SourceIdentity.isWhoop(row)) id else WhoopBleClient.DEFAULT_DEVICE_ID
     }
 
+    /**
+     * [ble] only if something built it already. Building it reads the registry, which waits for the core to open its
+     * store, so a notification, a phone call or a Quick Settings tile that wakes the process asks this one from the
+     * main thread. Null means the same as a client with no link: no strap is connected in this process.
+     */
+    val bleIfBuilt: WhoopBleClient? get() = if (lazyBle.isInitialized()) lazyBle.value else null
+
     /** Process-wide BLE client. Owns the GATT connection and outlives any single Activity/ViewModel. */
-    val ble: WhoopBleClient by lazy {
+    val ble: WhoopBleClient get() = lazyBle.value
+
+    private val lazyBle: Lazy<WhoopBleClient> = lazy {
         val startupId = whoopStartupDeviceId()
         WhoopBleClient(
             applicationContext,
             repository = repository,
             deviceId = startupId,
+            // On a thread of its own: with push set up, the core checks the stored address first, and an offload ends
+            // on the main thread.
             successfulOffloadSink = {
-                SelfHostedPushScheduler.enqueueAfterSuccessfulOffload(applicationContext)
+                kotlin.concurrent.thread(name = "push-enqueue", isDaemon = true) {
+                    runCatching { SelfHostedPushScheduler.enqueueAfterSuccessfulOffload(applicationContext) }
+                }
             },
         ).apply {
             // #1881: the same fact seeds the connect gate, closing the launch race where the radio can
@@ -192,6 +311,24 @@ class NoopApplication : Application() {
         )
     }
 
+    /**
+     * One WHOOP entry (fork): the merge of extra WHOOP entries into the one WHOOP entry. It sits here and
+     * not on the Devices screen because a merge of a large history runs for minutes and leaving the screen
+     * must not abort it. Decides nothing itself; the core does (`WhoopRowFold`).
+     */
+    val whoopMerge: com.noop.ui.WhoopMergeRunner by lazy {
+        com.noop.ui.WhoopMergeRunner(
+            core = com.noop.ui.WhoopMergeRunner.coreCalls,
+            // Bound first, then the live link: the strap records under the surviving id while older rows
+            // are still moving.
+            retarget = { sourceCoordinator.retargetActiveWhoop() },
+            // A merge is a rare event, so its evidence goes into the strap log the wearer can share
+            // whether or not Test Centre is on.
+            log = { ble.externalLog(it) },
+            onFinished = { adoptActiveDeviceFromRegistry() },
+        )
+    }
+
     /** The WHOOP family last seen advertising, persisted by [WhoopBleClient.persistSelectedModel] under
      *  "noop.selectedWhoopModel" in the shared noop_prefs store. Defaults to [WhoopModel.WHOOP4] when
      *  unset or unparseable (the historical connect() default), so a fresh install is unchanged. Used to
@@ -213,6 +350,10 @@ class NoopApplication : Application() {
 
     companion object {
         @Volatile private var instance: NoopApplication? = null
+
+        /** The process's application, for a helper with no context of its own (`ConversationGate`); null before
+         *  attach. */
+        internal fun current(): NoopApplication? = instance
 
         /** Resolve app-owned UI copy from composable and non-composable presentation helpers alike. */
         fun localizedString(@StringRes id: Int, vararg formatArgs: Any): String {

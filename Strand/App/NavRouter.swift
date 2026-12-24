@@ -1,5 +1,54 @@
 import SwiftUI
 import Combine
+import StrandDesign
+
+/// One tapped notification: the page it leads to (`NotificationRoute`) and what it was about.
+struct NotificationTap: Equatable {
+    let id = UUID()
+    var page: NotificationRoute.Page
+    /// The message of the app's list it announced.
+    var messageId: String?
+    /// The workout it is about (the workout summary).
+    var workout: Workout?
+
+    struct Workout: Equatable { var startTs: Int; var sport: String }
+
+    /// What `userInfo` of a posted notification says, read once for both Apple shells.
+    init(identifier: String, userInfo: [AnyHashable: Any], lettersOn: Bool) {
+        page = NotificationRoute.page(identifier: identifier, voice: userInfo[VoiceGate.voiceKey] as? String,
+                                      lettersOn: lettersOn)
+        if AppMessageKind(rawValue: identifier) != nil {
+            messageId = userInfo[TrainingNotificationGate.userInfoKey] as? String
+        }
+        if let start = userInfo[Self.workoutStartKey] as? Int, let sport = userInfo[Self.workoutSportKey] as? String {
+            workout = Workout(startTs: start, sport: sport)
+        }
+    }
+
+    static let workoutStartKey = "noop.workoutStartTs"
+    static let workoutSportKey = "noop.workoutSport"
+}
+
+/// Hands a tapped notification to the shell once it is `ready` (the first-run pages are done), also when the tap
+/// started the app and was there before the shell was.
+struct NotificationTapHost: ViewModifier {
+    @EnvironmentObject private var router: NavRouter
+    var ready = true
+    let open: (NotificationTap) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { take(ready: ready) }
+            .onChangeCompat(of: router.tappedNotification) { _ in take(ready: ready) }
+            .onChangeCompat(of: ready) { take(ready: $0) }
+    }
+
+    private func take(ready: Bool) {
+        guard ready, let tap = router.tappedNotification else { return }
+        router.tappedNotification = nil
+        open(tap)
+    }
+}
 
 // MARK: - NavRouter
 //
@@ -28,13 +77,45 @@ final class NavRouter: ObservableObject {
         case trends
         case activeWorkout
         case liveSession
+        case breathe
         case journal
+        /// The import hub. Every "no data yet" state on the app explains that a WHOOP export in Data
+        /// Sources fills the screen — this is what lets them offer a button instead of directions.
+        case dataSources
+        /// The Sleep screen. Raised when the coach withholds a brief because last night's wake time
+        /// looks truncated: the card offers "Fix it" and this is what takes the wearer to the editor
+        /// rather than leaving them to find it.
+        case sleep
+        /// Today's energy detail. Used by the dedicated iOS Home/Lock-Screen widget.
+        case energy
+        /// The Food page. Used by the iOS Nutrition widget (owner, 2026-11-25).
+        case food
         /// #1862: the Coach screen, opened from the Today Coach launcher sheet once the user picks a
         /// suggestion or submits the composer. The launcher deliberately owns no send/stream/consent
         /// surface of its own — it hands the question to the one screen that already has them.
         /// Also the K5 scheduled morning-brief notification's tap-through target.
         case coach
         case alarms
+        /// The goals overview, or one goal's detail when `requestedGoalId` is set. Used by the goal
+        /// widget, the lock-screen goal accessories, the goal notifications and Siri.
+        case goals
+        /// One detail screen pushed on Today's stack (`requestedTodayRoute`): where the fitness widgets
+        /// (HRV, resting HR, weight, workouts, training load, steps, vitals) land, the same screens their
+        /// cards on Today open.
+        case todayDetail
+        /// Settings → Lab, the page with the experimental switches. A feature introduction in the bell
+        /// links here as `lab.<feature>`, so each introduction stays its own inbox row.
+        case lab
+        /// Backup & Sync, from the bell's notice that the backups would be deleted with the app.
+        case backupSync
+        /// How it works, the guide page (`HelpCatalog`): from the tour, a tip or the coach.
+        case howItWorks
+        /// Today's morning letter, from the morning talk card (plan "lebendig": the letter no longer opens by itself).
+        case morningLetter
+        /// Yesterday's journal page, from the morning talk card once its question is answered.
+        case journalYesterday
+        /// The Health tab, from the vitals widget (2026-12-17: the Health Monitor it opened is gone).
+        case healthTab
 
         var id: String { rawValue }
 
@@ -42,6 +123,7 @@ final class NavRouter: ObservableObject {
         /// Updates inbox route a tapped item generically (e.g. a `.reading` item's "trends") without the
         /// inbox knowing every shell. Unknown keys return nil → the inbox just dismisses.
         init?(deepLinkKey: String) {
+            if deepLinkKey.hasPrefix("lab.") { self = .lab; return }
             self.init(rawValue: deepLinkKey)
         }
     }
@@ -54,12 +136,51 @@ final class NavRouter: ObservableObject {
     /// in the iOS shell). The shell presents it, then resets this to false.
     @Published var quickActionsRequested = false
 
+    /// Consumed by the active Today design to present its existing draft-based editor.
+    @Published var presentTodayCustomization = false
+
+    /// A place a help topic's "Show me" asked for (`HelpTarget`). The iOS shell closes what covers it and
+    /// opens the place, then resets this to nil. One funnel for the guide page, the coach and the tips.
+    @Published var requestedHelpTarget: HelpTarget?
+
+    /// Consumed by Today's bell: open the notifications page, for a help topic's "Show me".
+    @Published var presentUpdatesInbox = false
+
+    /// One-shot, consumed by the Sleep tab: open its "Add a sleep" sheet (Plus › Sleep and the tab's own list). The
+    /// shell selects the Sleep tab first, so adding a sleep never goes through the old sleep page.
+    @Published var presentSleepAdd = false
+
+    func open(help target: HelpTarget) { requestedHelpTarget = target }
+
+    /// A tapped notification, until the shell opened its page. Kept here rather than sent as an event, so a tap that
+    /// starts the app is still there once the shell stands and the first-run pages are done.
+    @Published var tappedNotification: NotificationTap?
+    /// When the last one was tapped: a page that opens by itself (the morning journal, a letter) waits then.
+    private(set) var lastNotificationTap: Date?
+
+    func open(notification tap: NotificationTap) {
+        lastNotificationTap = Date()
+        tappedNotification = tap
+    }
+
+    /// Whether the app was just opened through a notification.
+    func openedByNotification(now: Date = Date()) -> Bool {
+        lastNotificationTap.map { now.timeIntervalSince($0) < 15 } ?? false
+    }
+
     /// One-shot: `LiveView` reads this on appear to present the in-exercise screen for an already-running
     /// workout (routing alone only reaches the Live root), then clears it. A normal Live visit is
     /// unaffected, since the flag is only raised by `openActiveWorkout()` from the Today indicator card.
     /// The #238 "a workout just started" transition trigger never fires for a session that is already in
     /// flight, so this is the one path that re-opens the live workout for an existing session.
     @Published var presentActiveWorkout = false
+
+    /// One-shot: `LiquidTodayView` reads this to actually present the Live Session cover, since routing
+    /// alone (`requestedDestination = .liveSession`) only switches the shell to Today — where the session
+    /// screen is local `@State`, not reachable from outside. Without this, the coach chat's "Live Session"
+    /// action chip looked wired but did nothing beyond a tab switch (#P3). Consumed and cleared by
+    /// `LiquidTodayView.consumeLiveSessionRequest()`.
+    @Published var presentLiveSession = false
 
     /// Ask the shell to open the quick-action sheet (Live HR · workout · journal · breathe).
     func requestQuickActions() { quickActionsRequested = true }
@@ -84,10 +205,15 @@ final class NavRouter: ObservableObject {
     /// presents the in-exercise screen even when the workout is already running, in one tap from the Today
     /// indicator card. The flag is consumed (and cleared) by `LiveView.consumeActiveWorkoutRequest()`.
     func openActiveWorkout() { presentActiveWorkout = true; requestedDestination = .activeWorkout }
-    /// Open a Live Session (silent guardian, beta). The Liquid Today entry presents the session screen
-    /// directly today; this route exists for deep-link parity so a future shell/inbox item can raise it
-    /// the same way as every other destination.
-    func openLiveSession() { requestedDestination = .liveSession }
+    /// Open a Live Session (silent guardian, beta): route to Today AND raise the one-shot flag so
+    /// `LiquidTodayView` actually presents the session cover, the same `presentActiveWorkout` pattern
+    /// `openActiveWorkout()` uses. Consumed by `LiquidTodayView.consumeLiveSessionRequest()`, which
+    /// no-ops if the beta toggle is off rather than presenting a feature the user turned off.
+    func openLiveSession() { presentLiveSession = true; requestedDestination = .liveSession }
+    /// Open Breathe. Raised by the coach chat's action row (P6) so a reply that suggests calming down
+    /// leads somewhere in one tap instead of "go find it in the menu yourself".
+    func openBreathe() { requestedDestination = .breathe }
+
     /// A journal day-offset (daysBack; -1 = Tomorrow) the Today journal widget deep-linked to, so tapping
     /// a SPECIFIC day's bar opens the journal at THAT day instead of always today (#656). InsightsView
     /// consumes it on appear and clears it back to nil. nil = open at today (the default).
@@ -99,5 +225,72 @@ final class NavRouter: ObservableObject {
     func openJournal(day offset: Int? = nil) {
         pendingJournalDayOffset = offset
         requestedDestination = .journal
+    }
+
+    /// Open Data Sources (import a WHOOP / Apple Health / Mi Fitness export). Both shells already had
+    /// the destination — `MoreDestination.dataSources` on iPhone, a sidebar row on macOS — but no route
+    /// to reach it from a screen, which is why the empty states could only describe the way there.
+    func openDataSources() { requestedDestination = .dataSources }
+    /// Open the Sleep screen, where last night's wake time can be corrected.
+    func openSleep() { requestedDestination = .sleep }
+    /// Open the expenditure detail behind Today's Energy card.
+    func openEnergy() { requestedDestination = .energy }
+    func openFood() { requestedDestination = .food }
+
+    /// Posted by a What's New card's button with the link target as the object. The router listens, so
+    /// the sheet needs no router of its own, whichever screen presented it.
+    static let changelogLinkNotification = Notification.Name("noop.openChangelogLink")
+    private var changelogLinkObserver: AnyCancellable?
+    /// A destination asked for by a view that holds no router (a Momentum row's way on), by its raw value.
+    static let destinationNotification = Notification.Name("noop.openDestination")
+    private var destinationObserver: AnyCancellable?
+
+    /// Asks the shell for `destination` from anywhere.
+    static func request(_ destination: Destination) {
+        NotificationCenter.default.post(name: destinationNotification, object: destination.rawValue)
+    }
+
+    init() {
+        destinationObserver = NotificationCenter.default
+            .publisher(for: Self.destinationNotification)
+            .compactMap { ($0.object as? String).flatMap(Destination.init(rawValue:)) }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.requestedDestination = $0 }
+        changelogLinkObserver = NotificationCenter.default
+            .publisher(for: Self.changelogLinkNotification)
+            .compactMap { $0.object as? String }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] target in self?.open(changelogTarget: target) }
+    }
+
+    /// Route a What's New link: the goals explainer, or any destination with a deep-link key.
+    func open(changelogTarget target: String) {
+        switch target {
+        case "goals.intro": openGoalsIntro()
+        case "goals": openGoals()
+        default:
+            if let destination = Destination(deepLinkKey: target) { requestedDestination = destination }
+        }
+    }
+
+    /// Open the goals overview with its explainer on top.
+    func openGoalsIntro() {
+        GoalsIntroRequest.request()
+        openGoals()
+    }
+
+    /// The weekly or monthly goal a `.goals` request should open, if one.
+    @Published var requestedGoalId: UUID?
+    /// The screen `.todayDetail` pushes on Today's stack.
+    @Published var requestedTodayRoute: TabRoute?
+
+    func openTodayDetail(_ route: TabRoute) {
+        requestedTodayRoute = route
+        requestedDestination = .todayDetail
+    }
+    /// Open the goals overview, or one goal's detail.
+    func openGoals(goalId: UUID? = nil) {
+        requestedGoalId = goalId
+        requestedDestination = .goals
     }
 }

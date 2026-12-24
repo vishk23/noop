@@ -1,0 +1,407 @@
+{
+  "_comment": "Questions for the coach's meaning-based question routing (plan 2026-12-12, package 3), in every app language. 'anchors' train the classifier, 'tests' are held out and never train it. Tools/coach_routes/build_route_vectors.py embeds both with the shipped Nomic model and writes Strand/AI/CoachRouteWeights.swift and Packages/NoopCoreJNI/Tests/NoopCoreTests/CoachRouteChecks.swift.",
+  "anchors": {
+    "history": {
+      "en": [
+        "How has my resting heart rate changed over the past year?",
+        "Show me my sleep trend over the last few months.",
+        "How did my HRV develop over the past six months?"
+      ],
+      "de": [
+        "Wie hat sich mein Ruhepuls im letzten Jahr verändert?",
+        "Zeig mir meinen Schlaf der letzten Monate im Verlauf.",
+        "Wie hat sich meine HRV in den letzten sechs Monaten entwickelt?"
+      ],
+      "es": [
+        "¿Cómo ha cambiado mi frecuencia cardíaca en reposo durante el último año?",
+        "Muéstrame la evolución de mi sueño en los últimos meses.",
+        "¿Cómo evolucionó mi VFC en los últimos seis meses?"
+      ],
+      "fr": [
+        "Comment ma fréquence cardiaque au repos a-t-elle évolué sur l'année passée ?",
+        "Montre-moi l'évolution de mon sommeil ces derniers mois.",
+        "Comment ma VFC a-t-elle évolué ces six derniers mois ?"
+      ],
+      "it": [
+        "Com'è cambiata la mia frequenza cardiaca a riposo nell'ultimo anno?",
+        "Mostrami l'andamento del mio sonno negli ultimi mesi.",
+        "Com'è evoluta la mia HRV negli ultimi sei mesi?"
+      ],
+      "pl": [
+        "Jak zmieniało się moje tętno spoczynkowe w ostatnim roku?",
+        "Pokaż mi, jak wyglądał mój sen w ostatnich miesiącach.",
+        "Jak zmieniało się moje HRV przez ostatnie pół roku?"
+      ],
+      "pt-PT": [
+        "Como mudou a minha frequência cardíaca em repouso no último ano?",
+        "Mostra-me a evolução do meu sono nos últimos meses.",
+        "Como evoluiu a minha VFC nos últimos seis meses?"
+      ],
+      "ru": [
+        "Как изменился мой пульс в покое за последний год?",
+        "Покажи, как менялся мой сон за последние месяцы.",
+        "Как менялась моя ВСР за последние полгода?"
+      ],
+      "zh-Hans": [
+        "过去一年我的静息心率有什么变化？",
+        "给我看看最近几个月我的睡眠趋势。",
+        "过去六个月我的心率变异性是怎么变化的？"
+      ],
+      "zh-Hant": [
+        "過去一年我的靜息心率有什麼變化？",
+        "給我看看最近幾個月我的睡眠趨勢。",
+        "過去六個月我的心率變異性是怎麼變化的？"
+      ]
+    },
+    "workouts": {
+      "en": [
+        "How many workouts did I do in the last three months?",
+        "List my training sessions from last year.",
+        "When was my last strength session before this week?"
+      ],
+      "de": [
+        "Wie viele Trainings habe ich in den letzten drei Monaten gemacht?",
+        "Liste meine Trainingseinheiten aus dem letzten Jahr auf.",
+        "Wann war meine letzte Krafteinheit vor dieser Woche?"
+      ],
+      "es": [
+        "¿Cuántos entrenamientos hice en los últimos tres meses?",
+        "Enumera mis sesiones de entrenamiento del año pasado.",
+        "¿Cuándo fue mi última sesión de fuerza antes de esta semana?"
+      ],
+      "fr": [
+        "Combien d'entraînements ai-je faits ces trois derniers mois ?",
+        "Liste mes séances d'entraînement de l'année dernière.",
+        "Quand était ma dernière séance de musculation avant cette semaine ?"
+      ],
+      "it": [
+        "Quanti allenamenti ho fatto negli ultimi tre mesi?",
+        "Elenca le mie sessioni di allenamento dell'anno scorso.",
+        "Quando è stata la mia ultima sessione di forza prima di questa settimana?"
+      ],
+      "pl": [
+        "Ile treningów zrobiłem w ostatnich trzech miesiącach?",
+        "Wypisz moje sesje treningowe z zeszłego roku.",
+        "Kiedy był mój ostatni trening siłowy przed tym tygodniem?"
+      ],
+      "pt-PT": [
+        "Quantos treinos fiz nos últimos três meses?",
+        "Lista as minhas sessões de treino do ano passado.",
+        "Quando foi a minha última sessão de força antes desta semana?"
+      ],
+      "ru": [
+        "Сколько тренировок я сделал за последние три месяца?",
+        "Перечисли мои тренировки за прошлый год.",
+        "Когда была моя последняя силовая тренировка до этой недели?"
+      ],
+      "zh-Hans": [
+        "过去三个月我做了多少次训练？",
+        "列出我去年的训练记录。",
+        "这周之前我最后一次力量训练是什么时候？"
+      ],
+      "zh-Hant": [
+        "過去三個月我做了多少次訓練？",
+        "列出我去年的訓練紀錄。",
+        "這週之前我最後一次力量訓練是什麼時候？"
+      ]
+    },
+    "catalog": {
+      "en": [
+        "What data do you have about me?",
+        "What do you remember about me?",
+        "Which metrics are recorded for me?"
+      ],
+      "de": [
+        "Welche Daten hast du über mich?",
+        "Was weißt du alles über mich?",
+        "Welche Werte werden bei mir aufgezeichnet?"
+      ],
+      "es": [
+        "¿Qué datos tienes sobre mí?",
+        "¿Qué recuerdas de mí?",
+        "¿Qué métricas se registran de mí?"
+      ],
+      "fr": [
+        "Quelles données as-tu sur moi ?",
+        "De quoi te souviens-tu à mon sujet ?",
+        "Quelles métriques sont enregistrées pour moi ?"
+      ],
+      "it": [
+        "Quali dati hai su di me?",
+        "Cosa ricordi di me?",
+        "Quali parametri vengono registrati per me?"
+      ],
+      "pl": [
+        "Jakie dane masz na mój temat?",
+        "Co o mnie pamiętasz?",
+        "Jakie parametry są u mnie rejestrowane?"
+      ],
+      "pt-PT": [
+        "Que dados tens sobre mim?",
+        "O que te lembras sobre mim?",
+        "Que métricas são registadas para mim?"
+      ],
+      "ru": [
+        "Какие данные у тебя есть обо мне?",
+        "Что ты помнишь обо мне?",
+        "Какие показатели у меня записываются?"
+      ],
+      "zh-Hans": [
+        "你有我的哪些数据？",
+        "你记得关于我的什么？",
+        "系统为我记录了哪些指标？"
+      ],
+      "zh-Hant": [
+        "你有我的哪些資料？",
+        "你記得關於我的什麼？",
+        "系統為我記錄了哪些指標？"
+      ]
+    },
+    "logs": {
+      "en": [
+        "What did I write in my journal about caffeine?",
+        "How often did I log alcohol in my diary?",
+        "Show my mood entries from my journal last month."
+      ],
+      "de": [
+        "Was habe ich in meinem Journal über Koffein eingetragen?",
+        "Wie oft habe ich Alkohol im Tagebuch notiert?",
+        "Zeig mir meine Stimmungseinträge im Journal vom letzten Monat."
+      ],
+      "es": [
+        "¿Qué anoté en mi diario sobre la cafeína?",
+        "¿Cuántas veces registré alcohol en mi diario?",
+        "Muéstrame mis entradas de ánimo del diario del mes pasado."
+      ],
+      "fr": [
+        "Qu'ai-je noté dans mon journal sur la caféine ?",
+        "Combien de fois ai-je noté de l'alcool dans mon journal ?",
+        "Montre-moi mes entrées d'humeur du journal le mois dernier."
+      ],
+      "it": [
+        "Cosa ho scritto nel mio diario sulla caffeina?",
+        "Quante volte ho annotato l'alcol nel diario?",
+        "Mostrami le voci sull'umore nel diario del mese scorso."
+      ],
+      "pl": [
+        "Co zapisałem w dzienniku o kofeinie?",
+        "Jak często notowałem alkohol w dzienniku?",
+        "Pokaż moje wpisy o nastroju w dzienniku z zeszłego miesiąca."
+      ],
+      "pt-PT": [
+        "O que escrevi no meu diário sobre cafeína?",
+        "Quantas vezes registei álcool no diário?",
+        "Mostra-me as entradas de humor do diário do mês passado."
+      ],
+      "ru": [
+        "Что я записывал в дневник о кофеине?",
+        "Как часто я отмечал алкоголь в дневнике?",
+        "Покажи мои записи о настроении в дневнике за прошлый месяц."
+      ],
+      "zh-Hans": [
+        "我在日志里关于咖啡因写了什么？",
+        "我在日记里记录过几次喝酒？",
+        "给我看看上个月日志里关于心情的记录。"
+      ],
+      "zh-Hant": [
+        "我在日誌裡關於咖啡因寫了什麼？",
+        "我在日記裡記錄過幾次喝酒？",
+        "給我看看上個月日誌裡關於心情的紀錄。"
+      ]
+    },
+    "none": {
+      "en": [
+        "Should I train hard today?",
+        "How did I sleep last night?",
+        "Give me tips to fall asleep faster.",
+        "What does my resting heart rate tell me?",
+        "What is my recovery right now?",
+        "Make me a training plan for next week."
+      ],
+      "de": [
+        "Soll ich heute hart trainieren?",
+        "Wie habe ich letzte Nacht geschlafen?",
+        "Gib mir Tipps, um schneller einzuschlafen.",
+        "Was sagt mir mein Ruhepuls?",
+        "Wie ist meine Erholung gerade?",
+        "Mach mir einen Trainingsplan für nächste Woche."
+      ],
+      "es": [
+        "¿Debería entrenar fuerte hoy?",
+        "¿Cómo dormí anoche?",
+        "Dame consejos para dormirme más rápido.",
+        "¿Qué me dice mi frecuencia cardíaca en reposo?",
+        "¿Cómo está mi recuperación ahora mismo?",
+        "Hazme un plan de entrenamiento para la próxima semana."
+      ],
+      "fr": [
+        "Est-ce que je devrais m'entraîner dur aujourd'hui ?",
+        "Comment ai-je dormi cette nuit ?",
+        "Donne-moi des conseils pour m'endormir plus vite.",
+        "Que m'indique ma fréquence cardiaque au repos ?",
+        "Où en est ma récupération en ce moment ?",
+        "Fais-moi un plan d'entraînement pour la semaine prochaine."
+      ],
+      "it": [
+        "Dovrei allenarmi duramente oggi?",
+        "Come ho dormito stanotte?",
+        "Dammi consigli per addormentarmi prima.",
+        "Cosa mi dice la mia frequenza cardiaca a riposo?",
+        "Com'è il mio recupero in questo momento?",
+        "Fammi un piano di allenamento per la prossima settimana."
+      ],
+      "pl": [
+        "Czy powinienem dziś mocno trenować?",
+        "Jak spałem ostatniej nocy?",
+        "Daj mi wskazówki, jak szybciej zasnąć.",
+        "Co mówi mi moje tętno spoczynkowe?",
+        "Jak wygląda teraz moja regeneracja?",
+        "Zrób mi plan treningowy na przyszły tydzień."
+      ],
+      "pt-PT": [
+        "Devo treinar forte hoje?",
+        "Como dormi esta noite?",
+        "Dá-me dicas para adormecer mais depressa.",
+        "O que me diz a minha frequência cardíaca em repouso?",
+        "Como está a minha recuperação agora?",
+        "Faz-me um plano de treino para a próxima semana."
+      ],
+      "ru": [
+        "Стоит ли мне сегодня тренироваться интенсивно?",
+        "Как я спал прошлой ночью?",
+        "Дай советы, как быстрее засыпать.",
+        "О чём говорит мой пульс в покое?",
+        "Как сейчас моё восстановление?",
+        "Составь мне план тренировок на следующую неделю."
+      ],
+      "zh-Hans": [
+        "我今天应该高强度训练吗？",
+        "我昨晚睡得怎么样？",
+        "给我一些更快入睡的建议。",
+        "我的静息心率说明了什么？",
+        "我现在的恢复情况怎么样？",
+        "给我做一个下周的训练计划。"
+      ],
+      "zh-Hant": [
+        "我今天應該高強度訓練嗎？",
+        "我昨晚睡得怎麼樣？",
+        "給我一些更快入睡的建議。",
+        "我的靜息心率說明了什麼？",
+        "我現在的恢復情況怎麼樣？",
+        "給我做一個下週的訓練計畫。"
+      ]
+    }
+  },
+  "tests": {
+    "history": {
+      "en": "Has my HRV gone up or down since last spring?",
+      "de": "Ist meine HRV seit dem letzten Frühjahr gestiegen oder gefallen?",
+      "es": "¿Mi peso ha bajado desde el verano pasado?",
+      "fr": "Mon poids a-t-il baissé depuis l'été dernier ?",
+      "it": "Il mio sonno è migliorato rispetto all'anno scorso?",
+      "pl": "Czy moja waga spadła od zeszłego lata?",
+      "pt-PT": "O meu sono melhorou em relação ao ano passado?",
+      "ru": "Мой вес снизился с прошлого лета?",
+      "zh-Hans": "和去年相比，我的睡眠变好了吗？",
+      "zh-Hant": "和去年相比，我的睡眠變好了嗎？"
+    },
+    "workouts": {
+      "en": "When did I last go running before this month?",
+      "de": "Wie oft war ich dieses Jahr laufen?",
+      "es": "¿Cuántas veces fui a correr este año?",
+      "fr": "Combien de fois suis-je allé courir cette année ?",
+      "it": "Quante volte sono andato a correre quest'anno?",
+      "pl": "Ile razy biegałem w tym roku?",
+      "pt-PT": "Quantas vezes fui correr este ano?",
+      "ru": "Сколько раз я бегал в этом году?",
+      "zh-Hans": "今年我跑了几次步？",
+      "zh-Hant": "今年我跑了幾次步？"
+    },
+    "catalog": {
+      "en": "Which of my measurements can you see?",
+      "de": "Welche meiner Messwerte kannst du sehen?",
+      "es": "¿Cuáles de mis mediciones puedes ver?",
+      "fr": "Lesquelles de mes mesures peux-tu voir ?",
+      "it": "Quali delle mie misurazioni puoi vedere?",
+      "pl": "Które z moich pomiarów widzisz?",
+      "pt-PT": "Quais das minhas medições consegues ver?",
+      "ru": "Какие из моих измерений ты видишь?",
+      "zh-Hans": "你能看到我的哪些测量数据？",
+      "zh-Hant": "你能看到我的哪些測量資料？"
+    },
+    "logs": {
+      "en": "Did I note feeling stressed in my journal this week?",
+      "de": "Habe ich diese Woche im Journal Stress eingetragen?",
+      "es": "¿Anoté estrés en mi diario esta semana?",
+      "fr": "Ai-je noté du stress dans mon journal cette semaine ?",
+      "it": "Ho annotato stress nel mio diario questa settimana?",
+      "pl": "Czy zapisałem w tym tygodniu stres w dzienniku?",
+      "pt-PT": "Registei stress no meu diário esta semana?",
+      "ru": "Отмечал ли я стресс в дневнике на этой неделе?",
+      "zh-Hans": "这周我在日志里记录过压力吗？",
+      "zh-Hant": "這週我在日誌裡記錄過壓力嗎？"
+    },
+    "none": {
+      "en": [
+        "Is a rest day a good idea after yesterday's run?",
+        "What is my Charge today?",
+        "Explain what HRV means.",
+        "Plan a workout for tomorrow morning."
+      ],
+      "de": [
+        "Ist nach dem Lauf gestern ein Ruhetag sinnvoll?",
+        "Wie hoch ist meine Charge heute?",
+        "Erklär mir, was HRV bedeutet.",
+        "Plane mir ein Training für morgen früh."
+      ],
+      "es": [
+        "¿Es buena idea un día de descanso después de correr ayer?",
+        "¿Cuál es mi Charge hoy?",
+        "Explícame qué significa la VFC.",
+        "Planifica un entrenamiento para mañana por la mañana."
+      ],
+      "fr": [
+        "Un jour de repos est-il une bonne idée après la course d'hier ?",
+        "Quelle est ma Charge aujourd'hui ?",
+        "Explique-moi ce que signifie la VFC.",
+        "Prévois un entraînement pour demain matin."
+      ],
+      "it": [
+        "È una buona idea un giorno di riposo dopo la corsa di ieri?",
+        "Qual è la mia Charge oggi?",
+        "Spiegami cosa significa HRV.",
+        "Pianifica un allenamento per domani mattina."
+      ],
+      "pl": [
+        "Czy dzień odpoczynku to dobry pomysł po wczorajszym biegu?",
+        "Jaki mam dziś Charge?",
+        "Wyjaśnij mi, co oznacza HRV.",
+        "Zaplanuj mi trening na jutro rano."
+      ],
+      "pt-PT": [
+        "Um dia de descanso é boa ideia depois da corrida de ontem?",
+        "Qual é a minha Charge hoje?",
+        "Explica-me o que significa a VFC.",
+        "Planeia um treino para amanhã de manhã."
+      ],
+      "ru": [
+        "Стоит ли сделать день отдыха после вчерашней пробежки?",
+        "Какой у меня сегодня Charge?",
+        "Объясни, что означает ВСР.",
+        "Спланируй тренировку на завтра утром."
+      ],
+      "zh-Hans": [
+        "昨天跑步后今天休息一天好吗？",
+        "我今天的 Charge 是多少？",
+        "给我解释一下 HRV 是什么意思。",
+        "帮我安排明天早上的训练。"
+      ],
+      "zh-Hant": [
+        "昨天跑步後今天休息一天好嗎？",
+        "我今天的 Charge 是多少？",
+        "給我解釋一下 HRV 是什麼意思。",
+        "幫我安排明天早上的訓練。"
+      ]
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import SwiftUI
 import StrandDesign
+import StrandAnalytics
 #if os(iOS)
 import UIKit
 #elseif os(macOS)
@@ -21,17 +22,18 @@ struct SmartAlarmView: View {
     // alarm over BLE) and the behavior store (the alarm's persisted on/time/weekdays).
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var behavior: BehaviorStore
+    /// The Apple Watch is the active device: the alarm then rings on the watch, not on a strap.
+    @EnvironmentObject private var repo: Repository
+    private var watchActive: Bool { repo.activeDeviceIsAppleWatch }
 
     @State private var windDownOn = WindDownNudge.isEnabled
     /// Shown when the user flips the nudge on but notifications are denied at the OS level — the reminder
     /// can never fire, so we revert the switch and point them to Settings instead of failing silently.
     @State private var showNotifDeniedAlert = false
-    /// Earliest wake time the nudge is derived from (minutes since midnight). Seeded from the store.
-    @State private var wakeMinutes = WindDownNudge.wakeMinutes
-
-    // PR#554 (MumiZed) — per-day wake overrides. `perDayOn` reflects whether ANY override is set; the
-    // `overrides` map mirrors the store so the pickers stay in sync. Additive: with none set, the nudge
-    // behaves exactly as before (one wake time for every evening).
+    // One wake schedule for the whole screen: the base time is `behavior.smartAlarmMinutes` (mirrored into
+    // `WindDownNudge`), and these per-day overrides (PR#554) are read by both the strap alarm (#1864) and the
+    // reminder. `perDayOn` reflects whether ANY override is set; `overrides` mirrors the store so the
+    // pickers stay in sync.
     @State private var perDayOn = WindDownNudge.hasPerDayOverrides
     @State private var overrides: [Int: Int] = WindDownNudge.perDayWakeOverrides
 
@@ -39,73 +41,105 @@ struct SmartAlarmView: View {
     // FrameRouter). ≥2 = the strap is persistently refusing the alarm (a corrupted clock/alarm register),
     // which the strapRejectedCard surfaces with reset guidance. @AppStorage so it updates live.
     @AppStorage("alarm.rejectStreak") private var alarmRejectStreak = 0
+    /// The 5.0/MG strap alarm's opt-in (Test Centre calls it "Protocol probes"). The alarm is all it switches on.
+    @AppStorage(PuffinExperiment.defaultsKey) private var whoop5AlarmAllowed = false
     /// Calendar weekday numbers laid out Monday-first (Mon…Sun → 2,3,4,5,6,7,1), matching AutomationsView.
-    private static let weekdayOrder = [2, 3, 4, 5, 6, 7, 1]
+    private nonisolated static let weekdayOrder = [2, 3, 4, 5, 6, 7, 1]
 
     var body: some View {
         // #766: retitled to "Alarms" because it now holds BOTH the strap's silent wake-alarm and the
         // evening wind-down reminder, so naming it "Wind-Down" undersold it. One surface, clearly labelled.
         ScreenScaffold(title: "Alarms",
-                       subtitle: "Your strap wake-alarm and the evening wind-down reminder, in one place.") {
+                       subtitle: classicOnlySubtitle("Your strap wake-alarm and the evening wind-down reminder, in one place.")) {
+            // The wake schedule comes first because both features below are read from it: the strap alarm
+            // buzzes at it, the reminder is timed back from it. The honesty note closes the screen rather
+            // than splitting the two features, and still sits below the alarm it describes.
             VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
                 windowHero
-                strapAlarmCard
-                strapRejectedCard   // #34: only shows when the strap keeps refusing the alarm
-                honestyCard
-                windDownCard
+                if Self.forge {
+                    // New design: when it goes off first, then the alarm, the schedule and the evening.
+                    if !watchActive { strapRejectedCard }
+                    ForgeSectionHeading(watchActive ? "Watch wake-alarm" : "Strap wake-alarm")
+                    strapAlarmCard
+                    if behavior.smartAlarmEnabled && strapAlarmWillArm && !watchActive {
+                        ForgeSectionHeading("When the strap will not wake you")
+                        strapAlarmLimitsCard
+                    }
+                    ForgeSectionHeading("Schedule")
+                    wakeScheduleCard
+                    ForgeSectionHeading("Evening")
+                    windDownCard
+                    DisclosureGroup {
+                        honestyCard
+                    } label: {
+                        Text(watchActive ? "The watch alarm is a plain alarm" : "The strap alarm is a silent buzz, not a sound")
+                            .font(StrandFont.subhead.weight(.semibold))
+                            .foregroundStyle(StrandPalette.textPrimary)
+                    }
+                    .tint(StrandPalette.textSecondary)
+                } else {
+                    wakeScheduleCard
+                    strapAlarmCard
+                    if !watchActive { strapRejectedCard }   // #34: only shows when the strap keeps refusing the alarm
+                    if behavior.smartAlarmEnabled && strapAlarmWillArm && !watchActive { strapAlarmLimitsCard }
+                    windDownCard
+                    honestyCard
+                }
             }
         }
+        .pagePicture("alarm.fill", accent: "moon.fill", tint: StrandPalette.restColor)
+        .onAppear(perform: unifyWakeTimesOnce)
         .alert(String(localized: "Notifications are off"), isPresented: $showNotifDeniedAlert) {
-            Button(String(localized: "Open Settings")) { Self.openNotificationSettings() }
+            Button(String(localized: "Open Settings")) { NotificationAccess.openSettings() }
             Button(String(localized: "Not now"), role: .cancel) {}
         } message: {
             Text("Turn on notifications for NOOP in Settings to get your wind-down reminder.")
         }
     }
 
-    /// Deep-link to the OS notification settings so a user who denied can flip it back on — the system
-    /// permission dialog only appears once, so Settings is the only recovery path.
-    private static func openNotificationSettings() {
-        #if os(iOS)
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-        }
-        #elseif os(macOS)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
-            NSWorkspace.shared.open(url)
-        }
-        #endif
-    }
-
     // A small Rest-tinted hero — the wind-down readout as a clean time pairing (wind-down → wake)
     // over a scenic Rest backdrop, so a glance gives the night's shape. It's about winding down to
     // sleep, so it reads in the Rest world (indigo) rather than the brand-green chrome below.
+    private static var forge: Bool { NoopVisualStyle.skin == .forge }
+
     private var windowHero: some View {
         ZStack {
-            ScenicHeroBackground(domain: .rest)
-                .clipShape(RoundedRectangle(cornerRadius: NoopMetrics.cardRadius, style: .continuous))
+            if Self.forge {
+                FrostedCardSurface(cornerRadius: NoopMetrics.cardRadius)
+            } else {
+                ScenicHeroBackground(domain: .rest)
+                    .clipShape(RoundedRectangle(cornerRadius: NoopMetrics.cardRadius, style: .continuous))
+            }
             VStack(alignment: .leading, spacing: 12) {
+                if Self.forge {
+                    // The next wake is the page's answer, as large as it can be.
+                    Text(timeLabel(nextWakeMinutes))
+                        .font(StrandFont.rounded(56, weight: .bold).monospacedDigit())
+                        .foregroundStyle(StrandPalette.textPrimary)
+                } else {
                 Text("Tonight").strandOverline()
+                // Both figures resolve the NEXT wake, per-day override included, so a Saturday lie-in
+                // shows Saturday's pair rather than the base time or a blank.
+                let wake = nextWakeMinutes
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
                     heroTime(label: "Wind down",
-                             time: windDownOn ? timeLabel(WindDownNudge.nudgeMinuteOfDay()) : "—",
+                             time: windDownOn ? timeLabel(WindDownNudge.nudgeMinuteOfDay(forWake: wake)) : "—",
                              tint: StrandPalette.restColor)
                     Image(systemName: "arrow.right")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(StrandPalette.textTertiary)
                         .accessibilityHidden(true)
-                    // "Wake" was the wind-down INPUT wearing the name of the thing that wakes you, in the
-                    // largest type on the screen, above both cards. It is the first figure a reader sees
-                    // and it is not their alarm. Named for what it is instead.
+                    // Named "Usual wake", not "Wake": it is the schedule's time, and whether anything
+                    // actually wakes you then depends on the strap alarm, which the countdown answers.
                     heroTime(label: "Usual wake",
-                             time: timeLabel(wakeMinutes),
+                             time: timeLabel(wake),
                              tint: StrandPalette.restBright)
                     // The alarm is deliberately NOT a third figure on this arrow. The arrow is an
-                    // arithmetic pair (the nudge is derived from the usual wake time) and the alarm is
-                    // not part of that derivation, so chaining it would claim the nudge is timed for the
-                    // alarm. It gets the countdown block below instead, which also keeps the alarm time
-                    // from appearing twice in one hero.
+                    // arithmetic pair (the nudge is derived from the wake time); the alarm only buzzes at
+                    // that time on the days it is on. It gets the countdown block below instead, which
+                    // states exactly when it next fires.
                     Spacer(minLength: 0)
+                }
                 }
                 // How long until it actually goes off. "10:00" does not say whether that is nine hours
                 // away or thirty-three, which is the thing you want at a glance. It lives HERE rather
@@ -138,12 +172,28 @@ struct SmartAlarmView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                if Self.forge {
+                    if windDownOn {
+                        HStack {
+                            Label("Wind down", systemImage: "moon.zzz.fill")
+                                .font(StrandFont.subhead)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                            Spacer()
+                            Text(timeLabel(WindDownNudge.nudgeMinuteOfDay(forWake: nextWakeMinutes)))
+                                .font(StrandFont.number(17).monospacedDigit())
+                                .foregroundStyle(StrandPalette.textPrimary)
+                        }
+                    } else {
+                        Text("Usual wake").font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                    }
+                } else {
                 Text(windDownOn
-                     ? "A calm nudge \(WindDownNudge.sleepNeedMinutes / 60)h \(WindDownNudge.leadMinutes)m before your usual wake time."
+                     ? "A calm nudge \(WindDownNudge.offsetHoursMinutes.hours)h \(WindDownNudge.offsetHoursMinutes.minutes)m before your usual wake time."
                      : "Turn on the wind-down reminder below to land at your usual wake time rested.")
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(20)
         }
@@ -161,20 +211,22 @@ struct SmartAlarmView: View {
 
     // #34: shown ONLY when the strap has repeatedly reported back a different alarm time than we sent —
     // i.e. its firmware is refusing the write (a reset/corrupted clock/alarm register). Gated on the alarm
-    // being on and a rejection STREAK (≥2) so a one-off readback quirk never nags. Actionable: a strap
-    // reset via the official app clears it; the phone Clock alarm covers the gap meanwhile.
+    // being on and a rejection STREAK (≥2) so a one-off readback quirk never nags. Actionable without
+    // leaving NOOP: Devices › Restart strap reboots it (#166), and a reconnect re-sends the clock; the
+    // phone Clock alarm covers the gap meanwhile. It used to send the wearer to the official WHOOP app,
+    // which pulls a firmware update on connect and can leave the strap unusable here.
     @ViewBuilder private var strapRejectedCard: some View {
         if behavior.smartAlarmEnabled && alarmRejectStreak >= 2 {
             StrandCard(padding: 20) {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(StrandPalette.statusWarning)
+                        .foregroundStyle(StrandPalette.statusWarningForeground)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Your strap isn't accepting the alarm")
                             .font(StrandFont.headline)
                             .foregroundStyle(StrandPalette.textPrimary)
-                        Text("The strap keeps reporting a different time than NOOP sends, so its firmware alarm won't fire at your wake time — usually a strap whose clock or alarm has reset. Reset the strap in the official WHOOP app (or fully charge it and reconnect), and keep your phone's Clock alarm as your wake until it takes.")
+                        Text("The strap keeps reporting a different time than NOOP sends, so its firmware alarm won't fire at your wake time — usually a strap whose clock or alarm has reset. Restart the strap from Devices, or fully charge it and reconnect; keep your phone's Clock alarm as your wake until it takes.")
                             .font(StrandFont.footnote)
                             .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -184,14 +236,87 @@ struct SmartAlarmView: View {
         }
     }
 
+    // The cases in which an armed strap alarm does not wake anyone, each one something the arming code
+    // actually does (BLEManager.armStrapAlarm / AppModel.applySmartAlarm), not a guess about firmware:
+    // - the alarm is one absolute instant, sent when the strap connects (connectSettled) or on a change;
+    //   a strap that is out of reach in between keeps no alarm or the one that already rang;
+    // - only a WHOOP 4.0 is asked what it stored (GET_ALARM_TIME), and the rejected card above appears
+    //   when it keeps reporting another time; a 5/MG is not asked, so its refusal cannot be seen;
+    // - an empty strap cannot buzz, and a buzz off the wrist is felt by nobody.
+    // Shown only while the alarm is on and will be armed: a 5/MG without Protocol probes already reads
+    // "not armed" in the card above, and listing exceptions to an alarm that is not set would mislead.
+    private var strapAlarmLimitsCard: some View {
+        StrandCard(padding: Self.forge ? 16 : 20) {
+            VStack(alignment: .leading, spacing: NoopMetrics.space4) {
+                if !Self.forge {
+                    Text("When the strap will not wake you")
+                        .font(StrandFont.headline)
+                        .foregroundStyle(StrandPalette.textPrimary)
+                }
+                strapAlarmLimit(symbol: "antenna.radiowaves.left.and.right.slash",
+                                title: "It never reached the strap",
+                                detail: "The strap holds one wake at a time and gets it from NOOP when it connects. If it stays out of reach of this phone from the moment you set or change the alarm until your wake time, it does not get that wake.")
+                if model.whoop5Detected {
+                    strapAlarmLimit(symbol: "questionmark.circle",
+                                    title: "The strap did not keep the time",
+                                    detail: "A 5.0 or MG strap is not asked what it stored, so NOOP cannot tell whether it kept your wake time.")
+                } else {
+                    strapAlarmLimit(symbol: "clock.badge.exclamationmark",
+                                    title: "The strap did not keep the time",
+                                    detail: "Each time NOOP sends your wake time it asks the strap what it stored. If the strap keeps answering with another time or none, a warning appears on this page.")
+                }
+                strapAlarmLimit(symbol: "battery.0",
+                                title: "The battery runs empty",
+                                detail: "A strap with no charge cannot buzz. Charge it before bed when it is low.")
+                strapAlarmLimit(symbol: "hand.raised.slash",
+                                title: "It is not on your wrist",
+                                detail: "The buzz is the only signal, and you will not feel it from the bedside table.")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func strapAlarmLimit(symbol: String, title: LocalizedStringKey, detail: LocalizedStringKey) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: NoopMetrics.space3) {
+            Image(systemName: symbol)
+                .font(StrandFont.subhead)
+                .foregroundStyle(StrandPalette.textSecondary)
+                .frame(width: 22)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(StrandFont.subhead.weight(.semibold))
+                    .foregroundStyle(StrandPalette.textPrimary)
+                Text(detail)
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     // The up-front, honest note about the difference between the strap's silent buzz (above) and a loud
     // phone wake. The strap alarm is real, but it's a gentle wrist buzz, not a sound, so we say plainly
     // to keep a backup, and that the louder smart wake lives on Android.
-    private var honestyCard: some View {
+    @ViewBuilder private var honestyCard: some View {
+        if watchActive {
+            Text("Your Apple Watch rings at the time you set, as a plain alarm. It does not look for light sleep first. It needs the NOOP app on your watch, opened at least once. Keep your phone's built-in Clock alarm as your real backup.")
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, NoopMetrics.space2)
+        } else if Self.forge {
+            Text("The wake-alarm above buzzes your wrist from the strap's own firmware. It can't sound a loud alarm. We also schedule a backup notification at your wake time, but a sideloaded app can't sound a guaranteed wake on this device (that needs a critical-alert permission this build doesn't have), so Focus or silent mode can still mute it. Keep your phone's built-in Clock alarm as your real backup. NOOP's phone-based smart wake (light-sleep detection) is available on the Android app.")
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, NoopMetrics.space2)
+        } else {
         StrandCard(padding: 20) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "bell.slash")
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 6) {
                     Text("The strap alarm is a silent buzz, not a sound")
@@ -204,6 +329,7 @@ struct SmartAlarmView: View {
                 }
             }
         }
+        }
     }
 
     // MARK: - Strap silent wake-alarm (#766, moved here from Automations)
@@ -212,64 +338,50 @@ struct SmartAlarmView: View {
     // even if the phone is asleep or NOOP is closed. Lifted verbatim (behaviour intact) out of
     // AutomationsView.alarmCard so users stop conflating it with the wind-down reminder below.
     private var strapAlarmCard: some View {
-        StrandCard(padding: 20, tint: behavior.smartAlarmEnabled ? StrandPalette.accent : nil) {
+        StrandCard(padding: Self.forge ? 16 : 20, tint: behavior.smartAlarmEnabled && !Self.forge ? StrandPalette.accent : nil) {
             VStack(alignment: .leading, spacing: 16) {
+                if !Self.forge {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Morning").strandOverline()
                     HStack(spacing: 10) {
                         Image(systemName: "alarm.fill")
-                            .foregroundStyle(StrandPalette.accent)
+                            .appleInspiredMenuIcon("alarms")
                             .accessibilityHidden(true)
-                        Text("Strap wake-alarm")
+                        Text(watchActive ? "Watch wake-alarm" : "Strap wake-alarm")
                             .font(StrandFont.title2)
                             .foregroundStyle(StrandPalette.textPrimary)
                     }
                 }
+                }
 
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Wake me with a strap buzz")
+                        Text(watchActive ? "Wake me with my Apple Watch" : "Wake me with a strap buzz")
                             .font(StrandFont.body)
                             .foregroundStyle(StrandPalette.textPrimary)
-                        Text("Arms the strap to buzz at your wake time, even if NOOP is closed. Sends the exact alarm command the official app sends, confirmed buzzing on a real WHOOP 4.0 (community wire capture + on-device test, #535). Keep a backup alarm for anything you truly can't miss.")
+                        Text(watchActive ? "Your Apple Watch wakes you at your wake time, as a plain alarm at the time you set. It needs the NOOP app on your watch." : Self.forge ? "Arms the strap to buzz at your wake time, even if NOOP is closed." : "Arms the strap to buzz at your wake time, even if NOOP is closed. Sends the exact alarm command the official app sends, confirmed buzzing on a real WHOOP 4.0 (community wire capture + on-device test, #535). Keep a backup alarm for anything you truly can't miss.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textTertiary)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Toggle("", isOn: $behavior.smartAlarmEnabled)
-                        .labelsHidden().toggleStyle(.switch).tint(StrandPalette.accent)
-                        .accessibilityLabel("Wake me with a strap buzz")
+                        .labelsHidden().toggleStyle(.switch).appleInspiredTint("alarms")
+                        .accessibilityLabel(watchActive ? "Wake me with my Apple Watch" : "Wake me with a strap buzz")
                 }
                 .frame(minHeight: 42)
 
+                // The time itself lives in the wake-time card above, shared with the reminder. This card
+                // only decides WHETHER and on which days the strap buzzes at it.
                 if behavior.smartAlarmEnabled {
+                    #if os(iOS)
                     Divider().overlay(StrandPalette.hairline)
-                    HStack {
-                        Text("Wake at").font(StrandFont.body).foregroundStyle(StrandPalette.textPrimary)
-                        Spacer()
-                        DatePicker("", selection: alarmTimeBinding, displayedComponents: .hourAndMinute)
-                            .labelsHidden().datePickerStyle(.compact)
-                            // Distinct from the wind-down picker's label below. Both were "Wake time",
-                            // so VoiceOver announced the alarm and the reminder's timing input by the
-                            // same name, on the same screen, with different values.
-                            .accessibilityLabel("Strap alarm wake time")
+                    followPhoneAlarmSection
+                    #endif
+                    if !followsPhoneAlarm {
+                        Divider().overlay(StrandPalette.hairline)
+                        alarmWeekdayPicker
                     }
-                    .frame(minHeight: 42)
-                    // The per-day overrides that re-time THIS alarm (#1864) are edited under the
-                    // wind-down card, so read on its own this card can say "10:00" during a week whose
-                    // Saturday fires at 20:30. Checking your alarm is exactly what someone opens this
-                    // card to do, so the qualifier belongs against the number it qualifies. Shown only
-                    // when an override actually exists, because otherwise the picker IS the whole truth.
-                    if !overrides.isEmpty, let next = nextStrapAlarmLabel {
-                        Text("Some days have a time of their own, set under the evening reminder below. Next buzz \(next).")
-                            .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textSecondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Divider().overlay(StrandPalette.hairline)
-                    alarmWeekdayPicker
                     // #864: a WHOOP 5/MG only arms its firmware alarm when Protocol probes is on (see
                     // BLEManager.armStrapAlarm, which logs "not armed" and returns otherwise). Without this
                     // branch the card claimed "Armed on the strap itself" to a 5/MG owner whose strap was
@@ -278,24 +390,40 @@ struct SmartAlarmView: View {
                     // was truth-synced once a real 4.0 wake was confirmed (PR #535: official-app wire
                     // capture + on-device buzz by the capture author); 5/MG remains experimental, so this
                     // gated branch keeps its backup-alarm wording.
-                    if model.whoop5Detected && !PuffinExperiment.isEnabled {
-                        Text("WHOOP 5/MG strap alarms require Protocol probes (Test Centre → 5/MG protocol diagnostics). Your wake time is saved, but the strap is not armed yet. Keep a backup alarm.")
+                    if watchActive {
+                        Text("The alarm rings on your Apple Watch at your wake time. Open the NOOP app on your watch once so it can take the alarm, and keep a backup alarm for anything you cannot miss.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.statusWarning)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if model.whoop5Detected && !whoop5AlarmAllowed {
+                        // The opt-in stood three pages away under a developer's name, so wearers set a time and
+                        // slept through it. The consent is the same one, asked for where the alarm is set.
+                        Text("Your strap will not buzz yet. On a WHOOP 5.0 or MG the strap alarm is still being tested, so it has to be switched on once. Keep a second alarm for anything you cannot miss.")
+                            .font(StrandFont.footnote)
+                            .foregroundStyle(StrandPalette.statusWarningForeground)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            whoop5AlarmAllowed = true
+                            rearmStrapAlarmIfOn()
+                        } label: {
+                            Text("Switch on the strap alarm")
+                        }
+                        .buttonStyle(NoopButtonStyle(.primary, fullWidth: true))
                     } else if model.whoop5Detected {
                         // 5/MG with Protocol probes ON: the rev-4 command arms the strap. One wake was
                         // captured on an MG (#864) and one reported on a 5.0 without a log (#2464);
                         // neither repeated, so the copy simplifies both to "reported" and promises none.
-                        Text("Armed on the strap with an experimental 5/MG command. Strap-driven wakes have been reported on 5.0 and MG, but are not guaranteed. Keep a backup alarm for anything you cannot miss.")
+                        Text("The strap buzzes at your wake time. This works on many 5.0 and MG straps but is not certain yet, so keep a second alarm for anything you cannot miss.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textTertiary)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
+                        if !Self.forge {
                         Text("Armed on the strap itself, so it can buzz at your wake time even if your phone is asleep or NOOP is closed. Sends the exact alarm command the official app sends, confirmed buzzing on a real WHOOP 4.0 (community wire capture + on-device test, #535). Keep a backup alarm for anything you truly can't miss.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textTertiary)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         // #1706: ask the strap what it actually has stored. The readback was otherwise
                         // only reachable by ARMING, so anyone whose alarm is off could not produce the
                         // frame that explains a wrong reported time.
@@ -321,15 +449,128 @@ struct SmartAlarmView: View {
                 }
             }
             .onChangeCompat(of: behavior.smartAlarmEnabled) { _ in model.applySmartAlarm() }
-            .onChangeCompat(of: behavior.smartAlarmMinutes) { _ in model.applySmartAlarm() }
+            // Deselecting a day leaves its per-day time alone: the reminder still fires that evening and
+            // still reads it, and the time is back as it was if the day is selected again.
             .onChangeCompat(of: behavior.smartAlarmWeekdays) { _ in model.applySmartAlarm() }
+            .onChangeCompat(of: behavior.smartAlarmFollowsPhone) { _ in model.applySmartAlarm() }
+        }
+    }
+
+    #if os(iOS)
+    /// "Use the phone's alarm": the strap buzzes at the phone's next alarm instead of the schedule, so the wearer
+    /// sets one alarm. An iPhone does not let apps read its alarms, so a personal Shortcuts automation hands the time
+    /// over through `SetStrapAlarmIntent`; the steps to build it sit right here. When it is on, the hero's date line
+    /// says the time is the phone's; this section never repeats the time.
+    @ViewBuilder private var followPhoneAlarmSection: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Use the phone's alarm")
+                    .font(StrandFont.body)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                Text("The strap buzzes when your phone's next alarm goes off, so you only set one alarm. If no alarm is set on your phone, the strap stays quiet.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Toggle("", isOn: $behavior.smartAlarmFollowsPhone)
+                .labelsHidden().toggleStyle(.switch).appleInspiredTint("alarms")
+                .accessibilityLabel("Use the phone's alarm")
+        }
+        .frame(minHeight: 42)
+        if behavior.smartAlarmFollowsPhone {
+            if resolvedStrapAlarm(from: Date()).fire == nil {
+                Text("NOOP has no phone alarm right now, so the strap stays quiet.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    Text("Your iPhone does not let apps read its alarms, so a Shortcuts automation hands the time to NOOP each evening.")
+                    Text("1. In the Shortcuts app, open Automation and add an automation that runs every evening, for example at 21:00. Let it run without asking.")
+                    Text("2. Add the Clock action \"Get All Alarms\" and pick the alarm you wake up to.")
+                    Text("3. Add NOOP's \"Set Strap Alarm\" action with that alarm's time. On nights without an alarm, use \"Clear Strap Alarm\" instead.")
+                }
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, NoopMetrics.space2)
+            } label: {
+                Text("How to set it up")
+                    .font(StrandFont.subhead.weight(.semibold))
+                    .foregroundStyle(StrandPalette.textPrimary)
+            }
+            .tint(StrandPalette.textSecondary)
+        }
+    }
+    #endif
+
+    /// The one wake schedule on this screen: a base time plus optional per-day times.
+    ///
+    /// The strap alarm and the wind-down reminder used to hold a time each, and the two routinely
+    /// disagreed: a reporter asked outright which one would wake them. Both features now read this card,
+    /// so there is one time to set and one answer. It is shown whatever either switch says, because the
+    /// reminder alone needs a wake time just as much as the alarm does.
+    private var wakeScheduleCard: some View {
+        StrandCard(padding: Self.forge ? 16 : 20) {
+            VStack(alignment: .leading, spacing: 16) {
+                if !Self.forge {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Schedule").strandOverline()
+                    HStack(spacing: 10) {
+                        Image(systemName: "sunrise.fill")
+                            .foregroundStyle(StrandPalette.restBright)
+                            .accessibilityHidden(true)
+                        Text("Wake time")
+                            .font(StrandFont.title2)
+                            .foregroundStyle(StrandPalette.textPrimary)
+                    }
+                }
+                }
+
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Your usual wake time")
+                            .font(StrandFont.body)
+                            .foregroundStyle(StrandPalette.textPrimary)
+                        // Says when this time wakes anybody, beside the picker people actually read.
+                        Text(followsPhoneAlarm
+                             ? (watchActive
+                                ? "The wind-down reminder uses this time. Your watch alarm follows your phone's alarm instead."
+                                : "The wind-down reminder uses this time. Your strap alarm follows your phone's alarm instead.")
+                             : (watchActive
+                                ? "Your watch alarm and the wind-down reminder both use this time. It only wakes you when the watch alarm is on."
+                                : "Your strap alarm and the wind-down reminder both use this time. It only wakes you when the strap alarm is on."))
+                            .font(StrandFont.footnote)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    DatePicker("", selection: wakeBinding, displayedComponents: .hourAndMinute)
+                        .labelsHidden().datePickerStyle(.compact)
+                        .accessibilityLabel("Your usual wake time")
+                }
+                .frame(minHeight: 42)
+
+                Divider().overlay(StrandPalette.hairline)
+                perDaySection
+            }
+            // The reminder keeps its own copy of the base time; mirror every change so the two never
+            // drift apart again.
+            .onChangeCompat(of: behavior.smartAlarmMinutes) { minutes in
+                WindDownNudge.setWakeMinutes(minutes)
+                rearmStrapAlarmIfOn()
+            }
         }
     }
 
     private var windDownCard: some View {
         // Rest-tinted when armed so the active state reads in the sleep world; neutral when off.
-        StrandCard(padding: 20, tint: windDownOn ? StrandPalette.restColor : nil) {
+        StrandCard(padding: Self.forge ? 16 : 20, tint: windDownOn && !Self.forge ? StrandPalette.restColor : nil) {
             VStack(alignment: .leading, spacing: 16) {
+                if !Self.forge {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Evening").strandOverline()
                     HStack(spacing: 10) {
@@ -341,6 +582,7 @@ struct SmartAlarmView: View {
                             .foregroundStyle(StrandPalette.textPrimary)
                     }
                 }
+                }
 
                 HStack(alignment: .center, spacing: 16) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -349,12 +591,12 @@ struct SmartAlarmView: View {
                             .foregroundStyle(StrandPalette.textPrimary)
                         Text("A calm evening reminder, timed from your wake time and usual sleep need. It's a suggestion, not an alarm.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textTertiary)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Toggle("", isOn: $windDownOn)
-                        .labelsHidden().toggleStyle(.switch).tint(StrandPalette.accent)
+                        .labelsHidden().toggleStyle(.switch).appleInspiredTint("alarms")
                         .accessibilityLabel("Remind me to wind down")
                         .onChangeCompat(of: windDownOn) { on in
                             WindDownNudge.setEnabled(on) { outcome in
@@ -371,92 +613,63 @@ struct SmartAlarmView: View {
 
                 if windDownOn {
                     Divider().overlay(StrandPalette.hairline)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            // Was "Wake time", the same words the strap alarm's own picker uses one card
-                            // up. Two pickers called the same thing, holding different times, and only
-                            // one of them wakes anybody: a reporter asked outright which time would wake
-                            // them. This field is an INPUT to the reminder's arithmetic, so it is named
-                            // for what it is rather than for what it sounds like.
-                            Text("Your usual wake time")
-                                .font(StrandFont.body)
-                                .foregroundStyle(StrandPalette.textPrimary)
-                            Text("The nudge fires \(WindDownNudge.sleepNeedMinutes / 60)h \(WindDownNudge.leadMinutes)m before this.")
-                                .font(StrandFont.footnote)
-                                .foregroundStyle(StrandPalette.textTertiary)
-                            Text("This time does not wake you. It only decides when the evening reminder fires.")
-                                .font(StrandFont.footnote)
-                                .foregroundStyle(StrandPalette.textTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        DatePicker("", selection: wakeBinding, displayedComponents: .hourAndMinute)
-                            .labelsHidden()
-                            .accessibilityLabel("Your usual wake time")
-                    }
-                    Text("You'll be reminded around \(timeLabel(WindDownNudge.nudgeMinuteOfDay())).")
+                    // The next reminder, from the same next wake the hero shows, so a day with its own
+                    // time reads that day's reminder rather than the base one.
+                    Text("You'll be reminded around \(timeLabel(WindDownNudge.nudgeMinuteOfDay(forWake: nextWakeMinutes))).")
                         .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textSecondary)
-                    // Answers "so what actually wakes me?" in the one place the question gets asked,
-                    // beside the time that does not. Only shown when there IS a strap alarm to name.
+                    // Answers "so what actually wakes me?" where a reminder could be mistaken for it.
+                    // Only shown when there IS a strap alarm to name.
                     if let next = nextStrapAlarmLabel {
-                        Text("Your strap alarm is what wakes you, next on \(next).")
+                        Text(watchActive ? "Your watch alarm is what wakes you, next on \(next)." : "Your strap alarm is what wakes you, next on \(next).")
                             .font(StrandFont.footnote)
                             .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    Divider().overlay(StrandPalette.hairline)
-                    perDaySection
                 }
             }
         }
     }
 
-    // PR#554 — per-day wake overrides. A toggle reveals a per-weekday wake-time editor; with it off (or no
-    // override set) every evening uses the single wake time above. Each weekday row shows the effective wake
-    // (override or the default) and lets the user set or clear that day's time.
+    // PR#554 — per-day wake overrides. A toggle reveals a per-weekday editor; with it off (or no override set)
+    // every day uses the single wake time above. All seven days are listed whatever the alarm's weekdays:
+    // the reminder fires every evening, so a day the strap does not buzz can still need its own time.
     @ViewBuilder private var perDaySection: some View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Different wake time per day")
                     .font(StrandFont.body)
                     .foregroundStyle(StrandPalette.textPrimary)
-                // #1864 made these overrides drive the STRAP ALARM as well as the reminder, but the
-                // copy stayed written as though they only moved the nudge, and the section still sits
-                // under the wind-down card. A day set here re-times the buzz on your wrist. Saying so
-                // is the difference between a lie-in and an alarm that goes off on Saturday evening.
                 Text("Set a wake time for specific days (a lie-in at the weekend, say). These times move your strap alarm AND the evening reminder on those days.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             Toggle("", isOn: $perDayOn)
-                .labelsHidden().toggleStyle(.switch).tint(StrandPalette.accent)
+                .labelsHidden().toggleStyle(.switch).appleInspiredTint("alarms")
                 .accessibilityLabel("Different wake time per day")
                 .onChangeCompat(of: perDayOn) { on in
-                    // Turning the section OFF clears every override (so the nudge reverts to the single time);
-                    // turning it ON just reveals the editor — no override is created until the user sets one.
+                    // Turning the section OFF clears every override; turning it ON only reveals the editor.
                     if !on {
                         for weekday in 1...7 { WindDownNudge.setWakeOverride(weekday: weekday, minutes: nil) }
                         overrides = [:]
                         // #1864: re-arm the strap alarm + backup notification so they drop the per-day
                         // times and revert to the single default, matching the wind-down nudge's revert.
-                        model.applySmartAlarm()
+                        rearmStrapAlarmIfOn()
                     }
                 }
         }
         .frame(minHeight: 42)
 
         if perDayOn {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 ForEach(Self.weekdayOrder, id: \.self) { weekday in
                     weekdayOverrideRow(weekday)
                 }
             }
             .padding(.top, 4)
-            Text(untouchedDayExplainer)
+            Text("Days you leave alone use the usual wake time above.")
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -473,16 +686,10 @@ struct SmartAlarmView: View {
     /// `nextSmartAlarmDate` is the same pure resolver `applySmartAlarm` arms the strap from, so this cannot
     /// drift from what the strap is actually told.
     ///
-    /// The template formatter also follows the reader's 12/24-hour setting, unlike `timeLabel`.
+    /// Like every time on this screen it follows the Clock setting, through `NextStrapAlarm.Style`.
     private var nextStrapAlarmLabel: String? {
         guard let next = nextStrapAlarm() else { return nil }
-        let formatter = DateFormatter()
-        // `AppLanguage.activeLocale`, not `.current`: the app language is an in-app setting, so a reader
-        // running NOOP in German on an English device must get German weekday words here, while keeping
-        // their device's 24-hour convention. The same reason every other formatter in the app uses it.
-        formatter.locale = AppLanguage.activeLocale
-        formatter.setLocalizedDateFormatFromTemplate("EEEE jj:mm")
-        return formatter.string(from: next)
+        return NextStrapAlarm.Style.app.format(next, skeleton: "EEEE")
     }
 
     /// Whether switching the alarm on actually arms anything that will go off.
@@ -500,7 +707,7 @@ struct SmartAlarmView: View {
     /// A strap that is merely disconnected is NOT excluded here: `armStrapAlarm` queues and arms on
     /// reconnect, so the alarm is real and the countdown to it is true.
     private var strapAlarmWillArm: Bool {
-        !(model.whoop5Detected && !PuffinExperiment.isEnabled)
+        NextStrapAlarm.willArm(whoop5Detected: model.whoop5Detected)
     }
 
     /// The one moment every alarm readout on this screen is derived from, or nil when nothing will fire.
@@ -513,11 +720,24 @@ struct SmartAlarmView: View {
     /// `from` is a parameter so the ticking countdown re-resolves against the clock it is given rather
     /// than a `Date()` captured somewhere else.
     private func nextStrapAlarm(from now: Date = Date()) -> Date? {
-        guard behavior.smartAlarmEnabled, strapAlarmWillArm else { return nil }
-        return AppModel.nextSmartAlarmDate(minutes: behavior.smartAlarmMinutes,
-                                           weekdays: behavior.smartAlarmWeekdays,
-                                           overrides: overrides,
-                                           from: now)
+        resolvedStrapAlarm(from: now).fire
+    }
+
+    /// The next fire with where its time came from ("Use the phone's alarm"), from the same resolver.
+    private func resolvedStrapAlarm(from now: Date) -> NextStrapAlarm.Resolved {
+        NextStrapAlarm.resolve(enabled: behavior.smartAlarmEnabled, willArm: strapAlarmWillArm,
+                               minutes: behavior.smartAlarmMinutes, weekdays: behavior.smartAlarmWeekdays,
+                               overrides: overrides, followsPhone: followsPhoneAlarm,
+                               phoneAlarmEpoch: behavior.phoneAlarmEpoch, from: now)
+    }
+
+    /// "Use the phone's alarm" is an iPhone setting: a Mac has no phone alarm to follow.
+    private var followsPhoneAlarm: Bool {
+        #if os(iOS)
+        behavior.smartAlarmFollowsPhone
+        #else
+        false
+        #endif
     }
 
     /// The next alarm as a weekday, date and time: "Mon 21 Sep 10:28".
@@ -530,13 +750,14 @@ struct SmartAlarmView: View {
     /// two lines two clocks up to a tick apart, and `nextSmartAlarmDate` returns the next strictly-future
     /// fire: straddle that moment and the countdown says "less than a minute" while the stamp names
     /// tomorrow. Two lines disagreeing about one fact is the exact defect this screen exists to remove.
+    ///
+    /// The one place the screen says where the time came from when it is the phone's alarm, so the source is
+    /// stated once, beside the moment it explains.
     private func nextStrapAlarmStamp(from now: Date = Date()) -> String? {
-        nextStrapAlarm(from: now).map { date in
-            let formatter = DateFormatter()
-            formatter.locale = AppLanguage.activeLocale
-            formatter.setLocalizedDateFormatFromTemplate("EEE d MMM jj:mm")
-            return formatter.string(from: date)
-        }
+        let resolved = resolvedStrapAlarm(from: now)
+        guard let fire = resolved.fire else { return nil }
+        let stamp = NextStrapAlarm.Style.app.format(fire, skeleton: "EEE d MMM")
+        return resolved.source == .phone ? String(localized: "\(stamp), from your phone alarm") : stamp
     }
 
     /// How long until the strap alarm next buzzes, as "18 hours, 6 minutes", or nil when no alarm is set.
@@ -568,30 +789,55 @@ struct SmartAlarmView: View {
         return String(localized: "Alarm in \(span)")
     }
 
-    /// What a day with no override of its own actually does.
-    ///
-    /// There is no single fallback to show: the strap alarm falls back to its OWN time while the reminder
-    /// falls back to the usual wake time above, and a row can only display one number. It displays the
-    /// reminder's, so a day the alarm will fire at 10:00 can sit in this list reading 13:00. Naming both
-    /// beats picking one and being wrong half the time. Hoisted out of the view body to keep this screen
-    /// clear of the iOS type-check budget.
-    ///
-    /// Both base times are real settings, so `timeLabel` is right here and matches the "You'll be reminded
-    /// around ..." line directly above. `nextStrapAlarmLabel` differs on purpose: it renders a weekday too,
-    /// so it needs a date formatter regardless, and takes the reader's clock format while it is there.
-    private var untouchedDayExplainer: String {
-        guard behavior.smartAlarmEnabled else {
-            return String(localized: "Days you leave alone use the usual wake time above.")
-        }
-        let alarm = timeLabel(behavior.smartAlarmMinutes)
-        let usual = timeLabel(wakeMinutes)
-        return String(localized: "Days you leave alone keep your strap alarm at \(alarm), and time the reminder from \(usual).")
+    /// The wake minute of the next wake from now, per-day override included. Drives the hero pair and the
+    /// reminder line, so both describe the same night.
+    private var nextWakeMinutes: Int {
+        let weekday = Self.nextWakeWeekday(base: behavior.smartAlarmMinutes, overrides: overrides, now: Date())
+        return overrides[weekday] ?? behavior.smartAlarmMinutes
+    }
+
+    /// The Calendar weekday (1=Sun…7=Sat) of the next wake: today's while its wake time is still ahead,
+    /// otherwise tomorrow's. Pure so the edge around the wake minute is unit-testable.
+    nonisolated static func nextWakeWeekday(base: Int, overrides: [Int: Int], now: Date,
+                                            calendar: Calendar = .current) -> Int {
+        let today = calendar.component(.weekday, from: now)
+        let minute = calendar.component(.hour, from: now) * 60 + calendar.component(.minute, from: now)
+        return minute < (overrides[today] ?? base) ? today : today % 7 + 1
+    }
+
+    /// Older builds stored the alarm's time and the reminder's wake time separately. This picks the one
+    /// the user was actually relying on, for the one-time merge into a single schedule: the reminder's when
+    /// only the reminder was on, otherwise the alarm's, because that is the time that wakes them.
+    nonisolated static func unifiedWakeMinutes(alarmMinutes: Int, alarmEnabled: Bool,
+                                               reminderMinutes: Int, reminderEnabled: Bool) -> Int {
+        reminderEnabled && !alarmEnabled ? reminderMinutes : alarmMinutes
+    }
+
+    /// Runs the merge above once per install. Only the copy that loses changes, and with the alarm on the
+    /// alarm's copy always wins, so this can never re-time a strap alarm that is armed.
+    private func unifyWakeTimesOnce() {
+        let doneKey = "alarm.wakeTimesUnified"
+        guard !UserDefaults.standard.bool(forKey: doneKey) else { return }
+        let minutes = Self.unifiedWakeMinutes(alarmMinutes: behavior.smartAlarmMinutes,
+                                              alarmEnabled: behavior.smartAlarmEnabled,
+                                              reminderMinutes: WindDownNudge.wakeMinutes,
+                                              reminderEnabled: WindDownNudge.isEnabled)
+        if behavior.smartAlarmMinutes != minutes { behavior.smartAlarmMinutes = minutes }
+        if WindDownNudge.wakeMinutes != minutes { WindDownNudge.setWakeMinutes(minutes) }
+        UserDefaults.standard.set(true, forKey: doneKey)
+    }
+
+    /// Re-arms the strap alarm after a schedule edit, only while it is on. The schedule is now editable
+    /// with the alarm off (the reminder uses it too), and `applySmartAlarm` with the alarm off writes a
+    /// disable to the strap, which an edit to the reminder's times has no reason to send.
+    private func rearmStrapAlarmIfOn() {
+        if behavior.smartAlarmEnabled { model.applySmartAlarm() }
     }
 
     /// One weekday's override row: the day name, the effective wake time (override or default), a picker to
     /// set it, and a clear control shown only when an override exists for that day.
     private func weekdayOverrideRow(_ weekday: Int) -> some View {
-        let effective = overrides[weekday] ?? wakeMinutes
+        let effective = overrides[weekday] ?? behavior.smartAlarmMinutes
         let hasOverride = overrides[weekday] != nil
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
@@ -615,7 +861,7 @@ struct SmartAlarmView: View {
                     overrides[weekday] = nil
                     // #1864: re-arm so clearing an override reverts that day's wake to the default time
                     // on the strap alarm + backup notification too, not just the wind-down nudge.
-                    model.applySmartAlarm()
+                    rearmStrapAlarmIfOn()
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
                         .font(.system(size: 12, weight: .semibold))
@@ -630,6 +876,16 @@ struct SmartAlarmView: View {
                        displayedComponents: .hourAndMinute)
                 .labelsHidden()
                 .accessibilityLabel("\(Self.weekdayName(weekday)) wake time")
+        }
+        // A day with its own time sits on an inset fill, so the exceptions stand out from the days that
+        // just show the usual time through.
+        .padding(.horizontal, NoopMetrics.space3)
+        .padding(.vertical, NoopMetrics.space1)
+        .background {
+            if hasOverride {
+                RoundedRectangle(cornerRadius: NoopMetrics.space3, style: .continuous)
+                    .fill(StrandPalette.surfaceInset)
+            }
         }
     }
 
@@ -651,7 +907,7 @@ struct SmartAlarmView: View {
                 // #1864: re-arm the strap alarm + backup notification so the new per-day time takes
                 // effect immediately, not just the wind-down reminder. Without this the override moved
                 // only the evening nudge and left the wake on the default time.
-                model.applySmartAlarm()
+                rearmStrapAlarmIfOn()
             }
         )
     }
@@ -664,26 +920,8 @@ struct SmartAlarmView: View {
         return (1...7).contains(dow) ? names[dow - 1] : String(localized: "Day \(dow)")
     }
 
-    // Bridges the minutes-since-midnight store to a DatePicker's Date, persisting + rescheduling.
-    private var wakeBinding: Binding<Date> {
-        Binding(
-            get: {
-                var c = DateComponents()
-                c.hour = wakeMinutes / 60
-                c.minute = wakeMinutes % 60
-                return Calendar.current.date(from: c) ?? Date()
-            },
-            set: { date in
-                let c = Calendar.current.dateComponents([.hour, .minute], from: date)
-                let m = (c.hour ?? 7) * 60 + (c.minute ?? 0)
-                wakeMinutes = m
-                WindDownNudge.setWakeMinutes(m)
-            }
-        )
-    }
-
     private func timeLabel(_ minutes: Int) -> String {
-        String(format: "%02d:%02d", minutes / 60, minutes % 60)
+        NextStrapAlarm.timeOfDay(minutes: minutes)
     }
 
     // MARK: - Strap alarm weekday picker (#766, moved here from Automations, behaviour intact)
@@ -711,8 +949,8 @@ struct SmartAlarmView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Bridges the strap alarm's minutes-since-midnight store to a DatePicker's Date.
-    private var alarmTimeBinding: Binding<Date> {
+    /// Bridges the shared wake time (stored as the strap alarm's minutes since midnight) to a DatePicker.
+    private var wakeBinding: Binding<Date> {
         Binding(
             get: {
                 var c = DateComponents()

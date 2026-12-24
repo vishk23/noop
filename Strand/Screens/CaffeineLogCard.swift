@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import StrandDesign
 
@@ -11,8 +12,12 @@ import StrandDesign
 /// states it's an estimate from what was logged.
 struct CaffeineLogCard: View {
     /// The shared UserDefaults-backed store (#949). Shared rather than owned here so the Apple Health
-    /// import and this card write through the same instance — see `CaffeineLogStore.shared`.
+    /// import, the coach's `log_caffeine` tool and this card all write through the same instance —
+    /// see `CaffeineLogStore.shared`.
     @ObservedObject private var store = CaffeineLogStore.shared
+    @EnvironmentObject private var repo: Repository
+    /// The journal page's write count, so caffeine entered there joins the estimate at once.
+    var journalRevision = 0
 
     /// Drives a live recompute of the estimate while the card is on screen (the decay is time-based).
     @State private var tick = Date()
@@ -75,7 +80,7 @@ struct CaffeineLogCard: View {
                     Divider().overlay(StrandPalette.hairline)
                     cutoffSection
 
-                    if !store.intakes.isEmpty {
+                    if !store.allIntakes.isEmpty {
                         Divider().overlay(StrandPalette.hairline)
                         loggedList
                     }
@@ -83,6 +88,14 @@ struct CaffeineLogCard: View {
             }
         }
         .onReceive(ticker) { tick = $0 }
+        .task(id: "\(repo.refreshSeq)-\(journalRevision)") {
+            guard let store = await repo.storeHandle() else { return }
+            let since = Date().addingTimeInterval(-CaffeineLogStore.retentionHours * 3600)
+            let from = Repository.localDayKey(since)
+            let events = (try? await store.journalEvents(from: from, to: Repository.localDayKey(Date()),
+                                                         behaviourId: "caffeine")) ?? []
+            self.store.setJournalIntakes(CaffeineLogStore.journalOnly(events, since: since))
+        }
     }
 
     // MARK: - Cutoff window (PR#566) — bedtime + late-intake nudge
@@ -105,7 +118,7 @@ struct CaffeineLogCard: View {
                 }
                 Spacer(minLength: 8)
                 Toggle("", isOn: $cutoffEnabled)
-                    .labelsHidden().toggleStyle(.switch).tint(StrandPalette.accent)
+                    .labelsHidden().toggleStyle(.switch).appleInspiredTint("caffeine")
                     .accessibilityLabel("Warn me about caffeine close to bedtime")
             }
             if cutoffEnabled {
@@ -134,11 +147,11 @@ struct CaffeineLogCard: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "moon.zzz")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .accessibilityHidden(true)
                 Text(lateNudgeText)
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
@@ -152,7 +165,7 @@ struct CaffeineLogCard: View {
     /// model's `isPastCutoff` so the UI and the cutoff math can't drift. Each intake's wall-clock minute is
     /// compared against the cutoff derived from the user's bedtime.
     private var latePastCutoffCount: Int {
-        store.intakes.filter { intake in
+        store.allIntakes.filter { intake in
             CaffeineDecay.isPastCutoff(intakeMinutes: minutesSinceMidnight(intake.at),
                                        bedtimeMinutes: bedtimeMinutes)
         }.count
@@ -225,7 +238,7 @@ struct CaffeineLogCard: View {
             }
             .accessibilityElement(children: .combine)
         } else {
-            Text(store.intakes.isEmpty
+            Text(store.allIntakes.isEmpty
                  ? "No caffeine logged. Log an intake to see an estimate."
                  : "Estimated mostly cleared. Nothing logged is likely still active.")
                 .font(StrandFont.footnote)
@@ -270,7 +283,7 @@ struct CaffeineLogCard: View {
         Text("Logged today")
             .font(StrandFont.caption)
             .foregroundStyle(StrandPalette.textTertiary)
-        ForEach(store.intakes) { intake in
+        ForEach(store.allIntakes) { intake in
             HStack {
                 Text(intakeLabel(intake))
                     .font(StrandFont.body)
@@ -279,7 +292,11 @@ struct CaffeineLogCard: View {
                 // No remove control on an imported intake (#949): the next sync re-reads the same window
                 // from Apple Health and would bring it straight back, so offering the button would be
                 // offering something NOOP cannot honour. Remove it where it was logged.
-                if intake.isImported {
+                if intake.externalId?.hasPrefix("journal:") == true {
+                    Text("Journal")
+                        .font(StrandFont.caption)
+                        .foregroundStyle(StrandPalette.textTertiary)
+                } else if intake.isImported {
                     Text("Apple Health")
                         .font(StrandFont.caption)
                         .foregroundStyle(StrandPalette.textTertiary)

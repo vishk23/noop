@@ -1,7 +1,6 @@
 package com.noop.ui
 
 import com.noop.R
-import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.foundation.Canvas
 import androidx.compose.animation.core.animateFloat
@@ -27,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -58,11 +59,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -78,9 +84,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -120,8 +131,12 @@ import kotlin.math.sin
  *  above and stays fully readable over the background. */
 object CardAppearance {
     var opacity by mutableStateOf(1f)
+    /** Whether a transparency was ever chosen; the Forge new design draws its own glass until then (iOS 78 %). */
+    var chosen by mutableStateOf(false)
     fun init(context: Context) {
+        com.noop.ui.forge.TodaySurfacePrefs.mergeOnce(context)
         opacity = (NoopPrefs.cardOpacityPercent(context) / 100f).coerceIn(0f, 1f)
+        chosen = NoopPrefs.cardOpacityChosen(context)
     }
 }
 
@@ -134,11 +149,13 @@ fun Modifier.frostedCardSurface(
     // opacity so cards fade toward the background. Reading the reactive value here makes the slider
     // live-preview. Content drawn above the surface is unaffected, so numbers/labels stay readable.
     val op = CardAppearance.opacity
+    // Hosted in the Forge Settings: cards without a rim, as the Forge cards are drawn.
+    val rim = if (LocalHostedChrome.current != null) 0f else 1f
     this
         // Elevation idiom: DARK is flat (the hairline + hue carry the edge). LIGHT raises the white card
         // off the warm-paper canvas with a soft drop shadow — the hairline alone is too faint on paper.
         .then(
-            if (Palette.isLight)
+            if (Palette.isLight && LocalHostedChrome.current == null)
                 Modifier.shadow(elevation = (6f * op).dp, shape = RoundedCornerShape(cornerRadius), clip = false)
             else Modifier
         )
@@ -146,7 +163,7 @@ fun Modifier.frostedCardSurface(
             val radiusPx = cornerRadius.toPx()
             val corner = androidx.compose.ui.geometry.CornerRadius(radiusPx, radiusPx)
             val fill = Palette.surfaceRaised.copy(alpha = Palette.surfaceRaised.alpha * op)
-            val border = Palette.hairline.copy(alpha = Palette.hairline.alpha * op)
+            val border = Palette.hairline.copy(alpha = Palette.hairline.alpha * op * rim)
 
             if (tint == null) {
                 // NEUTRAL card (iOS FrostedCardSurface tint == nil): a FLAT raised surface — no vertical
@@ -178,6 +195,42 @@ fun Modifier.frostedCardSurface(
         }
 }
 
+// MARK: - Hosted chrome (fork)
+
+/**
+ * Fork (DX23876): a classic screen drawn inside the Forge Settings takes its chrome from there, so every Settings
+ * page has one look, as on iOS: no canvas of its own (the Forge backdrop runs through), the Forge page title
+ * scrolling with the content, the Forge padding and card corners, cards without a rim. Null everywhere else, where
+ * the classic screens draw as before.
+ */
+class HostedChrome(
+    val horizontalPadding: Dp,
+    val maxContentWidth: Dp,
+    val rowSpacing: Dp,
+    val cardRadius: Dp,
+    val header: @Composable (title: String?, subtitle: String?, trailing: (@Composable () -> Unit)?) -> Unit,
+)
+
+val LocalHostedChrome = staticCompositionLocalOf<HostedChrome?> { null }
+
+/**
+ * Fork: a full-page classic sheet (an explainer, step calibration). Inside the Forge Settings only its [body] is
+ * drawn, in the host's chrome on [scroll]; elsewhere [classic] draws the sheet with its own header as before.
+ */
+@Composable
+fun HostedSheet(scroll: ScrollState, body: @Composable ColumnScope.() -> Unit, classic: @Composable () -> Unit) {
+    val hosted = LocalHostedChrome.current ?: return classic()
+    Column(
+        Modifier.fillMaxSize().verticalScroll(scroll)
+            .padding(horizontal = hosted.horizontalPadding).widthIn(max = hosted.maxContentWidth)
+            .padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(hosted.rowSpacing),
+    ) {
+        hosted.header(null, null, null)
+        body()
+    }
+}
+
 // MARK: - NoopCard — the one card surface (Titanium & Gold frosted card, 16dp radius)
 //
 // PUBLIC API is unchanged (modifier, padding, content); an optional [tint] was ADDED
@@ -191,12 +244,15 @@ fun NoopCard(
     tint: Color? = null,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(Metrics.cardRadius)
+    val radius = LocalHostedChrome.current?.cardRadius ?: Metrics.cardRadius
+    val shape = RoundedCornerShape(radius)
     Box(
         modifier = modifier
             .fillMaxWidth()
+            // The surface (with its light-mode drop shadow) first, the clip after it: clipping first cut the
+            // shadow to the card and drew it as a grey ring inside the card.
+            .frostedCardSurface(tint = tint, cornerRadius = radius)
             .clip(shape)
-            .frostedCardSurface(tint = tint, cornerRadius = Metrics.cardRadius)
             .padding(padding),
     ) {
         content()
@@ -296,12 +352,24 @@ fun SectionHeader(
 
 // MARK: - StrandTone (ported from StrandDesign/StatePill.swift)
 
-enum class StrandTone(val color: Color) {
-    Neutral(Palette.textSecondary),
-    Accent(Palette.accent),
-    Positive(Palette.statusPositive),
-    Warning(Palette.statusWarning),
-    Critical(Palette.statusCritical),
+enum class StrandTone {
+    Neutral, Accent, Positive, Warning, Critical;
+
+    /**
+     * Read on every use. As a constructor value the colour was taken once, from the appearance the app happened to
+     * open in, and a later change between light and dark left every pill and dot in the old one.
+     */
+    val color: Color
+        get() = when (this) {
+            Neutral -> Palette.textSecondary
+            Accent -> Palette.accent
+            Positive -> Palette.statusPositive
+            Warning -> Palette.statusWarning
+            Critical -> Palette.statusCritical
+        }
+
+    /** The tone for words: the warning yellow cannot be read as text on a light ground. */
+    val textColor: Color get() = if (this == Warning) Palette.statusWarningForeground else color
 }
 
 // MARK: - ConnectionDot — tiny status dot with optional breathing pulse halo
@@ -410,7 +478,7 @@ fun StatePill(
         // A pill is a single line: ellipsize a long title (e.g. a long custom model id) instead of
         // wrapping it, so it can't eat a whole Row and squeeze a sibling control to nothing (#1074).
         Text(
-            title, style = NoopType.overline.copy(letterSpacing = 0.4.sp), color = tone.color,
+            title, style = NoopType.overline.copy(letterSpacing = 0.4.sp), color = tone.textColor,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -566,6 +634,8 @@ fun StatTile(
     // The stress marker tiles clipped their reading AND their chip this way. The workouts feed went
     // full width, the stress tiles shortened the chip; both then wanted the natural-width path.
     compactDelta: Boolean = false,
+    // iOS `StatTile.sparkline`: a small trend line under the value, as the metric page's Average tile draws it.
+    sparkline: List<Double>? = null,
 ) {
     // Each tile borrows its accent as a faint card wash, so a metric reads as part of its
     // colour world while staying legible on the deep blue-black. Falls back to the accent.
@@ -597,6 +667,9 @@ fun StatTile(
                         modifier = if (compactDelta) Modifier.weight(1f, fill = false) else Modifier,
                     )
                 }
+            }
+            if (sparkline != null && sparkline.size > 1) {
+                Sparkline(sparkline, Modifier.fillMaxWidth().height(22.dp).padding(top = 4.dp), color = accent)
             }
             if (caption != null) {
                 Text(
@@ -1286,8 +1359,25 @@ fun ScreenScaffold(
     // the screen on plain canvas (the "sky doesn't reach the lower cards" report on the vital
     // details). Defaulted, so every existing caller is byte-for-byte untouched.
     fullBleedBackground: Boolean = false,
+    // False hands the screen the full height without a scroll of its own, for a screen that scrolls part of
+    // itself and keeps the rest still (the coach chat keeps its composer at the bottom, as on iOS).
+    scrollable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val scroll = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier.fillMaxHeight()
+    // Fork: inside the Forge Settings the host's chrome replaces the canvas, the backdrop and the header.
+    LocalHostedChrome.current?.let { hosted ->
+        Column(
+            Modifier.fillMaxSize().then(scroll)
+                .padding(horizontal = hosted.horizontalPadding).widthIn(max = hosted.maxContentWidth)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(hosted.rowSpacing),
+        ) {
+            hosted.header(title, subtitle, trailing)
+            content()
+        }
+        return
+    }
     // The scrolling content column. Its OUTER modifier differs by path: with no topBackground it is the
     // original root Column (the caller's `modifier` + an opaque-canvas background — byte-for-byte the old
     // layout); with a topBackground the canvas + scene paint in the wrapping Box's background (below) and
@@ -1302,7 +1392,7 @@ fun ScreenScaffold(
     val column: @Composable () -> Unit = {
         Column(
             modifier = columnModifier
-                .verticalScroll(rememberScrollState())
+                .then(scroll)
                 // #1836: the bar's height is added to the CONTENT's bottom padding, not to the screen's
                 // layout. That distinction is the whole overlay: the screen reaches the bottom edge so its
                 // backdrop paints behind and around the glass, while the scrolling content still stops
@@ -1311,7 +1401,7 @@ fun ScreenScaffold(
                     start = 28.dp,
                     end = 28.dp,
                     top = topPadding,
-                    bottom = 28.dp + BottomBarStyleStore.barHeightForContent(),
+                    bottom = 28.dp,
                 ),
             // #765: one shared inter-card spacing token (was a bare `20.dp`), so the eager + lazy scaffolds
             // and every screen through them keep the SAME uniform gap between top-level cards.
@@ -1431,6 +1521,19 @@ fun LazyScreenScaffold(
     listState: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
 ) {
+    // Fork: inside the Forge Settings the host's chrome replaces the canvas, the backdrop and the header.
+    LocalHostedChrome.current?.let { hosted ->
+        LazyColumn(
+            Modifier.fillMaxSize().widthIn(max = hosted.maxContentWidth),
+            state = listState,
+            contentPadding = PaddingValues(start = hosted.horizontalPadding, end = hosted.horizontalPadding, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(hosted.rowSpacing),
+        ) {
+            item { hosted.header(title, subtitle, trailing) }
+            content()
+        }
+        return
+    }
     // The header row: optional leading action, the title/subtitle, optional trailing action. Omitted
     // entirely when both title and subtitle are null (a screen supplying its own custom header). Matches
     // ScreenScaffold's header block so the eager + lazy scaffolds read identically.
@@ -1573,14 +1676,6 @@ fun StepperButton(symbol: String, onClick: () -> Unit, label: String, enabled: B
 
 // MARK: - Small interaction helper (clickable without ripple, for pill segments)
 
-@Composable
-private fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
-    this.clickable(
-        indication = null,
-        interactionSource = remember { MutableInteractionSource() },
-        onClick = onClick,
-    )
-
 // MARK: - Backup / restore failure
 
 /**
@@ -1620,4 +1715,123 @@ fun BackupFailureDialog(message: String, onDismiss: () -> Unit) {
             }
         },
     )
+}
+
+/**
+ * Text field colours for the whole app, as iOS draws its fields: a flat inset fill with no frame at rest, and the
+ * accent line only while the field has focus. Material's default draws a grey outline around every field, which
+ * no iOS field has.
+ */
+@androidx.compose.runtime.Composable
+fun noopFieldColors() = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+    focusedTextColor = Palette.textPrimary,
+    unfocusedTextColor = Palette.textPrimary,
+    disabledTextColor = Palette.textTertiary,
+    cursorColor = Palette.accent,
+    focusedBorderColor = Palette.accent,
+    unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+    disabledBorderColor = androidx.compose.ui.graphics.Color.Transparent,
+    errorBorderColor = Palette.statusCritical,
+    focusedContainerColor = Palette.surfaceInset,
+    unfocusedContainerColor = Palette.surfaceInset,
+    disabledContainerColor = Palette.surfaceInset,
+)
+
+
+
+/**
+ * A full page on the page ground, as iOS's sheets. Drawn by the overlay host in the app's own window: a dialog
+ * window stopped short of the screen's height and left a strip of the page underneath in view. Only a caller that
+ * is itself in another window (a dialog, a bottom sheet) gets a dialog, or the page would lie under it.
+ */
+@Composable
+@Suppress("DEPRECATION")
+fun NoopPageSurface(onDismissRequest: () -> Unit, content: @Composable () -> Unit) {
+    // Drawn by the overlay host, a page does not inherit the colours of the screen that opened it: a form from the
+    // workout history had the classic beige fields on the Forge ground (2026-12-23). It brings them itself.
+    val page: @Composable () -> Unit = if (com.noop.ui.forge.ForgeDesign.preview) {
+        { com.noop.ui.forge.ForgeHostedClassic { content() } }
+    } else content
+    val ground = if (com.noop.ui.forge.ForgeDesign.preview) {
+        com.noop.ui.forge.forgeColors(com.noop.ui.forge.forgeDark()).canvas
+    } else {
+        Palette.surfaceBase
+    }
+    val host = LocalView.current
+    var context = host.context
+    while (context is android.content.ContextWrapper && context !is android.app.Activity) context = context.baseContext
+    val inAppWindow = host.rootView === (context as? android.app.Activity)?.window?.decorView
+    if (com.noop.ui.forge.ForgeDesign.preview && inAppWindow) {
+        com.noop.ui.forge.ForgeOverlayPage(onDismiss = onDismissRequest) {
+            Box(
+                Modifier.fillMaxSize().background(ground)
+                    // Takes every touch, so nothing reaches the page underneath.
+                    .pointerInput(Unit) { detectTapGestures {} }
+                    .safeDrawingPadding(),
+            ) { page() }
+        }
+        return
+    }
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(decorFitsSystemWindows = false),
+    ) {
+        val view = LocalView.current
+        val window = (view.parent as? DialogWindowProvider)?.window
+        val lightBars = ground.luminance() > 0.5f
+        SideEffect {
+            window?.let {
+                // Compose's custom-width dialog sizes the window to screenHeightDp, which can exclude the bars.
+                val fill = android.view.WindowManager.LayoutParams.MATCH_PARENT
+                if (it.attributes.width != fill || it.attributes.height != fill) it.setLayout(fill, fill)
+                it.statusBarColor = android.graphics.Color.TRANSPARENT
+                it.navigationBarColor = android.graphics.Color.TRANSPARENT
+                WindowCompat.getInsetsController(it, view).apply {
+                    isAppearanceLightStatusBars = lightBars
+                    isAppearanceLightNavigationBars = lightBars
+                }
+            }
+        }
+        Box(
+            Modifier.fillMaxSize().background(ground).safeDrawingPadding(),
+        ) { page() }
+    }
+}
+
+/**
+ * A full-page form in the place of a small dialog, as iOS shows its editing sheets: the dismiss action on the left
+ * and the confirm action on the right of a top bar, the title under it and the form below. Same slots as
+ * `AlertDialog`, so a form moves over by its name alone.
+ */
+@androidx.compose.runtime.Composable
+fun NoopPageDialog(
+    onDismissRequest: () -> Unit,
+    confirmButton: @androidx.compose.runtime.Composable () -> Unit,
+    dismissButton: @androidx.compose.runtime.Composable () -> Unit,
+    title: @androidx.compose.runtime.Composable () -> Unit,
+    text: @androidx.compose.runtime.Composable () -> Unit,
+) {
+    NoopPageSurface(onDismissRequest) {
+        androidx.compose.foundation.layout.Column(
+            androidx.compose.ui.Modifier.fillMaxSize()
+                .padding(horizontal = Metrics.screenPadding, vertical = 12.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+        ) {
+            androidx.compose.foundation.layout.Row(
+                androidx.compose.ui.Modifier.fillMaxWidth(),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                dismissButton()
+                androidx.compose.foundation.layout.Spacer(androidx.compose.ui.Modifier.weight(1f))
+                confirmButton()
+            }
+            // A dialog window has no surface of its own, so the title size and the text colour are set here.
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.material3.LocalContentColor provides Palette.textPrimary,
+            ) {
+                androidx.compose.material3.ProvideTextStyle(NoopType.title2) { title() }
+                androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.weight(1f).fillMaxWidth()) { text() }
+            }
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import XCTest
+import WhoopStore
 @testable import Strand
 
 /// #949 — caffeine imported from Apple Health sits in the same log as hand-entered intakes, and these
@@ -224,4 +225,25 @@ final class CaffeineImportTests: XCTestCase {
         XCTAssertEqual(b.intakes[0].externalId, "sample-1")
         XCTAssertTrue(b.intakes[0].isImported)
     }
+
+    /// Caffeine entered on the journal page joins the estimate; this card's own mirror and untimed days do not.
+    func testJournalCaffeineJoinsTheEstimateOnce() {
+        let now = 1_765_000_000
+        let since = Date(timeIntervalSince1970: TimeInterval(now - 48 * 3600))
+        let events = [
+            JournalEvent(id: "a", behaviourId: "caffeine", day: "2025-12-06", ts: now - 3600, amount: 80, unit: "mg",
+                         createdTs: now, updatedTs: now),
+            JournalEvent(id: "b", behaviourId: "caffeine", day: "2025-12-06", ts: now - 7200, amount: 60,
+                         externalId: "caffeine-log:X", createdTs: now, updatedTs: now),
+            JournalEvent(id: "c", behaviourId: "caffeine", day: "2025-12-06", amount: 60, createdTs: now, updatedTs: now),
+            JournalEvent(id: "d", behaviourId: "caffeine", day: "2025-12-01", ts: now - 96 * 3600, amount: 60,
+                         createdTs: now, updatedTs: now),
+            JournalEvent(id: "e", behaviourId: "caffeine", day: "2025-12-06", ts: now - 600, amount: 90,
+                         source: JournalEvent.Source.appleHealth, createdTs: now, updatedTs: now),
+        ]
+        let intakes = CaffeineLogStore.journalOnly(events, since: since)
+        XCTAssertEqual(intakes.map(\.mg), [80])
+        XCTAssertEqual(intakes.first?.externalId, "journal:a")
+    }
 }
+

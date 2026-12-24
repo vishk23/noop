@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Home-screen widget metadata. updatePeriodMillis=0: the OS never polls us — the app pushes
-     updates through WidgetSnapshotStore whenever live state or today's Rest/Charge/Effort changes (#516).
+<!-- Home-screen widget metadata. The app pushes
+     updates through WidgetSnapshotStore whenever live state or today's Rest/Charge/Effort changes (#516);
+     the half-hour update reads the scores from the core where nothing is pushing.
      minWidth bumped to ~2 cells so the three-score row has room at the smallest placement. -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/widget_description"
@@ -10,5 +11,5 @@
     android:targetCellHeight="2"
     android:resizeMode="horizontal|vertical"
     android:widgetCategory="home_screen"
-    android:updatePeriodMillis="0"
+    android:updatePeriodMillis="1800000"
     android:initialLayout="@layout/glance_default_loading_layout" />

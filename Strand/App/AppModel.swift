@@ -2,11 +2,13 @@ import SwiftUI
 import Combine
 import WhoopProtocol
 import WhoopStore
+import StrandCore
 import StrandAnalytics
 import StrandImport
+import StrandDesign
 import OuraProtocol
 #if os(iOS)
-import UserNotifications
+@preconcurrency import UserNotifications
 #endif
 
 /// Data source currently running an import from the Data Sources screen.
@@ -14,6 +16,23 @@ enum DataSourceImportKind {
     case whoop
     case appleHealth
     case xiaomi
+}
+
+/// Single wrist-output arbiter for the three HR coaching layers. Keeping the precedence pure makes the
+/// health ceiling's ownership testable instead of relying on call order alone.
+enum HRCoachingHapticOwner: Equatable {
+    case ceiling
+    case zoneTraining
+    case liveSession
+    case none
+
+    static func resolve(ceilingActive: Bool, zoneTrainingActive: Bool,
+                        liveSessionActive: Bool) -> Self {
+        if ceilingActive { return .ceiling }
+        if zoneTrainingActive { return .zoneTraining }
+        if liveSessionActive { return .liveSession }
+        return .none
+    }
 }
 
 /// Root app state: owns the live BLE connection state and the CoreBluetooth engine.
@@ -25,6 +44,26 @@ final class AppModel: ObservableObject {
     /// up a dead second AppModel (which would start a duplicate BLE engine and never buzz). Set in
     /// init(); `weak` so an intent fired while NOOP is closed sees nil and asks the user to open it. (#42)
     static weak var shared: AppModel?
+
+    /// Optional WatchConnectivity seam for the native strength logger. The iOS app wires the existing
+    /// bridge; macOS leaves it nil. Commands always return to the one active draft owner.
+    var strengthWorkoutWatchStateSink: ((StrengthWorkoutCompanionState?) -> Void)?
+    var strengthWorkoutWatchCommandHandler: ((StrengthWorkoutCompanionCommand) -> Void)?
+    var strengthWorkoutWatchTelemetryHandler: ((StrengthWorkoutCompanionTelemetry) -> Void)?
+    /// Whether a Watch with the NOOP app can receive the strength companion right now. Wired by the iOS
+    /// app; nil on macOS.
+    var isStrengthCompanionReachable: (() -> Bool)?
+
+    /// The OS workout session for live cardio (iOS 26+). Wired by the iOS app; nil elsewhere.
+    var systemWorkoutSession: SystemWorkoutSession?
+    /// Told when a live cardio session could not get a system workout session, so the UI can explain it.
+    var onSystemWorkoutSessionResult: ((SystemWorkoutSessionStart) -> Void)?
+
+    /// Receives the running session for the Lock Screen / Dynamic Island. Wired by the iOS app; nil elsewhere.
+    var liveWorkoutActivitySink: ((LiveWorkoutActivitySnapshot?) -> Void)?
+
+    /// The single active training session. Created lazily so it can hold an unowned reference back here.
+    lazy var session = ActiveSessionController(app: self)
 
     /// Timestamp formatter for the generic-HR strap-log lines routed through `straplog` into the shared
     /// log (issue #421). Mirrors `BLEManager.logTimeFormatter`'s `HH:mm:ss` so WHOOP and HR-strap lines
@@ -54,6 +93,12 @@ final class AppModel: ObservableObject {
     let appleDeviceId = "apple-health"
     /// Observable snapshot driven by the BLE engine (connection, HR, battery, log).
     let live: LiveState
+    /// The one live heart rate every surface shows: the strap, else a running Apple Watch session, else the
+    /// newest Apple Health reading with its age (`LiveHeartRateResolver`). Also owns the on-demand watch session.
+    let liveHeartRate = LiveHeartRateHub()
+    /// The source the running cardio workout records from, fixed by its first sample, so its trace never
+    /// switches between the strap and the watch. In memory only: after a relaunch the next sample fixes it again.
+    private var workoutHeartRateLock = LiveHeartRateSourceLock()
     /// CoreBluetooth engine , scans, connects, bonds, streams.
     let ble: BLEManager
     /// Read model over the on-device store (dashboard + detail screens).
@@ -65,7 +110,8 @@ final class AppModel: ObservableObject {
     /// On-device WHOOP-style recovery/strain/sleep computation from raw strap streams.
     let intelligence: IntelligenceEngine
 
-    /// Opt-in AI coach (bring-your-own-key) , the one networked feature, off until the user enables it.
+    /// Opt-in AI coach (bring-your-own-key), off until the user enables it. The optional exercise
+    /// library provider is the only other user-invoked network surface and never receives health data.
     let coach: AICoachEngine
 
     /// Observable cache over the paired-device registry; `activeDeviceId` drives the source coordinator.
@@ -93,26 +139,70 @@ final class AppModel: ObservableObject {
     /// since; on End the window is scored via `StrainScorer` and saved as a `WorkoutRow` (source
     /// "manual"), which then shows in the Workouts view. The day's strain already counts this HR (it's
     /// the same live stream the store persists), so this is a per-session annotation, not a double-count.
-    @Published var activeWorkout: ActiveWorkout?
+    /// The fitness test running inside the active workout (`AppModel+FitnessTest`, Q78), nil otherwise.
+    @Published var fitnessTest: FitnessTestRun?
+    /// Ticks the fitness test once a second, so the 12-minute run ends on time without a pulse arriving.
+    var fitnessTestTimer: Timer?
+    @Published var activeWorkout: ActiveWorkout? {
+        didSet { workoutSpeedDisplay.update(workoutID: activeWorkout?.id, speedMps: nil) }
+    }
+    /// True while the dedicated Live Session runner is active. The HR-ceiling automation uses this with
+    /// `activeWorkout` to implement its user-facing “only during a recorded workout” scope.
+    @Published private(set) var liveSessionActive = false
+    /// The profile-zone target currently owning workout coaching haptics, if any.
+    @Published private(set) var zoneTrainingTargetZone: Int?
+    @Published private(set) var zoneTrainingState: HRZoneTrainingState?
     /// The just-ended workout, for a brief inline confirmation on Live (cleared on the next start).
     @Published var lastWorkout: WorkoutRow?
+    private(set) var workoutRecording = WorkoutRecordingTimeline()
+    private var workoutSpeedDisplay = WorkoutSpeedDisplay()
+    /// The last computed live pace/speed stays on screen until a new measurement is available.
+    var workoutDisplayedSpeedMps: Double? { workoutSpeedDisplay.value(workoutID: activeWorkout?.id) }
+    var workoutZoneSet: HRZoneSet {
+        guard activeWorkout != nil, let lower = workoutRecording.zoneLowerBPM, lower.count == 5,
+              workoutRecording.zoneUpperBPM.count == 5,
+              let maximum = workoutRecording.zoneUpperBPM.last, maximum > 0 else { return profile.hrZoneSet }
+        let upper = workoutRecording.zoneUpperBPM
+        return HRZoneSet(zones: (0..<5).map {
+            HRZone(number: $0 + 1, lower: lower[$0], upper: upper[$0],
+                   lowerPct: lower[$0] / maximum, upperPct: upper[$0] / maximum)
+        }, maxHR: maximum, source: "recorded")
+    }
+    @Published private(set) var workoutCompletion: WorkoutCompletion?
+    @Published private(set) var workoutSaveFailed = false
+    @Published private(set) var workoutWarning: (text: String, date: Date)?
+    @Published private(set) var workoutAutomaticallyPaused = false
+    private var workoutAutoPauseEngine = WorkoutAutoPauseEngine()
+    private var workoutMotion: (stationary: Bool?, moving: Bool, date: Date, persistent: Bool)?
+    private let pendingWorkoutCompletion = PendingWorkoutCompletionStore()
 
-    /// Records the GPS route of an in-flight distance-type workout (run / ride / walk / hike) from
-    /// CoreLocation (#524) , the Apple analogue of Android's `GpsSession` + foreground `LocationManager`.
+    /// Records the GPS route of an in-flight route-capable workout from CoreLocation (#524), when the
+    /// wearer enables that session's route choice.
     /// Fails safe: on a Mac with no GPS, or when location permission is denied, it records nothing and
-    /// the session still banks HR + Effort without a route. Observed by the live workout card for live
+    /// the session still saves its duration, plus any available heart-rate and effort data, without a route.
+    /// Observed by the live workout card for live
     /// distance/pace; its final route is persisted on End via `RouteStore`, keyed by the saved row's
     /// natural key (the shared `WorkoutRow` has no route column on Apple). Default behaviour is opt-in by
-    /// sport: it only arms for a `WorkoutCatalog.Sport.isDistanceSport`, and only actually captures once
-    /// the user grants When-In-Use location.
+    /// sport: a route-capable sport can default on or remain optional, and capture begins only after the
+    /// user grants When-In-Use location.
     let gpsRecorder = GpsWorkoutRecorder()
-    /// True while the active workout is a GPS-type session (drives the End-time route persist). Mirrors
-    /// Android's `ActiveWorkout.gpsEnabled`.
+    /// The barometer beside the route: elevation gain and loss for a GPS workout, and the height of each
+    /// route point. Runs only while a GPS workout records; reports nothing on a device without one.
+    let workoutAltimeter = WorkoutAltimeter()
+    /// Spoken split, interval, pause and recap announcements for the active workout (headphones only).
+    let voiceCoach = WorkoutVoiceCoach()
+    /// True while this session is recording a phone route. It is the wearer's per-session choice, seeded
+    /// from the sport catalogue but no longer inferred from the sport every time the app needs it.
     private var activeWorkoutIsGps = false
+    var activeWorkoutUsesGPS: Bool { activeWorkoutIsGps }
+    /// Owns the asynchronous HealthKit start so an immediate Pause, End or Discard cannot leave a system
+    /// workout running after NOOP's session has already gone away.
+    private var systemWorkoutStartTask: Task<Void, Never>?
 
     /// A manual workout in progress. `samples` accumulate from the smoothed live `bpm`; `liveStrain`
     /// is recomputed as the window grows so the active card can show strain building in real time.
     struct ActiveWorkout: Equatable {
+        let id: UUID
         let start: Date
         /// The named sport chosen at start (e.g. "Tennis", "Padel") , persisted as the saved row's
         /// `sport` so a live-tracked session keeps its label instead of the old generic "Workout".
@@ -122,8 +212,24 @@ final class AppModel: ObservableObject {
         var liveStrain: Double = 0
         var avgHr: Int = 0
         var peakHr: Int = 0
+        var targetZone: Int? = nil
         var pausedAt: Date?
         var pausedDuration: TimeInterval = 0
+
+        init(id: UUID = UUID(), start: Date, sport: String = WorkoutCatalog.defaultSportName,
+             samples: [HRSample] = [], liveStrain: Double = 0, avgHr: Int = 0, peakHr: Int = 0,
+             targetZone: Int? = nil, pausedAt: Date? = nil, pausedDuration: TimeInterval = 0) {
+            self.id = id
+            self.start = start
+            self.sport = sport
+            self.samples = samples
+            self.liveStrain = liveStrain
+            self.avgHr = avgHr
+            self.peakHr = peakHr
+            self.targetZone = targetZone
+            self.pausedAt = pausedAt
+            self.pausedDuration = pausedDuration
+        }
 
         var isPaused: Bool { pausedAt != nil }
 
@@ -179,6 +285,11 @@ final class AppModel: ObservableObject {
     @Published var illnessDistance: IllnessDistance.Result?
     /// Cycle-phase awareness (only computed when the user has opted in; else nil). Awareness only.
     @Published var cyclePhase: CyclePhaseEngine.Result?
+    /// The one phase every reader names (`CycleCurrentPhase`): logged period first, then the measured rise, then
+    /// the engine. Momentum, the dashboards and the coach read this, not `cyclePhase`.
+    @Published var cycleCurrent: CycleCurrentPhase.Reading?
+    /// True when the heads-up is lower because the wearer's own second-half rise explains it (Q70).
+    @Published var illnessCycleAdjusted = false
     /// The nightly fused-index curve (oldest→newest) feeding the cycle card's sparkline.
     @Published var cycleCurve: [Double] = []
     /// Body-clock phase estimate (circadian). nil until a usable activity profile exists.
@@ -190,13 +301,20 @@ final class AppModel: ObservableObject {
     let stressNudgeCenter = StressNudgeCenter()
 
     private var lastDoubleTapAt: Date = .distantPast
-    private var lastCoachZone: Int = -1
+    private var hrCeilingEngine = HRCeilingAlertEngine()
+    private var lastHRCeilingBPM: Double?
+    private var lastHRCeilingGate = false
+    private var lastHRCeilingReminderMode: HRCeilingReminderMode?
+    private var zoneTrainingEngine = HRZoneTrainingEngine()
+    private var liveSessionZoneTarget: Int?
+    private var zoneHapticGeneration = 0
+    private var zoneHapticActiveUntil = Date.distantPast
     // L3 stress-onset detector state: a rolling R-R buffer + the replay-safe detector state (persisted
     // via BiofeedbackPrefs so a relaunch can't re-fire), carried verbatim between evaluations.
     private var rrBuf: [Int] = []
     /// Which live R-R packet `rrBuf` last took, so each packet enters it once (`RRPacketCursor`).
     private var stressPackets = RRPacketCursor()
-    private var stressState = BiofeedbackPrefs.loadStressState()
+    private var stressState = StressStateKeeper()
 
     /// Import source currently writing to the local store, if any.
     @Published private var activeImportSource: DataSourceImportKind?
@@ -234,7 +352,18 @@ final class AppModel: ObservableObject {
 
     /// Smoothed, display-ready live heart rate , median over a short window, spike-filtered.
     /// Every screen should show THIS, not the raw per-beat value (which swings with HRV).
-    @Published var bpm: Int?
+    /// Kept in `liveHR`, so its moves wake only the readouts that draw it; a view shows it by observing
+    /// `LiveHeartRate` from the environment, a publisher subscribes to `liveHR.$bpm`.
+    let liveHR = LiveHeartRate()
+    var bpm: Int? {
+        get { liveHR.bpm }
+        set { liveHR.bpm = newValue }
+    }
+    /// The heart rate measured this moment by whatever the wearer has on (the strap's smoothed figure, else the
+    /// watch's running session), from the one live resolver (`LiveHeartRateHub.live`). A screen that works on the
+    /// pulse now (breathing, biofeedback) reads this rather than `bpm`, which only a Bluetooth device fills.
+    /// Kept in `liveHR` beside `bpm`, for the same reason.
+    var liveBPM: Int? { liveHR.liveBPM }
     private var hrWindow: [(t: Date, v: Double)] = []
     private var hrCancellables = Set<AnyCancellable>()
     /// Drives the READ spine off the registry's active device (#814 HIGH-1). A Devices-screen
@@ -243,6 +372,31 @@ final class AppModel: ObservableObject {
     /// session. Mirrors how `SourceCoordinator` drives the WRITE side off the same publisher. Retained for
     /// the app's lifetime (the registry outlives the session); `removeDuplicates` collapses redundant emits.
     private var readSpineCancellable: AnyCancellable?
+    /// Turns an edit of the PROFILE weight into a weigh-in dated today, so the three ways to set a
+    /// weight — Apple Health, the profile field, the weight screen — all land in one series.
+    ///
+    /// One observer rather than a hook in Settings and another in the onboarding wizard: both write
+    /// the same `@Published` scalar, and a per-screen hook is the wiring the next screen forgets.
+    ///
+    /// Debounced, because the profile field is a STEPPER: "209 → 212" is six emissions, and without
+    /// this each would be a database write, a series refresh and an Apple Health write.
+    /// `setTodayWeight` then no-ops when the value already matches, which is also what stops the
+    /// reconciler (series → profile) and this observer (profile → series) writing to each other.
+    private var profileWeightCancellable: AnyCancellable?
+    /// Re-prices the stored energy days when a profile input of the basal formulas changes. Weight is
+    /// not listed: it reaches the energy model through the weigh-in series, whose writes schedule the
+    /// same refresh themselves.
+    private var profileEnergyCancellable: AnyCancellable?
+
+    /// Keeps Repository's physical WHOOP source union in memory. This prevents visible presentation
+    /// requests from synchronously waiting on the registry database while analysis uses its readers.
+    private var readSourceListCancellable: AnyCancellable?
+    /// Keeps the live heart-rate hub's wearer (strap, Apple Watch or neither) on the registry's active device.
+    private var liveHeartRateWearerCancellable: AnyCancellable?
+    /// Latched once the read-spine subscription has delivered its FIRST `activeDeviceId`. That first
+    /// delivery is the publisher replaying the CURRENT value at subscribe time — a launch-time re-point,
+    /// not a device change — and it must not force a full re-score. See `adoptActiveDeviceFromReadSpine`.
+    private var didInitialReadSpineAdopt = false
     /// Daily re-arm timer for the single-instant firmware smart alarm (see scheduleDailySmartAlarmRearm).
     private var smartAlarmRearmTimer: Timer?
 
@@ -255,18 +409,45 @@ final class AppModel: ObservableObject {
         // the registry active id once the store opens. Single-device install keeps "my-whoop" throughout.
         self.ble = BLEManager(state: live, deviceId: deviceId)
         self.repo = Repository(deviceId: deviceId)
+        JournalReminder.repository = self.repo
+        // The coach's evening letter and `get_tonight_sleep` read tomorrow's wake time from Alarms.
+        CoachTonightSleep.wakeMinutes = { WindDownNudge.hasSetWakeTime ? WindDownNudge.wakeMinutes(forWeekday: $0) : nil }
+        #if DEBUG
+        // A demo build's account needs a body as much as it needs a history: the calorie goal, the
+        // heart-rate zones, the body composition and AgeLess all start from the profile, and an empty one
+        // leaves them reading nothing while every tile around them is full. Written here, before anything
+        // asks the profile for a weight, and only onto a profile nobody has filled in.
+        if CommandLine.arguments.contains("--demo-data") || CommandLine.arguments.contains("--demo-seed") {
+            DemoPerson.applyIfUnset(to: profile)
+            // The same three goals the Android core writes, from the same shared list.
+            DemoDataset.seedGoalsIfEmpty()
+            // The daily rhythm is a Lab card, off by default; the demo has its readout seeded, so it starts on
+            // there to be seen. A default only: switching it off in the Lab still holds.
+            UserDefaults.standard.register(defaults: [RhythmAgeFeature.defaultsKey: true])
+        }
+        #endif
         self.coach = AICoachEngine(repo: repo)
-        self.intelligence = IntelligenceEngine(repo: repo, profile: profile, deviceId: deviceId)
         // Route the engine's per-day scoring diagnostic into the SAME shareable strap log every other
         // subsystem writes to (PII-scrubbed by `live.append(log:)`), so a bug report ships proof of what
         // was computed per day. `live` is captured strongly (created just above) , the engine outlives the
         // app session, so there's no retain-cycle risk worth a weak dance here. (Sleep overhaul §2.5.)
-        self.intelligence.diagnosticSink = { [live] line, domain in live.append(log: line, domain: domain) }
+        let analysisHost = AppAnalysisHost()
+        analysisHost.diagnosticSink = { [live] line, domain in live.append(log: line, domain: domain) }
+        analysisHost.passFinishedSink = { [repo] in
+            repo.noteAnalysisPassFinished()
+            // intervals.icu's automatic directions run after a finished analysis pass, throttled inside.
+            IntervalsICUAutoRunner.afterAnalysisPass(repo: repo)
+        }
+        analysisHost.passStartedSink = { [repo] in repo.noteAnalysisPassStarted() }
+        self.intelligence = IntelligenceEngine(repo: repo, profile: profile, deviceId: deviceId, host: analysisHost)
         // Workouts & GPS test mode (Test Centre): wire the Repository (auto-detect inputs/why + cross-source
         // dedup decisions) and the GPS recorder (fix-progress) tagged sinks to the SAME shareable strap log.
         // Each emitter re-checks `TestCentre.active(.workouts)` before building a line, so these wirings are
         // inert (one UserDefaults bool read) when the mode is off. `live` is captured strongly, as above.
         self.repo.workoutsLog = { [live] line in live.append(log: line, domain: .workouts) }
+        // Untagged: a sleep correction is rare-event evidence, not a test mode's trace, so it is in the
+        // log whether or not the Test Centre is on — as on Android.
+        self.repo.sleepEditLog = { [live] line in live.append(log: line, domain: nil) }
         self.gpsRecorder.workoutsLog = { [live] line in live.append(log: line, domain: .workouts) }
         // #961: give the read model the user's HRmax + sex so it can backfill a strap-native workout's
         // Effort on display when the stored value is nil (a live/manual session that ended with sparse HR).
@@ -282,17 +463,47 @@ final class AppModel: ObservableObject {
             }
         }.store(in: &hrCancellables)
         // Smooth HR centrally so it's solid everywhere it's shown.
-        // A `@Published` sink runs in willSet, before the value lands, so each hands `ingestHR` the value being
-        // written and reads the other from `live`, where it is current. Reading both from `live` meant clearing the
-        // heart rate (a disconnect, the strap off the wrist) found the old values still there and kept the median.
-        live.$heartRate.sink { [weak self] hr in
-            guard let self else { return }
-            self.ingestHR(heartRate: hr, rr: self.live.rr)
-        }.store(in: &hrCancellables)
-        live.$rr.sink { [weak self] rr in
-            guard let self else { return }
-            self.ingestHR(heartRate: self.live.heartRate, rr: rr)
-        }.store(in: &hrCancellables)
+        // Combine invokes a sink on the publisher's delivery thread. CoreBluetooth is configured for
+        // main, but restored/background sources can still bridge a value from another executor; make the
+        // UI-facing `bpm` publisher's actor hop explicit before `ingestHR` mutates it.
+        // A `@Published` sink sees the value being written (willSet), so each hands `ingestHR` that value and
+        // reads the other from `live`. Reading both from `live` meant clearing the heart rate (a disconnect,
+        // the strap off the wrist) could find the old values still there and keep the median.
+        live.$heartRate
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] hr in
+                guard let self else { return }
+                self.ingestHR(heartRate: hr, rr: self.live.rr)
+            }
+            .store(in: &hrCancellables)
+        live.$rr
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] rr in
+                guard let self else { return }
+                self.ingestHR(heartRate: self.live.heartRate, rr: rr)
+            }
+            .store(in: &hrCancellables)
+        // The strap's facts for the one live heart-rate resolver: the link and the display figure (the smoothed
+        // median, else the raw reading), the same pair the widget and the banner have always shown. CombineLatest
+        // hands over the values being written, so a clear is seen as a clear. Synchronous on purpose: `ingestHR`
+        // publishes `bpm` and then records the workout sample from the hub, which must already hold that figure.
+        Publishers.CombineLatest3(live.$connected, liveHR.$bpm, live.$heartRate)
+            .sink { [weak self] connected, smoothed, raw in
+                self?.liveHeartRate.updateStrap(connected: connected, bpm: smoothed ?? raw)
+            }
+            .store(in: &hrCancellables)
+        // Lab: the watch's Effort fill is a process-wide switch the analysis reads (`SparseHeartRateFill`).
+        SparseHeartRateFill.setEnabled(PuffinExperiment.watchEffortFillEnabled)
+        liveHeartRate.$reading
+            .map { $0.flatMap { $0.source.isLive ? $0.bpm : nil } }
+            .removeDuplicates()
+            .sink { [weak self] in self?.liveHR.liveBPM = $0 }
+            .store(in: &hrCancellables)
+        // A watch sample reaches a running cardio workout the same way a strap sample does.
+        liveHeartRate.onWatchSample = { [weak self] in self?.captureWorkoutSample() }
+        #if DEBUG
+        LiveHeartRateDemo.startStrapFeedIfRequested(live)
+        #endif
 
         // #2117: bank the device's R-R transport facts whenever a link comes up. Shell-independent on
         // purpose: the classic Today already reads these three for its own note, but the Liquid shell is
@@ -311,6 +522,8 @@ final class AppModel: ObservableObject {
         // firmware pushes STRAP_DRIVEN_ALARM_EXECUTED). Gated on enabled inside applySmartAlarm.
         live.onSmartAlarmFired = { [weak self] in
             guard let self, self.behavior.smartAlarmEnabled else { return }
+            // The quiet hours it rang in end now (`QuietHours.isAlertQuiet`, PR #124), as on Android.
+            QuietHoursReader.recordSmartAlarm()
             // PR #577 (iOS): mirror the strap's wake buzz to a local notification so a phone-in-pocket
             // user still gets woken; no-op on macOS / when wrist alerts are off.
             AppModel.postSmartAlarm()
@@ -353,15 +566,33 @@ final class AppModel: ObservableObject {
                 usableRemainingHours: self.live.batteryEstimate.map(BatteryEstimator.usableRemainingHours),
                 charging: self.live.charging,
                 enabled: self.behavior.batteryAlerts && self.behavior.batteryPredictiveAlerts)
+            #if os(iOS)
+            // The Tonight widget says the same with the app closed: this reading arrives in the background too.
+            TonightWidgetPublisher.publish(from: self)
+            #endif
         }
-        // HR-zone haptic coaching watches the smoothed bpm.
-        $bpm.sink { [weak self] hr in self?.coachZone(hr) }.store(in: &hrCancellables)
         // Illness/strain early-warning recomputes when the daily history changes.
         repo.$days.sink { [weak self] days in
             self?.evaluateIllness(days)
             self?.evaluateStrainTarget()
             // Keep the battery night-guard's learned bedtime warm off the same signal (throttled inside).
             self?.refreshHabitualMidsleep()
+            // The wind-down nudge is timed from the sleep need the Sleep tab states, from the same rows.
+            // An empty history (a launch before the first load) is skipped so it cannot reset a learned
+            // need to the cold-start 8 h and back. Writes and reschedules only when the need moves.
+            if !days.isEmpty {
+                WindDownNudge.adoptSleepNeed(normativeNeedMin: SleepModel.currentNeedMin(days: days, restTraits: self?.repo.restTraits ?? .empty))
+            }
+        }.store(in: &hrCancellables)
+        // The morning and the workout summary, once the stored night or workout has been read back.
+        repo.onRefreshed = { [weak self] in
+            guard let self, ReportSummaryNotifier.isAnyOn() else { return }
+            Task { await ReportSummaryNotifier.runIfDue(repo: self.repo, coach: self.coach) }
+        }
+        // P6: the Training Load alert reads the same lane bands Readiness does, as soon as they are re-read.
+        repo.$readinessLoadContext.sink { [weak self] context in
+            guard let self else { return }
+            TrainingLoadNotifier.onLoadContext(context, enabled: self.behavior.trainingLoadAlert)
         }.store(in: &hrCancellables)
         // Re-arm the strap's firmware alarm once the connection has SETTLED — not the instant it (re)bonds.
         // A smart-alarm time changed while the strap was away never reached it , the send is gated on bond
@@ -417,6 +648,31 @@ final class AppModel: ObservableObject {
         // trailing edge, so the dashboard still refreshes with the newly-synced data , freshness is kept,
         // we just stop re-doing it dozens of times mid-download. removeDuplicates() still drops a slice that
         // stamped an identical second; the trailing refresh after a real change is never dropped.
+        // A locked strap is said once, loudly, in the message list (`AppMessageKind.strapLocked`), and taken back
+        // only when the strap itself says it is unlocked and history arrives; a dropped link proves nothing.
+        live.$strapLockState.combineLatest(live.$historySyncExperimental)
+            .removeDuplicates { $0 == $1 }
+            .sink { [weak self] lock, empty in
+                guard let self else { return }
+                let access = StrapHistoryAccess.assess(isWhoop5: self.ble.isWhoop5,
+                                                       lockState: lock, historyEmpty: empty,
+                                                       firmware: self.live.strapFirmware)
+                // Only the strap's own word: an empty offload has other causes (`StrapHistoryAccess.heldBack`).
+                if access == .locked {
+                    AppMessageNotifier.raise(.strapLocked, words: AppMessageText.strapLocked(), id: AppMessageKind.strapLocked.rawValue)
+                } else if lock == "unlocked", !empty {
+                    AppMessageNotifier.withdraw(.strapLocked)
+                }
+            }
+            .store(in: &hrCancellables)
+        // The moment a 5/MG is found to hold its history back, score from the live data at once rather
+        // than at the next idle tick.
+        live.$historySyncExperimental.combineLatest(live.$strapLockState)
+            .map { empty, lock in empty || lock == "locked" }
+            .removeDuplicates()
+            .filter { $0 }
+            .sink { [weak self] _ in Task { [weak self] in await self?.runAnalysisWithoutSyncIfDue() } }
+            .store(in: &hrCancellables)
         live.$lastSyncedAt
             .dropFirst()
             .compactMap { $0 }
@@ -433,8 +689,73 @@ final class AppModel: ObservableObject {
             .map { Date(timeIntervalSince1970: $0) }
         // Rehydrate a manual workout that was in flight when iOS killed the app, so it can still be ended
         // + saved on relaunch (#529). Restored here alongside the other UserDefaults-backed state.
-        rehydrateActiveWorkout()
+        // Before the restore, so a resumed workout's voice can read where it stands.
+        voiceCoach.snapshot = { [weak self] now in self?.workoutVoiceSnapshot(at: now) }
+        voiceCoach.onWarning = { [weak self] text, isZone in
+            guard let self, self.activeWorkout?.isPaused == false else { return }
+            self.workoutWarning = (text, .now)
+            if let id = self.activeWorkout?.id {
+                Task { @MainActor [weak self] in
+                    await WorkoutWarningNotifier.post(text) {
+                        self?.activeWorkout?.id == id && self?.activeWorkout?.isPaused == false
+                    }
+                }
+            }
+            // The target-zone strap coach already owns this haptic. Do not buzz the phone as well.
+            if !isZone || !self.canBuzz || !self.live.worn { StrandHaptic.warning.play() }
+        }
+        gpsRecorder.onMotion = { [weak self] stationary, moving, date in
+            self?.workoutMotion = (stationary, moving, date, false)
+        }
+        gpsRecorder.onStationary = { [weak self] date in
+            // Core Location explicitly suspends stationary updates until movement resumes.
+            self?.workoutMotion = (true, false, date, true)
+        }
+        voiceCoach.onTick = { [weak self] date in
+            self?.maintainWorkoutAutoPause(at: date)
+            self?.advanceWorkoutGuidance(at: date)
+            self?.advanceRawDonation(at: date)
+        }
+        wireRawDonationRecorder()
+        gpsRecorder.onAcceptedPoint = { [weak self] point, meters in
+            guard let self, let workout = self.activeWorkout, !workout.isPaused,
+                  let seconds = point.activeSeconds, let segment = point.segment else { return }
+            self.workoutRecording.recordDistance(meters, at: seconds, segment: segment)
+            self.workoutSpeedDisplay.update(workoutID: workout.id,
+                speedMps: self.workoutRecording.currentSpeedMps(at: seconds, lastFixAge: 0))
+            self.objectWillChange.send()
+            if Int(Date.now.timeIntervalSince1970) - self.lastWorkoutPersistTs >= Self.workoutPersistIntervalSeconds {
+                self.persistActiveWorkout()
+            }
+        }
+        gpsRecorder.currentAltitude = { [weak self] in
+            (self?.workoutAltimeter.altitudeM, self?.workoutAltimeter.altitudeAccuracyM,
+             self?.workoutAltimeter.relativeAltitudeM)
+        }
+        workoutAltimeter.onElevation = { [weak self] gain, loss in
+            guard let self, self.activeWorkout?.isPaused == false else { return }
+            self.workoutRecording.recordElevation(gainM: gain, lossM: loss)
+            if gain > 0 || loss > 0 { self.objectWillChange.send() }
+        }
+        gpsRecorder.onInterruption = { [weak self] in
+            guard let self, self.activeWorkout?.isPaused == false else { return }
+            self.workoutRecording.interrupt()
+            self.objectWillChange.send()
+        }
+        do {
+            if let pending = try pendingWorkoutCompletion.load() {
+                workoutCompletion = WorkoutCompletion(recording: pending, status: .failed)
+                SensorRecording.shared.restore(startTs: pending.row.startTs, file: Self.sensorJournal)
+                SensorRecording.shared.setPaused(true, at: Date().timeIntervalSince1970)
+            } else {
+                rehydrateActiveWorkout()
+            }
+        } catch {
+            // Keep the active snapshot and the unreadable completion file for recovery, not a new session.
+            workoutSaveFailed = true
+        }
 
+        TrainingSensorHub.shared.live = live
         AppModel.shared = self   // publish for App Intents (Shortcuts) , see the static above (#42)
 
         // Seed the BLE client with the persisted "Continuous HRV capture" intent so `wantsRealtime`
@@ -452,12 +773,25 @@ final class AppModel: ObservableObject {
         // actor; no-op on macOS for the Inbox part.
         Task.detached { AppModel.purgeImportInbox(); AppModel.purgeImportTemp() }
 
+        // Let the coach read the live illness signal without holding a reference to AppModel — mirrors
+        // the diagnosticSink closure-wiring pattern above for IntelligenceEngine. Wired here (rather than
+        // right after `self.coach = ...`) because every stored property must be set before `self` can be
+        // captured, even weakly.
+        self.coach.illnessSignalProvider = { [weak self] in self?.illnessSignal }
+
         // FIX 2(b): the launch sequence runs at `.utility` so its heavy one-shot 4000-day heal/rescore
         // yields to UI rendering instead of contending at the inherited user-initiated QoS. The reads are
         // already off the main actor (analyzeRecent , FIX 1), and at `.utility` the scheduler keeps the
         // main thread free for SwiftUI during the deep-history pass right after an import / first launch.
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            // The hrSample partition census USED to run here. It did its job — it proved the change
+            // detector was partition-blind (`whoop-535B…` held the recent rows while the gate watched
+            // `my-whoop`) — and it is deliberately NOT run on launch any more: a `GROUP BY deviceId`
+            // over every hrSample row cost 6–16 s at the very front of the startup sequence, which is
+            // both a real launch cost and enough noise to invalidate every phase measurement after it.
+            // `WhoopStore.diagHrPartitions()` is kept so the census can be taken on demand when a
+            // multi-source install needs explaining; it just isn't in the launch path.
             #if DEBUG
             // DEBUG-only: when launched with `--demo-seed`, populate a deterministic synthetic
             // dataset so an empty simulator/dev build can walk every screen (verification + marketing
@@ -467,11 +801,48 @@ final class AppModel: ObservableObject {
                 // Give the demo a plausible strap battery so the Today header badge renders (the live
                 // battery is runtime-only and nil without a connected strap).
                 self.live.batteryPct = 68
+                // `--demo-charging`: a strap on its charger, for the bolt in the header.
+                if CommandLine.arguments.contains("--demo-charging") {
+                    self.live.connected = true
+                    self.live.charging = true
+                }
             }
             #endif
-            await self.repo.refresh()                          // surface any imported data at once
+            // First paint is bounded by recent display data, never the user's complete archive. Full
+            // history remains queryable through the range APIs used by history/Coach surfaces.
+            await self.repo.refresh(days: 120)
             await self.wireSourceCoordinator()                 // dormant unless a generic strap is active
+            await self.refreshWhoopFoldOffer()
+            // Give SwiftUI an uncontested render turn before optional plan/goal consumers begin.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            await PlanReconciliationCoordinator.reconcile(repo: self.repo)
+            await GoalTrackingStore.shared.refresh(repo: self.repo)
             await self.recordAppVersionChangeIfNeeded()        // #1410: stamp an update transition once
+            // Move GPS points out of the preferences file into their own files. A no-op once done.
+            _ = await Task.detached(priority: .utility) { RoutePointStore.migrateFromDefaults() }.value
+            // Retire the undated body scalars into dated readings. Runs after the first refresh so
+            // `days` is populated — the migration stamps the readings at the wearer's earliest
+            // recorded day, which is what makes it behaviour-preserving. Latched, so this is a single
+            // UserDefaults read on every later launch.
+            await self.repo.migrateProfileBodyScalarsIfNeeded(
+                weightKg: self.profile.weightKg, heightCm: self.profile.heightCm,
+                waistCm: self.profile.waistCm)
+            // Then pull the profile scalar onto the newest weigh-in the store holds. On macOS this is
+            // the only place it happens at all; on iOS it covers the launch where the last sync
+            // predates this run. Ordered AFTER the migration above so a first launch retires the old
+            // scalar at its own date before this moves it.
+            await self.repo.reconcileProfileWeight(self.profile)
+            self.observeProfileWeight()
+            // Analytics migrations are keyed to their own persisted recipe, never to the app/build
+            // version. On an ordinary Xcode reinstall this is a one-row read and no historical work.
+            // One-shot repair of stored inputs, before the recipe rebuild reads them: WHOOP rows imported
+            // before `skinTempC` was filled carry the export's absolute °C in the deviation column.
+            if let store = await self.repo.storeHandle(),
+               await WhoopImporter.repairAbsoluteSkinTempIfNeeded(store: store, deviceId: self.deviceId) {
+                await self.repo.refresh()
+            }
+            await self.adoptJournalStoresOnce()
+            await self.intelligence.prepareAnalysisRecipe()
             try? await Task.sleep(nanoseconds: 6_000_000_000)  // give the first offload a moment
             // FIX 2(a): DEFER the heavy one-shot 4000-day heal/rescore while an import is in flight. A
             // large Apple Health import is the worst-case launch overlap , running a 4000-iteration heal
@@ -493,52 +864,41 @@ final class AppModel: ObservableObject {
             // (far-past / bogus-2027 / FUTURE) from an older build, then rescore the real days. Runs
             // BEFORE the Effort rescore + analyzeRecent loop so both operate on a cleaned DB. Persisted
             // flag → no-op on every subsequent launch; idempotent on a clean DB.
-            await self.intelligence.runTimestampHealIfNeeded()
-            // One-shot on-upgrade Effort rescore (#313): recompute strain from source across the FULL
-            // history and repair sleep rejected by unmatched WRIST_OFF in one pass. Both persisted flags
-            // describe that shared pass; either pending flag triggers it.
-            await self.intelligence.runEffortRescoreIfNeeded()
+            await self.intelligence.runTimestampHealIfNeeded(historyDays: 21)
+            // The legacy Effort migration is deliberately not a launch task. Its old implementation ran
+            // the complete sleep pipeline for 4000 days; the resumable maintenance path owns it instead.
+            var effortMaintenanceStarted = false
             while !Task.isCancelled {
                 // #547 RE-POLLUTION: a sync since the last tick may have armed a re-heal (its ingest gate
                 // dropped bad-clock records). `runTimestampHealIfNeeded` honours the pending flag even after
                 // the one-shot done flag is set, purges any pollution, and rescores the affected days , so a
                 // wandering-clock strap can't keep re-polluting. A no-op when nothing's pending.
-                await self.intelligence.runTimestampHealIfNeeded()
-                // #836: the steady-state tick is a BACKSTOP, not a data-driven refresh — every real update
-                // (sync backfill, import, edit, recalibrate, heal) already rescores via its own forced call.
-                // `force: false` skips the heavy 21-day rescore when the raw HR stream is unchanged since the
-                // last run, instead of re-reading ~21×54 h of HR every 15 min on a big-import library. A new
-                // sample (the heal above, or a sync) moves the fingerprint and the tick rescores as before.
-                // #1538: the backstop is subject to the same background reality as the post-offload pass,
-                // and it was the LAST way the livelock could survive. This loop lives as long as the
-                // process, so it keeps ticking while backgrounded as a bluetooth-central, and its own
-                // `force: false` watermark gate cannot save it: a killed pass never advances the
-                // watermark, so the tick still reads the data as new and starts another full pass. The
-                // comment above says the gate also can't skip while the strap streams live HR. Wrapping
-                // it means a tick that cannot finish here does not start.
-                //
-                // `owesOnDefer: false` — a skipped BACKSTOP owes nothing. Every real update forces its
-                // own pass, so conjuring a debt here would send a processing task off to run a forced
-                // full pass when most likely nothing changed. A debt a real pass already recorded is
-                // untouched.
-                // `live = self.live` spelled out: this is nested inside the cadence `Task`, which
-                // requires explicit `self`, so the bare-name capture shorthand used elsewhere in this
-                // type would not resolve here.
-                await RescoreBackgroundScheduler.run(owesOnDefer: false,
-                                                     log: { [live = self.live] line in
-                                                         live.append(log: line)
-                                                     }) {
-                    await self.intelligence.analyzeRecent(force: false)
+                await self.intelligence.runTimestampHealIfNeeded(historyDays: 21)
+                // A live strap advances the raw-write sequence continuously, so even the old
+                // `force:false` fingerprint gate repeatedly entered the 21-day pipeline. The cadence is
+                // only a UI backstop; real sync/import/edit paths already request their authoritative
+                // recompute. Keep this pass strictly current-day and field-scoped.
+                await self.refreshCurrentDayActivity()
+                // A strap that holds its history back never completes an offload, so the data-driven
+                // pass below the sync never runs and no night is found or day closed. Run it here
+                // instead when that is the case (`AnalysisWithoutSync`).
+                await self.runAnalysisWithoutSyncIfDue()
+                if !effortMaintenanceStarted {
+                    effortMaintenanceStarted = true
+                    // Exact-day HR + strain only, newest first. Seven days per resumable generation and
+                    // a yield between generations keeps old scores visible without ever launching the
+                    // 4000-day sleep/recovery pipeline that caused the freeze.
+                    Task(priority: .utility) { [weak self] in
+                        while let self, !Task.isCancelled {
+                            if await self.intelligence.runEffortRescoreIfNeeded(batchSize: 7) { break }
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        }
+                    }
                 }
                 // v5: recompute the skin-temp suite snapshots (cycle phase + body clock) from the
                 // freshly-scored history so the Health hub cards read a ready result.
                 await self.refreshV5Signals()
-                // #836 battery: 30-min BACKSTOP cadence (twin of Android ANALYZE_INTERVAL_MS). The
-                // `force: false` gate above can't skip while the strap streams live HR — the fingerprint
-                // advances every second — so this re-scored the whole 21-day window every 15 min even though
-                // only today's daytime HR changed. It's a pure backstop (every real update rescores via its
-                // own forced call above), so halving the cadence only delays the idle refresh of today's
-                // live Effort/steps; recovery/sleep are night-computed and unaffected.
+                // 30-minute current-day backstop. Recovery/sleep remain data-driven by completed syncs.
                 try? await Task.sleep(nanoseconds: 1_800_000_000_000)  // 30 min backstop (#836 battery)
             }
         }
@@ -558,7 +918,7 @@ final class AppModel: ObservableObject {
         ble.setPauseCaptureOnPowerSave(on && PuffinExperiment.pauseHrvOnPowerSaveEnabled,
                                        thresholdPct: PuffinExperiment.powerSavingBatteryPct)
     }
-    /// #2117: resolve what this device has banked versus what its unit policy can score, and hand the
+    /// #2117: resolve when this device first banked a beat and first banked a labelled one, and hand the
     /// facts to `LiveState` so every Test Centre export carries the universal `rrTransport` line.
     ///
     /// Facts only. The judgement is `UniversalTrace.rrTransportLine`, shared byte for byte with Android.
@@ -578,14 +938,14 @@ final class AppModel: ObservableObject {
         // hypothetical: a 4.0 in a reconnect burst (#1120) runs this repeatedly, and the timestamps would
         // be fetched from the store queue the backfill is writing through, to be discarded every time.
         guard strict else {
-            live.setRRTransport(strictWhoop5: false, firstRecordedUnix: nil, firstScorableUnix: nil)
+            live.setRRTransport(strictWhoop5: false, firstRecordedUnix: nil, firstLabelledUnix: nil)
             return
         }
         let firstRecorded = (try? await store.firstRecordedRRTimestamp(deviceId: owner)) ?? nil
-        let firstScorable = (try? await store.firstScorableWhoop5RRTimestamp(deviceId: owner)) ?? nil
+        let firstLabelled = (try? await store.firstLabelledWhoop5RRTimestamp(deviceId: owner)) ?? nil
         // AppModel is @MainActor, so this resumes on the main actor: no hop needed.
         live.setRRTransport(strictWhoop5: strict, firstRecordedUnix: firstRecorded,
-                            firstScorableUnix: firstScorable)
+                            firstLabelledUnix: firstLabelled)
     }
 
 
@@ -621,8 +981,13 @@ final class AppModel: ObservableObject {
 
     private func wireSourceCoordinator() async {
         guard sourceCoordinator == nil, let store = await repo.storeHandle() else { return }
-        let registry = DeviceRegistry(store: DeviceRegistryStore(dbQueue: store.registryWriter))
+        let registryStore = DeviceRegistryStore(dbQueue: store.registryWriter)
+        _ = try? registryStore.foldOldWatchRow()
+        let registry = DeviceRegistry(store: registryStore)
         registry.reload()
+        repo.adoptRegisteredWhoopIds(registry.devices.compactMap {
+            $0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame ? $0.id : nil
+        })
         let coordinator = SourceCoordinator(
             registry: registry,
             live: live,
@@ -641,6 +1006,8 @@ final class AppModel: ObservableObject {
             setWhoopActiveDeviceId: { [weak self] id in self?.ble.setActiveDeviceId(id) },
             // The engine's last-connected WHOOP uuid drives first-connect identity adoption.
             connectedPeripheralUUID: ble.$connectedPeripheralUUID.eraseToAnyPublisher(),
+            // #52: only a confirmed stale-pin handoff re-points the active row onto another strap.
+            readoptionConfirmed: ble.readoptionConfirmed.receive(on: DispatchQueue.main).eraseToAnyPublisher(),
             // Generic-HR connect lifecycle → the SAME strap log BLEManager writes to (`live.append(log:)`),
             // so a "connected but no data" report (issue #421) is no longer blind to the Polar/Wahoo/etc
             // path. Timestamp matches BLEManager.log()'s "HH:mm:ss" so the lines read consistently.
@@ -670,8 +1037,46 @@ final class AppModel: ObservableObject {
         readSpineCancellable = registry.$activeDeviceId
             .removeDuplicates()
             .sink { [weak self] id in
-                Task { await self?.adoptActiveDevice(id) }
+                Task { await self?.adoptActiveDeviceFromReadSpine(id) }
             }
+        readSourceListCancellable = registry.$devices
+            .sink { [weak self] devices in
+                self?.repo.adoptRegisteredWhoopIds(devices.compactMap {
+                    $0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame ? $0.id : nil
+                })
+            }
+        liveHeartRateWearerCancellable = registry.$activeDeviceId
+            .combineLatest(registry.$devices)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] activeId, devices in
+                self?.liveHeartRate.updateWearer(LiveHeartRateHub.wearer(activeId: activeId, devices: devices))
+            }
+    }
+
+    /// The read-spine subscription's own entry point into `adoptActiveDevice`, which classifies the FIRST
+    /// delivery as a launch-time re-point and lets its re-score be gated on "did anything actually change".
+    ///
+    /// WHY (launch-freeze): `AppModel.init` seeds the Repository with the canonical `"my-whoop"` (see the
+    /// note there), so on any install whose registry-active id is a real strap, the replay above always
+    /// MOVES the id — `adoptActiveDeviceId` returns true — and an unconditional `analyzeRecent()` forces a
+    /// full 21-day re-score on EVERY process start. On a large history that pass is minutes of work; the
+    /// watchdog/jetsam killed it, and because the analyze watermark is written only at the end of a
+    /// COMPLETED run (`IntelligenceEngine`), the kill left the watermark un-advanced and the next launch
+    /// repeated the whole thing.
+    ///
+    /// GATED, NOT SKIPPED — and that distinction is the whole point. Dropping the re-score outright looks
+    /// safe only if the 15-minute loop's own `analyzeRecent(force: false)` would pick the work up, and that
+    /// assumption did NOT hold: its gate was blind (see `IntelligenceEngine`'s change-detector note), so on
+    /// a multi-source install this launch call was the only path that reliably re-scored new data. With the
+    /// detector fixed, `skipIfUnchanged` is honest — it skips when nothing landed since the last completed
+    /// pass and re-scores when something did. Every LATER delivery is a genuine Devices-screen
+    /// switch/remove/re-add and still forces, as do the direct callers (`registerDevice`, Apple Watch).
+    ///
+    /// Diverges from upstream, which re-scores unconditionally here.
+    private func adoptActiveDeviceFromReadSpine(_ activeId: String) async {
+        let isInitial = !didInitialReadSpineAdopt
+        didInitialReadSpineAdopt = true
+        await adoptActiveDevice(activeId, skipIfUnchanged: isInitial)
     }
 
     /// Re-point the Repository's ACTIVE-strap READ id at `activeId` and, if it moved, refresh + re-score so a
@@ -687,13 +1092,20 @@ final class AppModel: ObservableObject {
     /// already resolves the active strap per day via the registry's own active id (`resolveDayOwner`), so it
     /// reads + scores the re-added strap's raw and writes the computed result to the STABLE canonical
     /// `-noop` sibling, no engine re-point needed.
-    private func adoptActiveDevice(_ activeId: String) async {
+    /// `skipIfUnchanged: true` still re-points the reads and refreshes the dashboard caches, but lets the
+    /// re-score itself no-op when no new sensor data has landed since the last completed pass. Used only for
+    /// the launch-time replay of the registry's current active id — see `adoptActiveDeviceFromReadSpine`.
+    private func adoptActiveDevice(_ activeId: String, skipIfUnchanged: Bool = false) async {
         let trimmed = activeId.trimmingCharacters(in: .whitespaces)
         let repoMoved = repo.adoptActiveDeviceId(trimmed)
         guard repoMoved else { return }
         live.append(log: "Read spine re-pointed to active device after registry change (#814).")
-        await repo.refresh()
-        await intelligence.analyzeRecent()
+        await repo.refresh(days: 120)
+        // `allowDayReuse: true`: a re-point changes WHICH device owns a day, and the owner id is part of
+        // the per-day fingerprint — so every day whose ownership actually moved fails the match and is
+        // re-derived, while the rest keep their scores (#launch-rescore).
+        await intelligence.analyzeRecent(skipIfUnchanged: skipIfUnchanged, allowDayReuse: true,
+                                         reason: .ownerChange)
     }
 
     #if os(iOS)
@@ -714,23 +1126,28 @@ final class AppModel: ObservableObject {
     /// Forced rather than `skipIfUnchanged`: an interrupted pass never advanced the watermark — by design,
     /// so that it cannot mark unscored data as scored — so gating on the fingerprint here would be asking
     /// a question whose answer is already known to be "yes, there is work".
+    ///
+    /// But forced is NOT the same as "re-derive all 21 days from raw", and taking `analyzeRecent()`'s
+    /// defaults here quietly meant the second. See `IntelligenceEngine.deferredRescorePlan()`: the debt
+    /// says work exists somewhere in the window, and the per-day fingerprint says where. Without reuse
+    /// this call made every foreground entry after a background sync pay a full re-derivation, which on a
+    /// large library keeps the measured pass duration over the background budget and so guarantees the
+    /// next offload defers too — the app re-analysing on every open, with nothing having changed.
     func runDeferredRescoreIfOwed() async {
-        await intelligence.runSleepWearRescoreIfNeeded()
         // A pass already running here holds the owed mark itself and settles it when it finishes; forcing
         // another would only queue a second full pass behind it.
         guard RescoreBackgroundScheduler.isRescoreOwed, !intelligence.computing else { return }
-        // #2238: force only when the debt is UNPROVEN — an interrupted pass, whose watermark was
-        // deliberately never advanced. A pass that COMPLETED and was merely outvoted by a token recorded
-        // mid-pass did advance it, so asking the fingerprint is a real question with a real answer, and a
-        // "nothing changed" answer is the only thing that lets this chain stop.
-        //
-        // Without it a ring draining every 5 minutes re-scores 21 nights continuously while the app is
-        // awake: each pass runs longer than the drain interval, so it always finishes owing a newer debt,
-        // and the resume forces the next one whether or not a single row moved.
+        // #2238: gate on the fingerprint only when the debt is PROVEN — a pass that completed and was merely
+        // outvoted by a token recorded mid-pass advanced the watermark, so "nothing changed" is a real
+        // answer and the only thing that lets a drain-every-few-minutes chain stop. An interrupted pass
+        // never advanced it and keeps the plan's forced re-derivation.
         let fromCompletedPass = RescoreBackgroundScheduler.isOwedAfterCompletedPass
         live.append(log: "re-score: resuming a pass an earlier attempt could not finish (#1538)"
                     + (fromCompletedPass ? " — debt is from a completed pass, gating on the fingerprint (#2238)" : ""))
-        await intelligence.analyzeRecent(skipIfUnchanged: fromCompletedPass,
+        let plan = IntelligenceEngine.deferredRescorePlan()
+        await intelligence.analyzeRecent(force: plan.force,
+                                         skipIfUnchanged: plan.skipIfUnchanged || fromCompletedPass,
+                                         allowDayReuse: plan.allowDayReuse, reason: plan.reason,
                                          triggerLabel: fromCompletedPass ? "resume-gated" : "resume-forced")
         #if os(iOS)
         // The deferred pass is the one that finally produces today's score, and it runs with no UI
@@ -744,9 +1161,72 @@ final class AppModel: ObservableObject {
         #endif
     }
 
+    /// Fast foreground-facing refresh for values that change throughout the day. The complete analysis
+    /// remains queued separately; callers use this to avoid holding Today on an old step/Effort snapshot
+    /// while that heavier work is running.
+    func refreshCurrentDayActivity() async {
+        _ = await intelligence.refreshCurrentDayActivity()
+    }
+
+    /// A post-offload refresh is past its cheap half and waiting out the chain, or running its heavy
+    /// pass. A second slice of the same chain re-enters here (every slice stamps `lastSyncedAt`), and
+    /// without this every slice would start its own wait and they would all fall through together the
+    /// moment the chunks went quiet. Twin of the Android `analyzeAfterBackfillScheduled` latch.
+    private var postOffloadRefreshInFlight = false
+    /// A slice landed while the heavy pass was already running, so its days are not in that pass. One
+    /// follow-up is re-armed rather than queued per slice. Twin of `analyzeAfterBackfillPending`.
+    private var postOffloadRefreshPending = false
+
+    /// The full day analysis when no history sync stands for the nights since (`AnalysisWithoutSync`):
+    /// the strap reported an empty history twice, or its last completed sync is over 12 hours old.
+    /// Spaced two hours apart; days whose inputs did not move are reused.
+    func runAnalysisWithoutSyncIfDue() async {
+        let key = "analysis.withoutSync.lastPassAt"
+        let heldKey = "analysis.withoutSync.heldBackAt"
+        let now = Date().timeIntervalSince1970
+        let last = UserDefaults.standard.object(forKey: key) as? Double
+        let heldBack = live.historySyncExperimental || live.strapLockState == "locked"
+        // Remembered past the link, which resets the flag on every disconnect.
+        if heldBack { UserDefaults.standard.set(now, forKey: heldKey) }
+        guard AnalysisWithoutSync.isDue(now: now, historyEmpty: heldBack, lastSyncedAt: live.lastSyncedAt,
+                                        lastPassAt: last,
+                                        heldBackSeenAt: UserDefaults.standard.object(forKey: heldKey) as? Double,
+                                        strapConnected: live.connected)
+        else { return }
+        UserDefaults.standard.set(now, forKey: key)
+        live.append(log: "re-score: trigger=no-sync (history " + (heldBack ? "held back" : "sync stale") + ")")
+        await intelligence.analyzeRecent(skipIfUnchanged: true, allowDayReuse: true, reason: .rawMutation)
+    }
+
     private func refreshAfterCompletedBackfill() async {
         live.append(log: "Backfill: refreshing dashboard cache from completed sync")
-        await repo.refresh(days: 120)
+        // Publish the two continuously-changing activity values first, on EVERY slice. This reads one
+        // calendar day and writes only steps/Effort; it is intentionally independent of the multi-day
+        // sleep/recovery pass below, which may take minutes on a large local library or be deferred by
+        // iOS. It is also what keeps the screen moving during a long offload, which is the job Android's
+        // five-minute pacing cap does there — see PostBackfillPacing.
+        await refreshCurrentDayActivity()
+        // A pass is already waiting out this chain or scoring it: re-arm one follow-up and leave. Without
+        // the latch, a ten-minute chain's dozens of slices each started a wait of their own.
+        if postOffloadRefreshInFlight {
+            postOffloadRefreshPending = true
+            return
+        }
+        postOffloadRefreshInFlight = true
+        // Published so the Sleep page can say the night is still being worked on rather than inferring it
+        // from the age of `lastSyncedAt`. Twin of the Android flag of the same name.
+        live.analyzingHistory = true
+        // Wait for the chunks to stop arriving. `lastSyncedAt` is stamped once per offload SESSION, and
+        // an auto-continued chain (#364/#451) is many sessions: the two-second debounce that calls this
+        // fired four seconds into a ten-minute chain and published a night missing four hours, to the
+        // dashboard, the widget and Apple Health (owner's log, 2026-11-22). The chunks know better than
+        // the session boundaries do.
+        let waitStartedAt = ProcessInfo.processInfo.systemUptime
+        while PostBackfillPacing.keepWaiting(now: ProcessInfo.processInfo.systemUptime,
+                                             waitStartedAt: waitStartedAt,
+                                             lastChunkAt: live.lastBackfillChunkAt) {
+            try? await Task.sleep(nanoseconds: UInt64(PostBackfillPacing.pollSeconds * 1_000_000_000))
+        }
         // Score the freshly-offloaded raw data RIGHT NOW rather than waiting for the next 15-minute
         // analyzeRecent tick , otherwise a just-synced night's Charge / Effort / Rest can take up to
         // 15 minutes to appear on a strap-only (no-import) dashboard. analyzeRecent no-ops if a tick is
@@ -755,19 +1235,27 @@ final class AppModel: ObservableObject {
         // duplicate offload (nothing new banked, common on a flapping link) skips the whole-window rescore
         // instead of churning it, which was surfacing as a Trends/streak "0 days" flicker. Only this
         // post-offload caller opts in; every other analyzeRecent path still forces unconditionally.
-        // #1538: this offload routinely completes while the app is BACKGROUNDED — it stays alive as a
-        // bluetooth-central to receive the offload at all — and the pass is all-or-nothing, so on a heavy
-        // install iOS suspends the process minutes before it can finish and every scored night is lost.
-        // Worse, the watermark advances only on completion, so the next trigger still sees new data and
-        // starts another doomed pass: a livelock that burned nearly eight minutes of CPU per attempt in
-        // the #1538 report while never producing a score. Decide first whether this pass can finish here,
-        // and hand it to a background-processing task when it cannot. A no-op on macOS, and on iOS a
-        // foreground pass is never deferred.
+        // #1538: defer a background offload re-score when the current execution lease cannot finish it.
+        let suggestionDataThrough = await repo.activitySuggestionsDataThrough()
         await RescoreBackgroundScheduler.run(passInProgress: intelligence.computing,
                                              log: { [live] line in live.append(log: line) }) {
-            await intelligence.analyzeRecent(skipIfUnchanged: true)
+            // `allowDayReuse: true` — the single most valuable place for it. A completed offload is a PURE
+            // raw-data change: new samples landed under a device id, in specific days. That is precisely what
+            // the per-day fingerprint resolves, so this pass re-derives the nights the sync actually brought
+            // and reuses the rest. Without it, every sync re-derived the full 21-day window from raw
+            // (~950 k rows per day) — the dominant recurring cost on a real library (#launch-rescore).
+            await intelligence.analyzeRecent(skipIfUnchanged: true, allowDayReuse: true,
+                                             reason: .rawMutation)
         }
+        await repo.refreshActivitySuggestionsAfterOffload(hrMax: profile.maxHeartRate.wholeBpm,
+                                                          previousDataThrough: suggestionDataThrough)
+        await PlanReconciliationCoordinator.reconcile(repo: repo)
+        await GoalTrackingStore.shared.refresh(repo: repo)
         await refreshV5Signals()
+        // Keep the WHOOP-first expenditure row in step with each completed strap offload, from the first
+        // day the offload changed rather than a fixed 120 days. Apple reference fitting still remains
+        // opt-in inside the repository method.
+        await repo.refreshWhoopEnergyModelAfterOffload(profile: Repository.analyticsProfile(profile))
         #if os(iOS)
         // #980: a strap backfill routinely completes while the app is BACKGROUNDED (it runs as a
         // bluetooth-central, so it stays alive to receive the offload). The only other widget-publish
@@ -781,13 +1269,37 @@ final class AppModel: ObservableObject {
         // raced the data it was meant to publish and last night's sleep reached Health an app-open late.
         // Set by StrandiOSApp; nil on macOS and in tests, where there is no bridge.
         await healthWriteBack?()
+        // The sync that just completed moves the "strap not synced" reminder three hours ahead.
+        rearmSyncReminder()
         #endif
+        // Release the latch before the follow-up, so the re-entry runs its own wait rather than being
+        // turned away by it. A slice that landed while the pass was running is not in that pass, and the
+        // Android twin re-arms exactly one follow-up for the same reason. Bounded by the auto-continue
+        // cap: a re-arm needs a further slice, and a chain hands over at most
+        // `BackfillContinuation.defaultMaxAutoContinues` of them.
+        postOffloadRefreshInFlight = false
+        if postOffloadRefreshPending {
+            postOffloadRefreshPending = false
+            await refreshAfterCompletedBackfill()
+            return   // the follow-up owns the flag from here, and has just cleared it itself
+        }
+        live.analyzingHistory = false
     }
+
+    #if os(iOS)
+    /// Move the silent "strap not synced" reminder `SyncReminderPolicy.quietInterval` ahead, or withdraw it when
+    /// its switch is off. Called after every completed sync and whenever NOOP comes on screen or leaves it.
+    func rearmSyncReminder() {
+        SyncReminder.rearm(enabled: behavior.syncReminder, lastSyncedAt: live.lastSyncedAt,
+                           log: { [live] line in live.append(log: AppModel.stamped(line)) })
+    }
+    #endif
 
     /// Fold a fresh reading into the smoothing window and republish a stable bpm.
     /// Prefers the strap's reported HR; falls back to 60000/R-R. Clamps to a plausible
     /// 30–220 range (rejects 0 / garbage spikes) and publishes the window MEDIAN.
     private func ingestHR(heartRate: Int?, rr: [Int]) {
+        let now = Date()
         var inst: Double?
         if let hr = heartRate, hr >= 30, hr <= 220 {
             inst = Double(hr)
@@ -801,9 +1313,10 @@ final class AppModel: ObservableObject {
             // last value. Mirrors Android (_bpm = null on disconnect). A transient out-of-range sample
             // with the link still up (heartRate or rr still present) keeps the last median.
             if heartRate == nil && rr.isEmpty { resetSmoothing() }
+            let ceilingCue = evaluateHRCeiling(nil, at: now)
+            evaluateHRZoneTraining(nil, at: now, ceilingCue: ceilingCue)
             return
         }
-        let now = Date()
         hrWindow.append((now, inst))
         hrWindow.removeAll { now.timeIntervalSince($0.t) > 10 }   // ~10s window
         if hrWindow.count > 40 { hrWindow.removeFirst(hrWindow.count - 40) }
@@ -813,7 +1326,12 @@ final class AppModel: ObservableObject {
         // unconditional assign re-renders every bpm observer (Live, menu bar, widgets) for nothing.
         let smoothed = vals.isEmpty ? nil : Int(vals[vals.count / 2].rounded())
         if bpm != smoothed { bpm = smoothed }
+        // Evaluate on every accepted arrival, not only when the median changes. The ceiling engine's
+        // dwell/repeat clocks need fresh evidence that HR is still high even across a stable plateau.
+        let ceilingCue = evaluateHRCeiling(smoothed, at: now)
+        evaluateHRZoneTraining(smoothed, at: now, ceilingCue: ceilingCue)
         captureWorkoutSample()
+        evaluateFitnessTest(now: now, bpm: smoothed)
         evaluateStress()
     }
 
@@ -823,25 +1341,69 @@ final class AppModel: ObservableObject {
     /// name; callers that don't pick a sport get the catalogue default "Other", parity with Android's
     /// `startWorkout(sport:)`). The active card on Live then shows elapsed time, live HR and strain
     /// building; End scores + saves it under this sport. Confirms with a single buzz. (#519)
-    func startWorkout(sport: String = WorkoutCatalog.defaultSportName) {
-        guard activeWorkout == nil else { return }
+    func startWorkout(sport: String = WorkoutCatalog.defaultSportName, targetZone: Int? = nil,
+                      gpsEnabled: Bool? = nil) {
+        guard activeWorkout == nil, workoutCompletion == nil, !workoutSaveFailed else { return }
         lastWorkout = nil
         let name = sport.trimmingCharacters(in: .whitespaces)
         let resolved = name.isEmpty ? WorkoutCatalog.defaultSportName : name
         let started = Date()
-        activeWorkout = ActiveWorkout(start: started, sport: resolved)
-        // #524: arm GPS route recording for a distance-type sport (run / ride / walk / hike), mirroring
-        // Android, which defaults GPS on for `isDistanceSport`. Manual-first / opt-in: only these sports
-        // record a route, and the recorder still captures nothing unless the user grants When-In-Use
-        // location (and on a Mac with no GPS it stays empty) , the session always banks HR + Effort
-        // regardless. A non-distance sport (yoga, strength) never touches location at all.
-        activeWorkoutIsGps = WorkoutCatalog.sport(named: resolved)?.isDistanceSport ?? false
-        if activeWorkoutIsGps {
-            gpsRecorder.start(startMs: Int64(started.timeIntervalSince1970 * 1000))
+        let validatedTarget = targetZone.flatMap { (1...5).contains($0) ? $0 : nil }
+        activeWorkout = ActiveWorkout(start: started, sport: resolved, targetZone: validatedTarget)
+        workoutHeartRateLock.reset()
+        // Raw-motion donation, if the wearer ticked THIS sport. The expectation is only a hint for
+        // spreading the windows; a session that ends early simply stops where it is.
+        RawDonationRecorder.shared.begin(sport: resolved, expected: Self.donationExpectedSeconds)
+        workoutWarning = nil
+        WorkoutWarningNotifier.clear()
+        workoutAutomaticallyPaused = false
+        workoutAutoPauseEngine.reset()
+        workoutMotion = nil
+        workoutBpmSum = 0
+        lastLiveStrainTs = 0
+        zoneTrainingTargetZone = validatedTarget
+        zoneTrainingEngine.reset()
+        zoneTrainingState = nil
+        ZoneTrainingPrefs.setLastTargetZone(validatedTarget)
+        // Arm route recording only when this sport supports it and the wearer chose it. Recommended
+        // outdoor sports default on; optional routes remain an explicit choice. A denied/unavailable
+        // location never prevents the duration-only workout from being kept.
+        let catalogueSport = WorkoutCatalog.sport(named: resolved)
+        activeWorkoutIsGps = catalogueSport?.supportsRoute == true
+            ? (gpsEnabled ?? catalogueSport?.defaultGpsEnabled ?? false)
+            : false
+        let defaults = UserDefaults.standard
+        let bodyUnits = UnitSystem(rawValue: defaults.string(forKey: UnitPrefs.systemKey) ?? "") ?? .metric
+        let imperial = UnitPrefs.resolveDistance(system: bodyUnits,
+            override: defaults.string(forKey: UnitPrefs.distanceSystemKey) ?? "") == .imperial
+        workoutRecording = WorkoutRecordingTimeline(
+            splitLengthM: activeWorkoutIsGps ? (imperial ? 1609.344 : 1000) : nil,
+            zoneUpperBPM: profile.hrZoneSet.zones.map(\.upper),
+            zoneLowerBPM: profile.hrZoneSet.zones.map(\.lower))
+        // Intervals run in endurance and HIIT workouts only, and a pick serves one workout: the next start offers
+        // "No intervals" again (owner 2026-12-12).
+        workoutRecording.guidance = IntervalTemplate.offered(forSport: resolved)
+            ? WorkoutGuidancePreferences.plan(gpsEnabled: activeWorkoutIsGps) : nil
+        if workoutRecording.guidance != nil { defaults.set(false, forKey: WorkoutGuidancePreferences.enabledKey) }
+        workoutRecording.startUnixSeconds = started.timeIntervalSince1970
+        if workoutRecording.guidance == nil {
+            workoutRecording.pacer = WorkoutGuidancePreferences.pacer(gpsEnabled: activeWorkoutIsGps)
         }
+        if activeWorkoutIsGps {
+            gpsRecorder.start(startMs: Int64(started.timeIntervalSince1970 * 1000),
+                              maxSpeedMps: WorkoutCatalog.gpsMaxSpeedMps(for: resolved))
+            workoutAltimeter.start()
+        }
+        if let workout = activeWorkout { voiceCoach.begin(usesRoute: activeWorkoutIsGps, workoutID: workout.id) }
         // Make the session durable from the first instant (#529): persist it now so an OS kill right
         // after Start , before any HR sample lands , can still be rehydrated + ended on relaunch.
         persistActiveWorkout()
+        SensorRecording.shared.begin(startTs: Int(started.timeIntervalSince1970), file: Self.sensorJournal)
+        TrainingSensorHub.shared.need(.workout)
+        beginSystemWorkoutSession(sport: resolved, start: started, workoutID: activeWorkout?.id,
+                                  gpsEnabled: activeWorkoutIsGps)
+        emitWorkoutsTrace(WorkoutsTrace.sourceLine(metric: "heartRate", source: live.connected ? "strap" : "none"))
+        if activeWorkoutIsGps { emitWorkoutsTrace(WorkoutsTrace.sourceLine(metric: "location", source: "phone")) }
         // Workouts & GPS test mode (Test Centre): one session-start line tagged `.workouts`. Zero-cost when
         // off (the gate is one UserDefaults bool read), so the lifecycle of a missing workout is visible.
         emitWorkoutsTrace(WorkoutsTrace.sessionLine(
@@ -887,10 +1449,12 @@ final class AppModel: ObservableObject {
     /// Persist the in-flight manual workout to `UserDefaults` so it survives the app being killed mid-
     /// session (#529). Called on start + each captured sample. A no-op when nothing is running. The Apple
     /// analogue of Android's `persistNonGpsWorkout`. A distance workout records a route as well, and its
-    /// fixes are banked separately by `ActiveRouteStore`: keeping them out of here is what lets this stay
+    /// fixes are journaled separately by `ActiveRouteJournal`: keeping them out of here is what lets this stay
     /// a small per-sample write instead of rewriting a growing route on every beat.
     private func persistActiveWorkout() {
         guard let w = activeWorkout else { return }
+        if activeWorkoutIsGps { gpsRecorder.flushJournal() }
+        lastWorkoutPersistTs = Int(Date().timeIntervalSince1970)
         ActiveWorkoutPersistence.store(
             ActiveWorkoutPersistence.Snapshot(
                 startSec: Int(w.start.timeIntervalSince1970),
@@ -899,8 +1463,12 @@ final class AppModel: ObservableObject {
                 avgHr: w.avgHr,
                 peakHr: w.peakHr,
                 liveStrain: w.liveStrain,
+                targetZone: w.targetZone,
+                gpsEnabled: activeWorkoutIsGps,
                 pausedAtSec: w.pausedAt.map { Int($0.timeIntervalSince1970) },
-                pausedDurationSec: Int(w.pausedDuration)))
+                pausedDurationSec: Int(w.pausedDuration), workoutID: w.id,
+                exactStart: w.start, recording: workoutRecording,
+                exactPausedAt: w.pausedAt, exactPausedDuration: w.pausedDuration))
     }
 
     /// If a manual workout was in flight when iOS killed the app, rebuild `activeWorkout` from the durable
@@ -909,60 +1477,141 @@ final class AppModel: ObservableObject {
     /// session wins over a stale snapshot) or nothing is stored. Called once from `init`.
     private func rehydrateActiveWorkout() {
         guard activeWorkout == nil, let snap = ActiveWorkoutPersistence.load() else { return }
-        var w = ActiveWorkout(start: Date(timeIntervalSince1970: TimeInterval(snap.startSec)),
+        var w = ActiveWorkout(id: snap.workoutID ?? UUID(),
+                              start: snap.exactStart ?? Date(timeIntervalSince1970: TimeInterval(snap.startSec)),
                               sport: snap.sport)
+        workoutRecording = snap.recording ?? WorkoutRecordingTimeline()
+        if snap.pausedAtSec == nil { workoutRecording.interrupt() } else { workoutRecording.pause() }
         w.samples = snap.samples
+        workoutBpmSum = snap.samples.reduce(0) { $0 + $1.bpm }
         w.avgHr = snap.avgHr
         w.peakHr = snap.peakHr
         w.liveStrain = snap.liveStrain
-        w.pausedAt = snap.pausedAtSec.map { Date(timeIntervalSince1970: TimeInterval($0)) }
-        w.pausedDuration = TimeInterval(snap.pausedDurationSec ?? 0)
+        w.targetZone = snap.targetZone
+        w.pausedAt = snap.exactPausedAt ?? snap.pausedAtSec.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        w.pausedDuration = snap.exactPausedDuration ?? TimeInterval(snap.pausedDurationSec ?? 0)
         activeWorkout = w
+        SensorRecording.shared.restore(startTs: Int(w.start.timeIntervalSince1970), file: Self.sensorJournal)
+        SensorRecording.shared.setPaused(w.pausedAt != nil, at: Date().timeIntervalSince1970)
+        TrainingSensorHub.shared.need(.workout)
 
         // Rebuild the transient GPS lifecycle flag as well as the durable workout value. Without this,
         // a distance workout restored after an OS kill resumes as a non-GPS workout: Resume never
         // restarts CoreLocation and End never asks the recorder for its route. Re-arm from the original
         // start so newly captured fixes keep the workout's elapsed-time basis; leave a restored paused
         // session paused until the user explicitly resumes it.
-        activeWorkoutIsGps = WorkoutCatalog.sport(named: snap.sport)?.isDistanceSport ?? false
+        let sport = WorkoutCatalog.sport(named: snap.sport)
+        activeWorkoutIsGps = sport?.supportsRoute == true
+            ? (snap.gpsEnabled ?? sport?.defaultGpsEnabled ?? false)
+            : false
         if activeWorkoutIsGps {
             gpsRecorder.restore(
-                startMs: Int64(snap.startSec) * 1000,
-                pausedAtMs: snap.pausedAtSec.map { Int64($0) * 1000 },
-                pausedDurationMs: Int64(snap.pausedDurationSec ?? 0) * 1000
+                startMs: Int64(w.start.timeIntervalSince1970 * 1000),
+                pausedAtMs: w.pausedAt.map { Int64($0.timeIntervalSince1970 * 1000) },
+                pausedDurationMs: Int64(w.pausedDuration * 1000),
+                maxSpeedMps: WorkoutCatalog.gpsMaxSpeedMps(for: snap.sport)
             )
+            workoutAltimeter.restore(paused: w.pausedAt != nil)
         }
+        zoneTrainingTargetZone = snap.targetZone
+        zoneTrainingEngine.reset()
+        zoneTrainingState = nil
+        voiceCoach.begin(usesRoute: activeWorkoutIsGps, workoutID: w.id)
+        emitWorkoutsTrace(WorkoutsTrace.restoreLine(
+            sportKey: WorkoutSource.traceSportKey(snap.sport), hrSamples: snap.samples.count,
+            routePoints: activeWorkoutIsGps ? gpsRecorder.pointCount : 0))
     }
 
     func toggleWorkoutPause() {
+        // A manual tap takes ownership even when the workout had automatically stopped.
+        workoutAutomaticallyPaused = false
+        workoutAutoPauseEngine.reset()
+        workoutMotion = nil
+        setWorkoutPaused(activeWorkout?.isPaused != true, automatically: false, at: .now)
+    }
+
+    private func setWorkoutPaused(_ paused: Bool, automatically: Bool, at now: Date) {
         guard var w = activeWorkout else { return }
-        if let pausedAt = w.pausedAt {
-            w.pausedDuration += Date().timeIntervalSince(pausedAt)
+        guard paused != w.isPaused else { return }
+        workoutAutomaticallyPaused = paused && automatically
+        workoutWarning = nil
+        WorkoutWarningNotifier.clear()
+        if let pausedAt = w.pausedAt, !paused {
+            w.pausedDuration += now.timeIntervalSince(pausedAt)
             w.pausedAt = nil
-            if activeWorkoutIsGps { gpsRecorder.resume() }
+            workoutRecording.endPause(atUnixSeconds: now.timeIntervalSince1970)
+            if activeWorkoutIsGps { gpsRecorder.resume(at: now); workoutAltimeter.resume() }
+            systemWorkoutSession?.resume()
+            voiceCoach.resumed()
         } else {
-            w.pausedAt = Date()
-            if activeWorkoutIsGps { gpsRecorder.pause() }
+            w.pausedAt = now
+            workoutRecording.beginPause(atUnixSeconds: now.timeIntervalSince1970)
+            if activeWorkoutIsGps { gpsRecorder.pause(at: now, observingMotion: automatically); workoutAltimeter.pause() }
+            systemWorkoutSession?.pause()
+            voiceCoach.paused()
         }
         activeWorkout = w
+        SensorRecording.shared.setPaused(paused, at: now.timeIntervalSince1970)
         persistActiveWorkout()
+    }
+
+    private func evaluateWorkoutAutoPause(stationary: Bool?, moving: Bool, at date: Date) {
+        guard let workout = activeWorkout else { workoutAutoPauseEngine.reset(); return }
+        let enabled = UserDefaults.standard.bool(forKey: WorkoutFeedbackPreferences.autoPauseKey)
+            && WorkoutFeedbackPreferences.supportsAutoPause(sport: workout.sport, gps: activeWorkoutIsGps)
+        let action = workoutAutoPauseEngine.update(now: date.timeIntervalSince1970, stationary: stationary,
+            moving: moving, enabled: enabled, paused: workout.isPaused, automaticallyPaused: workoutAutomaticallyPaused)
+        if let action { setWorkoutPaused(action == .pause, automatically: true, at: date) }
+    }
+
+    private func maintainWorkoutAutoPause(at date: Date) {
+        if workoutAutomaticallyPaused, !UserDefaults.standard.bool(forKey: WorkoutFeedbackPreferences.autoPauseKey) {
+            workoutAutomaticallyPaused = false
+            workoutMotion = nil
+            gpsRecorder.stopPausedMotionObservation()
+            workoutAutoPauseEngine.reset()
+            // Turning the feature off never resumes a stopped session without a user's action.
+            persistActiveWorkout()
+        }
+        guard let motion = workoutMotion, activeWorkoutUsesGPS,
+              gpsRecorder.state != .denied, gpsRecorder.state != .unavailable, gpsRecorder.state != .failed,
+              date.timeIntervalSince(motion.date) >= 0,
+              motion.persistent || date.timeIntervalSince(motion.date) <= 5 else {
+            evaluateWorkoutAutoPause(stationary: nil, moving: false, at: date)
+            return
+        }
+        evaluateWorkoutAutoPause(stationary: motion.stationary, moving: motion.moving, at: date)
     }
 
     /// Abort the active session without saving a workout.
     func discardWorkout() {
         guard activeWorkout != nil else { return }
+        systemWorkoutStartTask?.cancel()
+        systemWorkoutStartTask = nil
+        systemWorkoutSession?.end()
+        voiceCoach.stop()
+        workoutWarning = nil
+        WorkoutWarningNotifier.clear()
+        workoutAutomaticallyPaused = false
+        workoutMotion = nil
+        workoutAutoPauseEngine.reset()
         activeWorkout = nil
-        if activeWorkoutIsGps { gpsRecorder.stop() }
+        if activeWorkoutIsGps { gpsRecorder.stop(); workoutAltimeter.stop() }
         activeWorkoutIsGps = false
         ActiveWorkoutPersistence.clear()
+        SensorRecording.shared.discard()
+        TrainingSensorHub.shared.done(.workout)
         lastWorkout = nil
+        zoneTrainingTargetZone = nil
+        zoneTrainingEngine.reset()
+        zoneTrainingState = nil
     }
 
-    /// Finish the active workout: finalize the GPS route (#524), score the captured HR window, and save it
-    /// as a `WorkoutRow`. A session with no HR window AND no real GPS route is discarded quietly (parity
-    /// with Android) , but a GPS-only walk with HR not streaming still saves. Double-buzz confirms.
+    /// Finish the active workout: finalize the GPS route (#524), score any captured HR window, and save it
+    /// as a `WorkoutRow`. Duration is the durable base fact: after the minimum length, a session is kept
+    /// even when neither a heart-rate source nor a usable route was available. Double-buzz confirms.
     /// Shortest live session worth keeping. Below this a start/stop is an accident, not training (#2278).
-    static let minimumWorkoutSeconds: TimeInterval = 60
+    nonisolated static let minimumWorkoutSeconds: TimeInterval = 60
 
     /// Whether a finished live session is too short to save.
     ///
@@ -973,55 +1622,51 @@ final class AppModel: ObservableObject {
         elapsedSeconds < minimumWorkoutSeconds
     }
 
+
+    /// A workout's assumed length when the donation windows are laid out. Not a limit and not a
+    /// promise: a longer session keeps the plan it started with, a shorter one stops early.
+    static let donationExpectedSeconds: TimeInterval = 2700
+
+    /// The donation recorder reaches the strap and the stored IMU through these, so the recorder itself
+    /// stays free of BLE and of this model.
+    private func wireRawDonationRecorder() {
+        let recorder = RawDonationRecorder.shared
+        recorder.startCapture = { [weak self] id in self?.ble.startGroundTruthRawCapture(sessionId: id) ?? false }
+        recorder.stopCapture = { [weak self] in await self?.ble.stopGroundTruthRawCapture() }
+        recorder.strapFamily = { [weak self] in
+            // The decoded firmware LAYOUT, which is what the app actually knows; it is not the
+            // version string the strap would print, and the field name says so.
+            (family: self?.ble.isWhoop5 == true ? "whoop5" : "whoop4",
+             firmware: self?.live.strapRange?.firmwareLayout.map(String.init))
+        }
+        recorder.collectPayload = { id, from, to in
+            // The recording's own files, nothing else: the same segments the collector exports.
+            let segments = ImuSessionFileStore.shared.exportSegments(id, from: Int(from.timeIntervalSince1970),
+                                                                     to: Int(to.timeIntervalSince1970))
+            var payload = Data()
+            for segment in segments { payload.append(segment.data) }
+            return payload
+        }
+    }
+
+    /// One tick of the donation windows. Stops at once when the strap is gone rather than waiting.
+    private func advanceRawDonation(at date: Date) {
+        guard let workout = activeWorkout, !workout.isPaused else { return }
+        RawDonationRecorder.shared.tick(elapsed: workout.elapsed(at: date), strapConnected: live.bonded)
+    }
+
+    /// The packets of the running workout's sensors, so they survive a crash like the workout itself.
+    static let sensorJournal = URL.applicationSupportDirectory.appending(path: "ActiveSession/sensors.txt")
+
     func endWorkout() {
         guard let w = activeWorkout else { return }
-        activeWorkout = nil
+        // Leaves a pending donation when a window actually recorded; it is sent only if the wearer
+        // presses send on the donation page, never from here.
+        Task { await RawDonationRecorder.shared.finish() }
         let wasGps = activeWorkoutIsGps
-        activeWorkoutIsGps = false
-        // Drop the durable snapshot the instant the session ends , whether it saves below or is discarded
-        // as too-short , so a relaunch never rehydrates an already-finished session (#529).
-        ActiveWorkoutPersistence.clear()
-        // #524: finalize the GPS route. Stop the recorder and take its captured route , it kept
-        // accumulating from CoreLocation independently of the HR window. `capturedRoute()` is nil unless
-        // ≥2 points actually landed (honest: no route, no distance, when nothing was captured , e.g. a
-        // Mac with no GPS, or denied permission). A non-GPS session never armed the recorder.
-        var route: WorkoutRoute?
-        if wasGps {
-            gpsRecorder.stop()
-            route = gpsRecorder.capturedRoute()
-        }
+        let route = wasGps ? gpsRecorder.capturedRoute() : nil
         let samples = w.samples
-        // Save when there's an HR window OR a real GPS route , a GPS-only walk (HR not streaming) is
-        // still a workout (parity with Android's `samples.size < 2 && track.size < 2` discard gate).
-        guard samples.count >= 2 || route != nil else {
-            // Workouts & GPS test mode: record WHY a session vanished (too short / no route), tagged `.workouts`.
-            emitWorkoutsTrace(WorkoutsTrace.sessionLine(
-                event: "discarded", sportKey: WorkoutSource.traceSportKey(w.sport),
-                hrSamples: samples.count, gpsPoints: route == nil ? 0 : nil))
-            lastWorkout = nil
-            return
-        }
-        let end = Date()
-        // A session under a minute is a start/stop the wearer did not mean to keep, and it was the thing
-        // that made deletion feel broken: the list filled with 5-30 second entries (#2278). Discarded HERE,
-        // at save, rather than retained and pruned later, which is the whole difference between dropping
-        // something that never had training data in it and deleting a wearer's history. NOOP has no server
-        // and no cloud copy, so a later prune would be irreversible; this is not, because nothing with real
-        // data is ever removed.
-        //
-        // Sits after the sample/route gate above so that gate's meaning is unchanged: a 30-second session
-        // can easily carry two HR samples and would otherwise have been saved.
-        let elapsed = w.elapsed(at: end)
-        if Self.isTooShortToSave(elapsedSeconds: elapsed) {
-            emitWorkoutsTrace(WorkoutsTrace.sessionLine(
-                event: "discarded", sportKey: WorkoutSource.traceSportKey(w.sport),
-                hrSamples: samples.count, durationSec: Int(elapsed),
-                gpsPoints: wasGps ? gpsRecorder.pointCount : nil))
-            // Drop the route too: keeping a polyline for a session that was never saved would orphan it in
-            // RouteStore under a natural key no row claims.
-            lastWorkout = nil
-            return
-        }
+        let end = Date.now
         let avg = samples.isEmpty ? nil
             : Int((Double(samples.map(\.bpm).reduce(0, +)) / Double(samples.count)).rounded())
         let peak = w.savedPeak
@@ -1032,21 +1677,30 @@ final class AppModel: ObservableObject {
         // disagree with its own re-score. Read once here, at save time; the live readout during the
         // session is a transient running estimate and deliberately left alone.
         let restingHR = repo.today?.restingHr.map(Double.init) ?? StrainScorer.defaultRestingHR
+        // Effort on its own resting heart rate, the one its day is scored against (`EffortRestingHR`), so the
+        // day never shows less than this workout; calories keep the day's shown resting HR.
         let strain = samples.count >= 2
             ? StrainScorer.strain(samples, maxHR: Double(profile.hrMax),
-                                  restingHR: restingHR,
-                                  method: PuffinExperiment.effortMethod, sex: profile.sex) : nil
-        // Estimate calories from the captured HR window (same Keytel/Harris–Benedict model the
-        // auto-detector uses) so a manual session shows energy too, not just duration/strain. (#117)
-        let up = UserProfile(weightKg: profile.weightKg, heightCm: profile.heightCm,
-                             age: Double(profile.age), sex: profile.sex)
+                                  restingHR: repo.effortRestingHRToday, lowIntensity: .counted) : nil
+        // Estimate calories from the captured HR window so a manual session shows energy too, not just
+        // duration/strain (#117). Through `boutKcal`, the session price the day model uses — the figure
+        // stored here is later shown as the session's own. The analytics profile, so the basal share is
+        // the wearer's chosen formula like everywhere else.
+        let up = Repository.analyticsProfile(profile)
+        // The ceiling the day's energy model used, so a session saved here is priced on the same curve
+        // its buckets are. None resolved yet takes the sport's table MET; a GPS walk takes its pace.
+        let peakMET = repo.latestEnergyPeakMET.flatMap { latest in
+            WorkoutEnergyDisplay.peakMET(on: Repository.localDayKey(w.start),
+                                         in: [latest.day: latest.peakMET])
+        }
         let kcal = samples.count >= 2
-            // #983: same measured resting HR as the strain above, not nil. The calories model's
+            // #983: the day's measured resting HR, not nil. The calories model's
             // active-vs-resting threshold sits at resting + 30% HRR, so the default silently shifts what
             // counts as active — and #972 already threads it in the rescore path, so leaving it nil here
             // meant a saved workout's kcal disagreed with its own re-score just as its Effort did.
-            ? Calories.estimateBoutCalories(samples, profile: up, hrmax: Double(profile.hrMax),
-                                            restingHR: restingHR).0
+            ? WorkoutEnergyEstimate.boutKcal(samples, sport: w.sport, profile: up,
+                                             hrMax: Double(profile.hrMax), restingHR: restingHR,
+                                             peakMET: peakMET, distanceM: route?.distanceM)
             : 0
         let startTs = Int(w.start.timeIntervalSince1970)
         let row = WorkoutRow(
@@ -1057,10 +1711,42 @@ final class AppModel: ObservableObject {
             // distance workout; the polyline itself is persisted alongside in RouteStore (the shared
             // WorkoutRow has no route column on Apple). Only a real route sets distance , honest ",".
             distanceM: route?.distanceM, zonesJSON: nil, notes: nil, steps: nil)
-        // Persist the route polyline under the row's natural key so WorkoutDetailView can draw it. On
-        // device only; mirrors the moments / sleepMarks UserDefaults persistence. (#524)
-        if let route { RouteStore.store(route, startTs: startTs, sport: w.sport) }
-        lastWorkout = row
+        var timeline = workoutRecording
+        timeline.endUnixSeconds = end.timeIntervalSince1970
+        if wasGps, gpsRecorder.state != .paused,
+           gpsRecorder.state != .recording || (!gpsRecorder.isStationary
+                && (gpsRecorder.lastLocationAt.map { end.timeIntervalSince($0) > 10 } ?? true)) {
+            timeline.interrupt()
+        }
+        timeline.endPause(atUnixSeconds: end.timeIntervalSince1970)
+        let recording = CompletedWorkoutRecording(id: w.id, deviceId: deviceId, row: row,
+                                                  route: route, timeline: timeline)
+        do {
+            // Freeze a recoverable result before stopping capture or clearing its durable snapshot.
+            try pendingWorkoutCompletion.save(recording)
+        } catch {
+            workoutSaveFailed = true
+            persistActiveWorkoutNow()
+            return
+        }
+        workoutSaveFailed = false
+        // What the sensors say from here on belongs to no workout.
+        SensorRecording.shared.setPaused(true, at: end.timeIntervalSince1970)
+        TrainingSensorHub.shared.done(.workout)
+        workoutCompletion = WorkoutCompletion(recording: recording, status: .saving)
+        endZoneTraining()
+        systemWorkoutStartTask?.cancel()
+        systemWorkoutStartTask = nil
+        systemWorkoutSession?.end()
+        voiceCoach.preparingToSave()
+        workoutWarning = nil
+        WorkoutWarningNotifier.clear()
+        workoutAutomaticallyPaused = false
+        workoutMotion = nil
+        workoutAutoPauseEngine.reset()
+        if wasGps { gpsRecorder.stop(preserveJournal: true); workoutAltimeter.stop() }
+        activeWorkoutIsGps = false
+        activeWorkout = nil
         // Workouts & GPS test mode: one session-end summary tagged `.workouts` (the lastSessionSummary readout
         // source) carrying the captured HR window size, the duration, and the accepted GPS point count, so the
         // lifecycle of a saved session is visible end to end. `pointCount` is the recorder's accepted-fix tally
@@ -1069,35 +1755,300 @@ final class AppModel: ObservableObject {
             event: "end", sportKey: WorkoutSource.traceSportKey(w.sport), hrSamples: samples.count,
             durationSec: Int(w.elapsed(at: end)),
             gpsPoints: wasGps ? gpsRecorder.pointCount : nil))
-        buzz(loops: 2, gate: HapticPrefs.workout)
+        persistWorkoutCompletion(recording)
+    }
+
+    func retryWorkoutCompletion() {
+        guard let completion = workoutCompletion, completion.status == .failed else { return }
+        workoutCompletion?.status = .saving
+        persistWorkoutCompletion(completion.recording)
+    }
+
+    func dismissWorkoutCompletion() {
+        guard workoutCompletion?.status == .saved else { return }
+        workoutCompletion = nil
+    }
+
+    private func persistWorkoutCompletion(_ recording: CompletedWorkoutRecording) {
         Task { [weak self] in
             guard let self else { return }
-            if let store = await self.repo.storeHandle() {
-                _ = try? await store.upsertWorkouts([row], deviceId: self.deviceId)
-                await self.repo.refresh()
+            do {
+                guard let store = await repo.storeHandle() else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                let data = try JSONEncoder().encode([recording])
+                let payload = String(decoding: data, as: UTF8.self)
+                try await store.saveWorkoutRecording(recording.row, deviceId: recording.deviceId, payloadJSON: payload)
+                // The phases of a guided workout as its laps, the one record both phones read (`workoutLap`).
+                if let guidance = recording.timeline.guidance {
+                    await IntervalLibrary.recordLaps(guidance,
+                                                     seconds: max(recording.row.durationS ?? 0,
+                                                                  guidance.phaseStartedSeconds),
+                                                     meters: max(recording.timeline.distanceM,
+                                                                 guidance.phaseStartedMeters),
+                                                     key: WorkoutKey(deviceId: recording.deviceId,
+                                                                     startTs: recording.row.startTs,
+                                                                     sport: recording.row.sport),
+                                                     store: store)
+                }
+                if let elevation = Repository.recordedElevation([recording], row: recording.row,
+                                                                 deviceId: recording.deviceId) {
+                    try await store.upsertWorkoutElevations([elevation])
+                }
+                // Before the recovery state goes, so a failed save keeps the sensor values for the retry.
+                try await SensorRecording.shared.finish(for: WorkoutKey(deviceId: recording.deviceId,
+                                                                        startTs: recording.row.startTs,
+                                                                        sport: recording.row.sport),
+                                                        endTs: recording.row.endTs, store: store)
+                // Removing recovery state is part of acknowledging success. Retrying the same key is safe.
+                try pendingWorkoutCompletion.clear()
+                ActiveWorkoutPersistence.clear()
+                gpsRecorder.journal.clear()
+                lastWorkout = recording.row
+                // The saved session goes to intervals.icu when workout upload is on and automatic.
+                IntervalsICUAutoRunner.afterWorkoutSaved(repo: repo)
+                let personalBest = try? await repo.personalBest(for: recording)
+                if let best = personalBest {
+                    // A note on the messages page too (plan B4), so it is still there after the summary closes.
+                    let m = AppMessageText.personalBestMessage(recordingStart: recording.row.startTs,
+                                                               seconds: best.current.seconds,
+                                                               previousSeconds: best.previous.seconds,
+                                                               meters: best.current.meters)
+                    if let words = AppMessageText.words(m.kind, numbers: m.numbers) {
+                        AppMessageNotifier.raise(m.kind, words: words, numbers: m.numbers, id: m.id)
+                    }
+                }
+                guard workoutCompletion?.id == recording.id else { return }
+                workoutCompletion?.personalBest = personalBest
+                workoutCompletion?.status = .saved
+                voiceCoach.ended(workoutID: recording.id, elapsedSeconds: Int(recording.row.durationS ?? 0),
+                                 distanceMeters: recording.row.distanceM, sport: recording.row.sport,
+                                 averageBpm: recording.row.avgHr, personalBest: personalBest)
+                buzz(loops: 2, gate: HapticPrefs.workout)
+                StrandHaptic.commit.play()
+                await repo.refresh()
+                await refreshCurrentDayActivity()
+            } catch {
+                workoutCompletion?.status = .failed
             }
         }
     }
+
+    func markWorkoutLap(at now: Date = .now) {
+        guard let workout = activeWorkout, !workout.isPaused else { return }
+        if workoutRecording.markLap(at: workout.elapsed(at: now)) {
+            objectWillChange.send()
+            persistActiveWorkoutNow()
+        }
+    }
+
+    func markWorkoutLapNow() { markWorkoutLap(at: .now) }
+
+    private func advanceWorkoutGuidance(at now: Date) {
+        guard let workout = activeWorkout, var guidance = workoutRecording.guidance else { return }
+        let fresh = workoutGPSIsFresh(at: now)
+        if guidance.update(seconds: workout.elapsed(at: now), meters: workoutRecording.distanceM,
+                           distanceFresh: fresh, paused: workout.isPaused, heartRate: live.connected ? bpm : nil) {
+            workoutRecording.guidance = guidance
+            workoutPhaseChanged(guidance, at: now)
+        }
+        // The 3-2-1 before a timed phase ends, once per number: the voice says it and the phone taps.
+        if !workout.isPaused,
+           let n = guidance.countdown(seconds: workout.elapsed(at: now), meters: workoutRecording.distanceM) {
+            if n != workoutCountdownSpoken {
+                workoutCountdownSpoken = n
+                voiceCoach.paceCue("\(n)", at: now)
+                StrandHaptic.light.play()
+            }
+        } else {
+            workoutCountdownSpoken = nil
+        }
+        // Pace targets per phase: the coach waits, rate-limits and stays silent without a fresh speed.
+        if !workout.isPaused, let cue = workoutPaceCoach.update(target: guidance.current?.targetPace,
+                                                                speedMps: workoutCurrentSpeed(at: now),
+                                                                seconds: workout.elapsed(at: now)) {
+            voiceCoach.paceCue(WorkoutGuidanceText.cue(cue), at: now)
+        }
+    }
+
+    /// The pace coach of the running guided workout (`WorkoutPaceCoach`), reset at every phase change.
+    private var workoutPaceCoach = WorkoutPaceCoach()
+    /// The countdown number last said, so each of 3, 2, 1 is said once.
+    private var workoutCountdownSpoken: Int?
+
+    /// "Longer": thirty more seconds (or one hundred metres) for the running phase.
+    func extendWorkoutPhase() {
+        guard let workout = activeWorkout, !workout.isPaused, var guidance = workoutRecording.guidance,
+              guidance.extendCurrent() else { return }
+        workoutRecording.guidance = guidance
+        workoutCountdownSpoken = nil
+        objectWillChange.send()
+        persistActiveWorkout()
+        StrandHaptic.selection.play()
+    }
+
+    func skipWorkoutPhase() {
+        guard let workout = activeWorkout, !workout.isPaused, var guidance = workoutRecording.guidance else { return }
+        let now = Date.now
+        if guidance.skip(seconds: workout.elapsed(at: now), meters: workoutRecording.distanceM) {
+            workoutRecording.guidance = guidance
+            workoutPhaseChanged(guidance, at: now)
+        }
+    }
+
+    func replaceUpcomingWorkoutPhases(expectedCurrentID: UUID, phases: [WorkoutGuidance.Phase]) -> Bool {
+        guard activeWorkout != nil, var guidance = workoutRecording.guidance,
+              (!phases.contains { $0.meters != nil } || activeWorkoutUsesGPS),
+              guidance.replaceUpcoming(expectedCurrentID: expectedCurrentID, phases: phases) else { return false }
+        workoutRecording.guidance = guidance
+        objectWillChange.send()
+        persistActiveWorkout()
+        return true
+    }
+
+    private func workoutPhaseChanged(_ guidance: WorkoutGuidance, at now: Date) {
+        objectWillChange.send()
+        persistActiveWorkout()
+        workoutPaceCoach.reset()
+        let system = UnitPrefs.resolveDistance(system: UnitSystem(rawValue: UserDefaults.standard.string(forKey: UnitPrefs.systemKey) ?? "") ?? .metric,
+                                               override: UserDefaults.standard.string(forKey: UnitPrefs.distanceSystemKey) ?? "")
+        let text = guidance.current.map { WorkoutGuidanceText.announcement($0, system: system) }
+            ?? GuidedWorkoutText.planComplete
+        voiceCoach.phaseChanged(text, at: now)
+        StrandHaptic.commit.play()
+        // Q41: the strap marks the change too, under the intervals cue: once at every change, three times when the
+        // plan is done (owner 2026-12-12). The phase's zone becomes the zone coach's target (back to the workout's
+        // own target once the plan is done).
+        buzz(loops: guidance.isComplete ? 3 : 1, gate: HapticPrefs.intervals)
+        let zone = guidance.current?.targetZone ?? activeWorkout?.targetZone
+        if zone != zoneTrainingTargetZone {
+            zoneTrainingTargetZone = zone
+            zoneTrainingEngine.reset()
+            zoneTrainingState = nil
+        }
+    }
+
+    /// One supplied-clock resolver for distance guidance, the pacer and distance announcements.
+    func workoutGPSIsFresh(at now: Date) -> Bool {
+        guard let workout = activeWorkout, activeWorkoutIsGps, gpsRecorder.state == .recording else { return false }
+        return WorkoutFreshReading.resolve(1, observedAt: gpsRecorder.lastLocationAt?.timeIntervalSince1970,
+            now: now.timeIntervalSince1970, paused: workout.isPaused) != nil
+    }
+
+    /// Freshness, stationarity and the active clock gate every current pace/speed readout together.
+    func workoutCurrentSpeed(at now: Date) -> Double? {
+        guard let workout = activeWorkout, workoutGPSIsFresh(at: now), !gpsRecorder.isStationary,
+              let last = gpsRecorder.lastLocationAt else { return nil }
+        return workoutRecording.currentSpeedMps(at: workout.elapsed(at: now), lastFixAge: now.timeIntervalSince(last))
+    }
+
+    func workoutHeartRate(at now: Date) -> Int? {
+        guard let workout = activeWorkout else { return nil }
+        return WorkoutFreshReading.resolve(workoutLiveBpm.map(Double.init),
+            observedAt: workout.samples.last.map { Double($0.ts) },
+            now: now.timeIntervalSince1970, paused: workout.isPaused).map { Int($0) }
+    }
+
+    /// The live heart rate a running workout shows and records: the resolver's live reading, from the source
+    /// the workout's first sample came from (`workoutHeartRateLock`). Nil for an Apple Health figure, which is
+    /// never live, and for the other source when both stream.
+    var workoutLiveBpm: Int? {
+        guard let reading = liveHeartRate.live else { return nil }
+        if let locked = workoutHeartRateLock.source, locked != reading.source { return nil }
+        return reading.bpm
+    }
+
+    /// The existing ceiling coach has priority over encouragement to increase intensity.
+    var workoutRangeWarningsSuppressed: Bool { hrCeilingEngine.episodeActive }
 
     /// Append the current smoothed `bpm` to the active workout and recompute its running strain. Called
     /// from `ingestHR` on every fresh sample; a no-op when no workout is running. Recomputing strain
     /// over the growing window each sample is cheap at the ~1 Hz live-HR cadence.
     private func captureWorkoutSample() {
-        guard var w = activeWorkout, !w.isPaused, let hr = bpm else { return }
+        guard var w = activeWorkout, !w.isPaused,
+              let hr = workoutHeartRateLock.admit(liveHeartRate.live) else { return }
+        let capturedAt = Date.now
+        let now = Int(capturedAt.timeIntervalSince1970)
+        workoutRecording.recordHeartRate(hr, at: w.elapsed(at: capturedAt))
+        if let last = w.samples.last?.ts, now - last > Self.liveGapThresholdSeconds {
+            emitWorkoutsTrace(WorkoutsTrace.gapLine(stream: "hr", gapSec: now - last))
+        }
         // A second that already has its sample moves only the peak: publish that, and skip the rescore and the
         // snapshot (the next second's sample carries the peak into the snapshot).
         let peakBefore = w.peakHr
-        guard w.recordSample(HRSample(ts: Int(Date().timeIntervalSince1970), bpm: hr)) else {
+        guard w.recordSample(HRSample(ts: now, bpm: hr)) else {
             if w.peakHr != peakBefore { activeWorkout = w }
             return
         }
         w.peakHr = max(w.peakHr, hr)
-        w.avgHr = Int((Double(w.samples.map(\.bpm).reduce(0, +)) / Double(w.samples.count)).rounded())
-        w.liveStrain = StrainScorer.strain(w.samples, maxHR: Double(profile.hrMax),
-                                              method: PuffinExperiment.effortMethod, sex: profile.sex) ?? 0
+        workoutBpmSum += hr
+        w.avgHr = Int((Double(workoutBpmSum) / Double(w.samples.count)).rounded())
+        // The live Effort integrates the whole window, so it is refreshed every few seconds rather than on
+        // every sample; the saved value is still scored once over the full window in `endWorkout`.
+        if now - lastLiveStrainTs >= Self.liveStrainIntervalSeconds {
+            lastLiveStrainTs = now
+            w.liveStrain = StrainScorer.strain(w.samples, maxHR: Double(profile.hrMax),
+                                               lowIntensity: .counted) ?? 0
+        }
         activeWorkout = w
-        // Re-snapshot the durable session so a kill keeps the latest accumulated HR window (#529).
+        // Re-snapshot the durable session so a kill keeps the accumulated HR window (#529). Encoding every
+        // sample of a long session each second was the costliest background work, so it is bounded to one
+        // write per interval; pause, backgrounding and ending still write at once.
+        if now - lastWorkoutPersistTs >= Self.workoutPersistIntervalSeconds { persistActiveWorkout() }
+    }
+
+    /// Seconds between live Effort recomputations and between durable snapshots of a running workout.
+    static let liveStrainIntervalSeconds = 5
+    /// A pause in a live stream longer than this is written to the Workouts trace.
+    static let liveGapThresholdSeconds = 10
+    static let workoutPersistIntervalSeconds = 10
+    private var lastLiveStrainTs = 0
+    private var lastWorkoutPersistTs = 0
+    private var workoutBpmSum = 0
+
+    /// Writes the running workout's snapshot and the route journal now, e.g. when the app moves to the
+    /// background.
+    func persistActiveWorkoutNow() {
         persistActiveWorkout()
+        if activeWorkoutIsGps { gpsRecorder.flushJournal() }
+    }
+
+    /// Asks the OS to treat the live cardio session as a workout. Never blocks or fails the session.
+    private func beginSystemWorkoutSession(sport: String, start: Date, workoutID: UUID?, gpsEnabled: Bool) {
+        guard let system = systemWorkoutSession, let workoutID else { return }
+        systemWorkoutStartTask?.cancel()
+        let environment = WorkoutCatalog.sport(named: sport)?.environment ?? .either
+        let outdoor = environment == .outdoor || (environment == .either && gpsEnabled)
+        systemWorkoutStartTask = Task { @MainActor [weak self, weak system] in
+            guard let self, let system, !Task.isCancelled else { return }
+            let result = await system.begin(sport: sport, isOutdoor: outdoor, start: start)
+            guard !Task.isCancelled, self.activeWorkout?.id == workoutID else {
+                system.end()
+                return
+            }
+            if self.activeWorkout?.isPaused == true { system.pause() }
+            self.emitWorkoutsTrace(WorkoutsTrace.systemSessionLine(result: result.rawValue))
+            self.onSystemWorkoutSessionResult?(result)
+            self.systemWorkoutStartTask = nil
+        }
+    }
+
+    /// Reattaches the OS workout session after a relaunch, or ends a stale one. Called once the iOS app has
+    /// wired `systemWorkoutSession`.
+    func recoverSystemWorkoutSession() async {
+        guard let system = systemWorkoutSession else { return }
+        if await system.recover(keepRunning: activeWorkout != nil) {
+            emitWorkoutsTrace(WorkoutsTrace.systemSessionLine(result: "recovered"))
+        }
+    }
+
+    /// Diagnostic only: records leaving or returning to the app while a session runs.
+    func traceAppState(_ event: String) {
+        let kind: String
+        if activeWorkout != nil { kind = "cardio" }
+        else if session.strength != nil { kind = "strength" }
+        else { return }
+        emitWorkoutsTrace(WorkoutsTrace.appStateLine(event: event, kind: kind))
     }
 
     /// Drop the smoothing window and blank the hero number so a resume / re-attach shows ","
@@ -1134,17 +2085,20 @@ final class AppModel: ObservableObject {
             currentHR: bpm.map(Double.init),
             recentMotionG: nil,   // wrist gravity is offloaded + lags live; the resting-HR band is the gate
             sessionActive: stressNudgeCenter.pending != nil,   // never stack a fresh nudge over a live one
-            state: stressState,
+            state: stressState.state,
             config: cfg,
             nowSec: Int(Date().timeIntervalSince1970),
             tzOffsetSec: TimeZone.current.secondsFromGMT())
-        stressState = decision.nextState
-        BiofeedbackPrefs.saveStressState(decision.nextState)
+        stressState.advance(to: decision.nextState, at: Date())
         guard decision.shouldNudge else { return }
         if canBuzz { buzz(loops: UInt8(clamping: decision.buzzLoops)) }
         stressNudgeCenter.present(fastRMSSD: decision.fastRMSSD, baselineRMSSD: decision.baselineRMSSD)
+        Self.postStressCheckIn()
         live.append(log: "Stress check-in , HRV dipped while still")
     }
+
+    /// Writes the stress check-in's outstanding state; called when the app leaves the foreground.
+    func saveStressState() { stressState.flush(at: Date()) }
 
     /// Whether the encrypted channel is up so a confirming buzz can actually fire (the command
     /// characteristic is gated on bond; an un-encrypted live-HR-only link can't buzz).
@@ -1203,6 +2157,8 @@ final class AppModel: ObservableObject {
     /// True once a start has been sent this session and no stop has completed — keeps the Stop control
     /// reachable even after the opt-in has been switched back off.
     var ecgMayBeRunning: Bool { ble.ecgMayBeRunning }
+    /// A full MG ECG reading (OpenStrap port): capture, save and the saved-readings list.
+    lazy var ecgReading = EcgReadingController(ble: ble, repo: repo)
     // #103: READ-ONLY device-config READ probe (121/128) — asks the strap for a key's VALUE, the
     // follow-up to #761's key-NAME enumeration. Writes nothing. User-initiated, Test-Centre-gated in
     // DevicesView.
@@ -1248,6 +2204,73 @@ final class AppModel: ObservableObject {
     /// End the WHOOP present-scan (idempotent). Call on leaving the wizard's pick step / on dismiss.
     func stopWhoopScan() { ble.stopWhoopScan() }
 
+    /// Brings the journal's older stores (the preferences catalogue and its aliases, the caffeine log, the dose
+    /// rows, the mood rows) into journal events once (`JournalAdoption`, its own cursor), then mirrors every
+    /// hand-logged caffeine intake into the journal from now on.
+    func adoptJournalStoresOnce() async {
+        guard let store = await repo.storeHandle() else { return }
+        let catalog = JournalCatalogStore().items.map {
+            JournalAdoption.LegacyCatalogItem(canonical: $0.canonical, displayName: $0.displayName,
+                                              isNumeric: $0.kind.isNumeric, numericUnit: $0.kind.unitLabel,
+                                              group: $0.group.rawValue, hidden: $0.hidden, custom: $0.custom,
+                                              aliases: $0.aliases)
+        }
+        let caffeine = CaffeineLogStore.shared.intakes.filter { !$0.isImported }.map {
+            JournalAdoption.LegacyCaffeineIntake(id: $0.id.uuidString, at: $0.at, mg: $0.mg, externalId: $0.externalId)
+        }
+        _ = try? await JournalAdoption.run(reader: repo.storeReader(store), catalog: catalog, caffeine: caffeine)
+        CaffeineLogStore.journalSink = { change in
+            Task {
+                switch change {
+                case .added(let intake):
+                    try? await JournalBook.logIntake(store: store, key: "caffeine-log:" + intake.id.uuidString,
+                                                     id: "caffeine", at: intake.at, amount: intake.mg,
+                                                     unit: JournalUnit.mg.rawValue)
+                case .removed(let ids):
+                    try? await JournalBook.removeIntakes(store: store, keys: ids.map { "caffeine-log:" + $0.uuidString })
+                }
+            }
+        }
+    }
+
+    /// Start the profile-weight → weigh-in bridge and the profile → energy re-price. Idempotent; see
+    /// `profileWeightCancellable` and `profileEnergyCancellable`.
+    ///
+    /// `dropFirst()` skips the value the publisher replays at subscribe time — that is the stored
+    /// scalar, not an edit, and banking a weigh-in for it would date last month's number today.
+    private func observeProfileWeight() {
+        guard profileWeightCancellable == nil else { return }
+        profileWeightCancellable = profile.$weightKg
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .seconds(1.5), scheduler: RunLoop.main)
+            .sink { [weak self] kg in
+                guard let self else { return }
+                Task { @MainActor in await self.repo.setTodayWeight(kg: kg) }
+            }
+        guard profileEnergyCancellable == nil else { return }
+        // Each publisher replays its stored value on subscribe; `dropFirst` on each keeps that replay
+        // from re-pricing 120 days on every launch.
+        profileEnergyCancellable = Publishers.Merge3(
+            profile.$heightCm.dropFirst().removeDuplicates().map { _ in () },
+            profile.$sex.dropFirst().removeDuplicates().map { _ in () },
+            profile.$dateOfBirth.dropFirst().removeDuplicates().map { _ in () })
+            .debounce(for: .seconds(1.5), scheduler: RunLoop.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in self.repo.scheduleEnergyRefresh(coveringStart: 0) }
+            }
+    }
+
+    /// The two facts the Energy card needs to tell "no device recorded today" apart from "the strap
+    /// has not handed today over yet": whether anything is paired at all, and when a strap last
+    /// completed a sync. Read as a snapshot rather than observed — `LiveState` publishes at ~1 Hz
+    /// while a strap streams, and no screen should re-render at that rate for a caption.
+    var strapSyncSnapshot: (paired: Bool, lastSync: Date?) {
+        (paired: !(deviceRegistry?.devices.isEmpty ?? true),
+         lastSync: live.lastSyncedAt.map { Date(timeIntervalSince1970: $0) })
+    }
+
     /// Register a paired device and (optionally) make it the active one. The Add-a-device wizard's
     /// single write path: `add` upserts the row, and when `makeActive` is true `setActive` promotes it
     /// (the SourceCoordinator reacts to the active-device change and connects). No-op if the registry
@@ -1266,7 +2289,173 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Progress of a running WHOOP fold: rows moved so far, nil when none is running.
+    @Published private(set) var whoopFoldMoved: Int?
+    /// Why the last combine did not start (the safety backup failed), for the Devices screen.
+    @Published var whoopFoldError: String?
+    /// True when the install has extra WHOOP entries and the user has not chosen to keep them separate,
+    /// so the Devices screen offers to combine them. Nothing is combined without that tap.
+    @Published private(set) var whoopFoldOffered = false
+    static let whoopFoldDeclinedKey = "devices.whoopFoldDeclined"
+
+    func refreshWhoopFoldOffer() async {
+        guard !UserDefaults.standard.bool(forKey: Self.whoopFoldDeclinedKey),
+              let store = await repo.storeHandle() else { whoopFoldOffered = false; return }
+        whoopFoldOffered = (try? await store.registryWriter.read { try WhoopRowFold.isNeeded(in: $0) }) == true
+    }
+
+    /// The WHOOP whose strap stays connected after combining: the active WHOOP, which is the strap in
+    /// use; with none active, the newest extra pairing. The rule itself lives in the core
+    /// (`WhoopRowFold.keeper`), which is also what the Android screen asks, so the two platforms cannot
+    /// name different straps.
+    var whoopFoldKeeper: PairedDevice? {
+        guard let devices = deviceRegistry?.devices else { return nil }
+        return WhoopRowFold.keeper(among: devices)
+    }
+
+    /// "Keep separate": remembered, so the offer does not return.
+    func declineWhoopFold() {
+        UserDefaults.standard.set(true, forKey: Self.whoopFoldDeclinedKey)
+        whoopFoldOffered = false
+    }
+
+    /// Pair the strap the wearer picked out of the "more than one WHOOP nearby" question (`StrapClaim`).
+    /// It takes over the one WHOOP entry exactly as a strap picked in the Add-a-device wizard does, so the
+    /// entry names this strap from now on and the scan stops asking. One method, because the question is
+    /// put on every surface that offers to connect and they must all answer it the same way.
+    func pickHeardStrap(_ strap: (uuid: String, name: String, rssi: Int)) {
+        ble.clearStrapChoice()
+        pairWhoop(peripheralId: strap.uuid, model: ble.isWhoop4 ? "4.0" : "5.0 MG",
+                  nickname: strap.name.isEmpty ? nil : strap.name, makeActive: true, replaces: true)
+    }
+
+    /// Pair a WHOOP. When it `replaces` the previous strap (the wizard asks), it takes over the ONE WHOOP
+    /// entry instead of becoming a second card, and any extra WHOOP entries are folded in, so replacing
+    /// a strap never splits the list or the history. A strap that does not replace (a second person's
+    /// strap) gets its own entry, as before. Also falls back to its own entry on an install whose WHOOP
+    /// entry was forgotten.
+    func pairWhoop(peripheralId: String, model: String, nickname: String?, makeActive: Bool, replaces: Bool) {
+        guard let registry = deviceRegistry else { return }
+        let canonical = WhoopRowFold.canonicalId
+        guard replaces, registry.devices.contains(where: { $0.id == canonical }) else {
+            let now = Int(Date().timeIntervalSince1970)
+            registerDevice(PairedDevice(id: "whoop-\(peripheralId)", brand: "WHOOP", model: model, nickname: nickname,
+                                        peripheralId: peripheralId, sourceKind: .liveBLE,
+                                        capabilities: WhoopLiveCapabilities.metrics(forModel: model),
+                                        status: .paired, addedAt: now, lastSeenAt: now),
+                           makeActive: makeActive)
+            return
+        }
+        // The takeover rule itself is in the core (`WhoopRowFold.takeOver`), which the Android pairing
+        // calls over the bridge: the canonical row adopts the strap, and a row that was already active
+        // reports back that only the live link needs re-targeting.
+        let takeOver = registry.takeOverWhoopEntry(peripheralId: peripheralId, model: model,
+                                                   nickname: nickname, makeActive: makeActive)
+        live.append(log: "[\(AppModel.logTimeFormatter.string(from: Date()))] One WHOOP: the paired strap now backs the WHOOP entry")
+        // Same id, new strap: no active-device change fires, so the coordinator is pointed by hand.
+        if takeOver.needsRetarget { sourceCoordinator?.retargetActiveWhoop() }
+        // Extra WHOOP entries are not folded here: combining moves data for good, so it only runs from
+        // the Devices offer, after a typed confirmation and a backup.
+        Task { [weak self] in
+            await self?.adoptActiveDevice(canonical)
+            await self?.refreshWhoopFoldOffer()
+        }
+    }
+
+    /// Fold every extra WHOOP entry into the one WHOOP (see `WhoopRowFold`). The WHOOP link is paused
+    /// for the duration so no sample is written under an id that is being emptied, then reconnected to
+    /// the strap the folded entry now names. Safe to interrupt; the next run continues.
+    ///
+    /// The strap that stays is `whoopFoldKeeper` (the Devices confirmation names it). Combining cannot be
+    /// undone in place, so a full backup is written to NOOP's Files-visible Backups folder first, and
+    /// nothing moves if that fails.
+    func foldWhoopEntries() async {
+        guard whoopFoldMoved == nil, let registry = deviceRegistry, let store = await repo.storeHandle() else { return }
+        let writer = store.registryWriter
+        guard (try? await writer.read({ try WhoopRowFold.isNeeded(in: $0) })) == true else { return }
+        let keeper = whoopFoldKeeper
+        let identityId = WhoopRowFold.identity(of: keeper)
+        func note(_ line: String) { live.append(log: "[\(AppModel.logTimeFormatter.string(from: Date()))] \(line)") }
+        whoopFoldError = nil
+        whoopFoldMoved = 0
+        guard let backup = await writeBackupBeforeWhoopFold() else {
+            whoopFoldMoved = nil
+            whoopFoldError = String(localized: "NOOP couldn't save a backup first, so nothing was merged. Free up some storage and try again.")
+            note("One WHOOP: the safety backup failed; nothing was combined")
+            return
+        }
+        note("One WHOOP: safety backup written (\(backup.lastPathComponent)); folding \(registry.devices.filter { $0.id.hasPrefix("whoop-") }.count) extra WHOOP entr(y/ies) into the WHOOP entry")
+        // Bind first and re-target the live link, so the strap keeps recording under the one WHOOP id
+        // while older rows move; nothing is then written under an id that is being emptied.
+        do {
+            try await Task.detached { try WhoopRowFold.bind(writer: writer, identityFrom: identityId) }.value
+        } catch {
+            note("One WHOOP: could not bind the WHOOP entry (\(error.localizedDescription)); nothing moved")
+            whoopFoldMoved = nil
+            return
+        }
+        let canonicalRow = { registry.devices.first(where: { $0.id == WhoopRowFold.canonicalId }) }
+        let previousActive = registry.activeDeviceId
+        let previousStrap = canonicalRow()?.peripheralId
+        registry.reload()
+        // When the active id moved onto the WHOOP entry the coordinator follows that change itself; only
+        // a WHOOP entry that was already active and now names another strap needs the explicit retarget.
+        if previousActive == WhoopRowFold.canonicalId, canonicalRow()?.status == .active,
+           canonicalRow()?.peripheralId != previousStrap {
+            sourceCoordinator?.retargetActiveWhoop()
+        }
+        let started = Date()
+        do {
+            let folded = try await Task.detached(priority: .utility) { [weak self] in
+                try WhoopRowFold.fold(writer: writer, identityFrom: nil) { moved in
+                    Task { @MainActor in self?.whoopFoldMoved = moved }
+                }
+            }.value
+            note("One WHOOP: folded \(folded.count) id(s) in \(Int(Date().timeIntervalSince(started))) s")
+        } catch {
+            note("One WHOOP: fold stopped (\(error.localizedDescription)); Combine continues it")
+        }
+        whoopFoldMoved = nil
+        await refreshWhoopFoldOffer()
+        registry.reload()
+        await adoptActiveDevice(registry.activeDeviceId)
+    }
+
+    /// A full `.noopbak` in NOOP's Files-visible Backups folder, named so the snapshot rotation never
+    /// prunes it. nil when it could not be written and verified.
+    private func writeBackupBeforeWhoopFold() async -> URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let dir = docs.appendingPathComponent("Backups", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = Int(Date().timeIntervalSince1970)
+        let dest = dir.appendingPathComponent("NOOP before combining WHOOP \(stamp).noopbak")
+        let repo = self.repo
+        switch await DataBackup.writeBackup(checkpoint: { await repo.checkpointForBackup() }, to: dest) {
+        case .exported(let url), .exportedOversize(let url, _, _): return url
+        default:
+            try? FileManager.default.removeItem(at: dest)
+            return nil
+        }
+    }
+
     #if os(iOS)
+    /// Setup ended with the Apple Watch chosen (`OnboardingDevice.storageKey`): the watch becomes the device now,
+    /// where it may (`HealthPlatformIngest.chooseInSetup`), instead of after the first Health import. A strap or
+    /// ring choice leaves the registry alone. The key is removed either way, so this runs once.
+    func applySetupDeviceChoice() async {
+        let defaults = UserDefaults.standard
+        guard let raw = defaults.string(forKey: OnboardingDevice.storageKey) else { return }
+        defaults.removeObject(forKey: OnboardingDevice.storageKey)
+        guard OnboardingDevice(rawValue: raw) == .appleWatch else { return }
+        await wireSourceCoordinator()
+        guard let registry = deviceRegistry, let store = await repo.storeHandle() else { return }
+        let active = (try? await HealthPlatformIngest.chooseInSetup(
+            deviceId: AppleWatchDevice.deviceId, brand: "Apple", model: "Apple Watch",
+            sourceKind: .liveAppleWatch, store: store)) ?? false
+        registry.reload()
+        if active { await adoptActiveDevice(AppleWatchDevice.deviceId) }
+    }
+
     /// Materialize Apple Health as a device and update the source that feeds Today.
     /// Only replaces the seeded WHOOP row while it is still a placeholder with no strap and no data;
     /// a physical or user-selected source always keeps priority.
@@ -1291,7 +2480,7 @@ final class AppModel: ObservableObject {
         await AppleWatchDevice.registerIfAuthorized(
             registry: registry, store: store, authorized: authorized, now: now)
         guard registry.devices.contains(where: { $0.id == AppleWatchDevice.deviceId }) else {
-            await repo.refresh()
+            await refreshCurrentDayActivity()
             return
         }
 
@@ -1306,6 +2495,9 @@ final class AppModel: ObservableObject {
         } else {
             await repo.refresh()
         }
+        // Health sync may have inserted current-day HR/steps after the foreground refresh ran. Fold that
+        // fresh input into Effort/steps now; do not wait for the next 15-minute complete analysis tick.
+        await refreshCurrentDayActivity()
     }
     #endif
 
@@ -1448,7 +2640,7 @@ final class AppModel: ObservableObject {
     /// Requires a bonded connection , no-op otherwise (the command characteristic is gated on bond).
     /// For a user-facing "buzz the strap now" action use `buzzStrapOnce()` instead (#921).
     func buzz(loops: UInt8 = 2) {
-        ble.send(.runHapticsPattern, payload: [2, loops, 0, 0, 0])
+        ble.buzz(pulses: Int(loops))
     }
 
     /// #haptics (#1115): an IN-SESSION cue buzz, GATED by its per-event `HapticPrefs` toggle (default-off /
@@ -1460,10 +2652,11 @@ final class AppModel: ObservableObject {
         if HapticPrefs.enabled(gate) { buzz(loops: loops) }
     }
 
-    /// One-shot user buzz (#921): the on-device-confirmed pattern (patternId=2, 3 loops) followed by
-    /// RUN_ALARM, both written acknowledged. A bare RUN_HAPTICS_PATTERN write can be silently ignored
-    /// (WHOOP 4.0 via the Siri shortcut) or dropped unacked on a busy link, so the Live "Buzz strap"
-    /// button and the Buzz Strap App Intent both route through this single sequence.
+    /// One-shot user buzz (#921): the on-device-confirmed pattern (patternId=2, 3 loops), followed on
+    /// a WHOOP 4.0 by RUN_ALARM, all written acknowledged. A bare RUN_HAPTICS_PATTERN write can be
+    /// silently ignored (WHOOP 4.0 via the Siri shortcut) or dropped unacked on a busy link, so the
+    /// Live "Buzz strap" button and the Buzz Strap App Intent both route through this single sequence.
+    /// On a 5/MG it is the maverick buzz alone (RUN_ALARM there would run and clear a stored alarm).
     func buzzStrapOnce() {
         ble.buzzStrapOnce()
     }
@@ -1503,20 +2696,66 @@ final class AppModel: ObservableObject {
     /// `BLEManager.maybeBuzzInactivity` fires its buzz (see crossLaneNotes). `minutes` = the seated bout
     /// length the detector reported. No-op on macOS and when wrist alerts are off.
     static func postInactivity(minutes: Int) {
-        #if os(iOS)
-        let body = minutes > 0
+        let base = minutes > 0
             ? String(localized: "You've been seated for about \(minutes) min. Time to move.")
             : String(localized: "Time to move. You've been seated a while.")
-        postWristAlert(identifier: "inactivity-nudge", title: String(localized: "Move reminder"), body: body)
+        // The same reminder names the daily step goal's rest, instead of a second notification.
+        let body = GoalReminderLines.steps.map { "\(base) \($0)" } ?? base
+        AlertInbox.post(.inactivity, title: String(localized: "Move reminder"), message: body)
+        #if os(iOS)
+        postWristAlert(identifier: "inactivity-nudge", title: String(localized: "Move reminder"), body: body,
+                       voice: .inactivity)
         #endif
     }
 
     /// Post the local notification mirroring the smart-alarm wake buzz. Called from the
     /// `onSmartAlarmFired` hook. No-op on macOS and when wrist alerts are off.
     static func postSmartAlarm() {
+        let body = String(localized: "Good morning. Your smart alarm just woke you.")
+        AlertInbox.post(.smartAlarm, title: String(localized: "Smart alarm"), message: body)
         #if os(iOS)
-        postWristAlert(identifier: "smart-alarm-wake", title: String(localized: "Smart alarm"),
-                       body: String(localized: "Good morning. Your smart alarm just woke you."))
+        postWristAlert(identifier: "smart-alarm-wake", title: String(localized: "Smart alarm"), body: body)
+        #endif
+    }
+
+    /// The stress check-in's phone notification; a newer check-in replaces it.
+    nonisolated static let stressCheckInNotificationId = "stress-check-in"
+
+    /// Post the phone notification for a stress check-in, with the words Android's `StressCheckInNotifier` uses,
+    /// so a dip noticed while the phone is in a pocket still reaches the wearer. Not inside the quiet hours
+    /// (`QuietHoursReader`), and only when notifications are already allowed (no system prompt). Its own switch is the
+    /// automatic check-in the detector already asked; the wrist-alerts master governs the strap buzz, not this.
+    /// No-op on macOS, where the check-in card is on screen.
+    static func postStressCheckIn(at date: Date = Date()) {
+        #if os(iOS)
+        guard !QuietHoursReader.isQuiet(date) else { return }
+        let identifier = stressCheckInNotificationId
+        let title = String(localized: "Stress check-ins")
+        let body = String(localized: "Your HRV dipped while you were still. Want a minute to breathe?")
+        Task { @MainActor in
+            // One voice among the others (decision 3): the dial, a pause, its switch and the day's budget.
+            guard await VoiceGate.ask(.stress, id: "stress.\(Int(date.timeIntervalSince1970))", at: date) else { return }
+            let center = UNUserNotificationCenter.current()
+            center.getNotificationSettings { settings in
+                // Quiet (provisional) permission delivers too, as NOOP's other reminders do.
+                switch settings.authorizationStatus {
+                case .authorized, .provisional, .ephemeral: break
+                default: return
+                }
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                VoiceGate.dress(content, .stress)
+                center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            }
+        }
+        #endif
+    }
+
+    /// Takes the stress check-in's notification away once the wearer answered the card (Android cancels it there too).
+    static func clearStressCheckIn() {
+        #if os(iOS)
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [stressCheckInNotificationId])
         #endif
     }
 
@@ -1524,16 +2763,25 @@ final class AppModel: ObservableObject {
     /// Shared post path: gate on the wrist-alerts master, then deliver only if the OS already authorized
     /// notifications (no second system prompt , BatteryNotifier-style status-only check). A fresh
     /// identifier per category means a new alert replaces the old one rather than stacking.
-    private static func postWristAlert(identifier: String, title: String, body: String) {
+    /// `voice`: the ledger voice it speaks for (the move reminder), nil for the smart alarm's confirmation, which is an
+    /// alarm the wearer set and no voice the dial may silence (`NotificationExemption.smartAlarm`).
+    private static func postWristAlert(identifier: String, title: String, body: String,
+                                       voice: NotificationVoice? = nil) {
         guard UserDefaults.standard.bool(forKey: wristAlertsMasterKey) else { return }
-        let center = UNUserNotificationCenter.current()
-        center.getNotificationSettings { settings in
-            guard settings.authorizationStatus == .authorized else { return }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = .default
-            center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+        Task { @MainActor in
+            if let voice, !(await VoiceGate.ask(voice, id: "\(identifier).\(Int(Date().timeIntervalSince1970) / 60)")) {
+                return
+            }
+            let center = UNUserNotificationCenter.current()
+            center.getNotificationSettings { settings in
+                guard settings.authorizationStatus == .authorized else { return }
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                if let voice { VoiceGate.dress(content, voice) }
+                center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+            }
         }
     }
     #endif
@@ -1546,6 +2794,14 @@ final class AppModel: ObservableObject {
     private static var smartAlarmBackupIds: [String] {
         [smartAlarmBackupId] + (1...7).map { "\(smartAlarmBackupId)-d\($0)" }
     }
+
+    #if os(iOS)
+    /// `removePendingNotificationRequests` and `add` each make a synchronous round trip to the
+    /// notification daemon. `applySmartAlarm()` runs on launch, so on the main thread a slow daemon froze
+    /// the app before its first frame. One serial queue keeps a disarm and a re-arm in the order asked.
+    private static let smartAlarmNotificationQueue = DispatchQueue(label: "noop.smartAlarm.notifications",
+                                                                  qos: .utility)
+    #endif
 
     /// Schedule a BEST-EFFORT repeating daily backup wake notification for the smart alarm (#4 + #6).
     ///
@@ -1575,83 +2831,87 @@ final class AppModel: ObservableObject {
     /// Android's `SmartAlarmScheduler.arm` which reads `SmartAlarmStore.targetOverrides` per weekday.
     static func scheduleSmartAlarmBackupNotification(minutes: Int, weekdays: Set<Int>,
                                                      overrides: [Int: Int] = [:],
-                                                     log: ((String) -> Void)? = nil) {
+                                                     log: (@Sendable (String) -> Void)? = nil) {
         #if os(iOS)
-        let center = UNUserNotificationCenter.current()
-        // Always clear BOTH the single and the per-day ids so switching modes (or editing the weekday set)
-        // never leaves an orphaned trigger or double-fires.
-        center.removePendingNotificationRequests(withIdentifiers: smartAlarmBackupIds)
-        // #34: the backup follows THE ALARM, not the wrist-alerts master. This is only reached from
-        // applySmartAlarm() with the alarm enabled, so the alarm being on IS the correct gate — a user who
-        // sets a smart alarm but never turned on the separate wrist HR/strain alerts must still get a backup
-        // wake. The old `notif.masterEnabled` guard suppressed it for exactly those users, so a strap that
-        // couldn't arm left them with nothing.
-        let valid = weekdays.filter { (1...7).contains($0) }
-        // A non-empty selection that filters to nothing (only out-of-range numbers) has no day to fire on.
-        if !weekdays.isEmpty && valid.isEmpty { return }
-        // #1864: only valid override entries (day 1…7, minute in [0, 1440)) count; a day without an override
-        // uses the default `minutes`. When the map is empty this is byte-for-byte the old path.
-        let cleanOverrides = overrides.filter { (1...7).contains($0.key) && (0..<24 * 60).contains($0.value) }
+        let ids = smartAlarmBackupIds
+        let baseId = smartAlarmBackupId
+        smartAlarmNotificationQueue.async {
+            let center = UNUserNotificationCenter.current()
+            // Always clear BOTH the single and the per-day ids so switching modes (or editing the weekday set)
+            // never leaves an orphaned trigger or double-fires.
+            center.removePendingNotificationRequests(withIdentifiers: ids)
+            // #34: the backup follows THE ALARM, not the wrist-alerts master. This is only reached from
+            // applySmartAlarm() with the alarm enabled, so the alarm being on IS the correct gate — a user who
+            // sets a smart alarm but never turned on the separate wrist HR/strain alerts must still get a backup
+            // wake. The old `notif.masterEnabled` guard suppressed it for exactly those users, so a strap that
+            // couldn't arm left them with nothing.
+            let valid = weekdays.filter { (1...7).contains($0) }
+            // A non-empty selection that filters to nothing (only out-of-range numbers) has no day to fire on.
+            if !weekdays.isEmpty && valid.isEmpty { return }
+            // #1864: only valid override entries (day 1…7, minute in [0, 1440)) count; a day without an override
+            // uses the default `minutes`. When the map is empty this is byte-for-byte the old path.
+            let cleanOverrides = overrides.filter { (1...7).contains($0.key) && (0..<24 * 60).contains($0.value) }
 
-        // Build + add the repeating trigger(s). Factored so the already-authorized and the just-granted
-        // paths schedule identically.
-        func addRequests() {
-            let content = UNMutableNotificationContent()
-            content.title = String(localized: "Smart alarm")
-            content.body = String(localized: "Backup wake: your smart alarm time is here.")
-            content.sound = .default
-            if weekdays.isEmpty {
-                // Every day. When overrides exist, fan out to per-weekday triggers (each at its own time)
-                // so an override on a day the weekday set doesn't restrict still fires at the right time.
-                // Without overrides this stays the single daily trigger (byte-for-byte the old path).
-                if cleanOverrides.isEmpty {
-                    let hour = minutes / 60
-                    let minute = minutes % 60
-                    var comps = DateComponents()
-                    comps.hour = hour
-                    comps.minute = minute
-                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-                    center.add(UNNotificationRequest(identifier: smartAlarmBackupId, content: content, trigger: trigger))
+            // Build + add the repeating trigger(s). Factored so the already-authorized and the just-granted
+            // paths schedule identically.
+            func addRequests() {
+                let content = UNMutableNotificationContent()
+                content.title = String(localized: "Smart alarm")
+                content.body = String(localized: "Backup wake: your smart alarm time is here.")
+                content.sound = .default
+                if weekdays.isEmpty {
+                    // Every day. When overrides exist, fan out to per-weekday triggers (each at its own time)
+                    // so an override on a day the weekday set doesn't restrict still fires at the right time.
+                    // Without overrides this stays the single daily trigger (byte-for-byte the old path).
+                    if cleanOverrides.isEmpty {
+                        let hour = minutes / 60
+                        let minute = minutes % 60
+                        var comps = DateComponents()
+                        comps.hour = hour
+                        comps.minute = minute
+                        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                        center.add(UNNotificationRequest(identifier: baseId, content: content, trigger: trigger))
+                    } else {
+                        for weekday in 1...7 {
+                            let m = cleanOverrides[weekday] ?? minutes
+                            var comps = DateComponents()
+                            comps.weekday = weekday
+                            comps.hour = m / 60
+                            comps.minute = m % 60
+                            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
+                            center.add(UNNotificationRequest(identifier: "\(baseId)-d\(weekday)",
+                                                             content: content, trigger: trigger))
+                        }
+                    }
                 } else {
-                    for weekday in 1...7 {
+                    for weekday in valid {
                         let m = cleanOverrides[weekday] ?? minutes
                         var comps = DateComponents()
-                        comps.weekday = weekday
+                        comps.weekday = weekday   // Calendar weekday 1=Sun…7=Sat , fires weekly on that day
                         comps.hour = m / 60
                         comps.minute = m % 60
                         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-                        center.add(UNNotificationRequest(identifier: "\(smartAlarmBackupId)-d\(weekday)",
+                        center.add(UNNotificationRequest(identifier: "\(baseId)-d\(weekday)",
                                                          content: content, trigger: trigger))
                     }
                 }
-            } else {
-                for weekday in valid {
-                    let m = cleanOverrides[weekday] ?? minutes
-                    var comps = DateComponents()
-                    comps.weekday = weekday   // Calendar weekday 1=Sun…7=Sat , fires weekly on that day
-                    comps.hour = m / 60
-                    comps.minute = m % 60
-                    let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-                    center.add(UNNotificationRequest(identifier: "\(smartAlarmBackupId)-d\(weekday)",
-                                                     content: content, trigger: trigger))
-                }
             }
-        }
 
-        center.getNotificationSettings { settings in
-            switch settings.authorizationStatus {
-            case .authorized:
-                addRequests()
-            case .notDetermined:
-                // The user just enabled the alarm but was never asked for notification permission (nothing
-                // else prompted — wrist alerts, which used to, may be off). Ask now, then schedule on grant
-                // so the FIRST night is covered rather than only after some later re-arm.
-                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-                    if granted { addRequests() }
-                    else { log?("Smart alarm: backup notification NOT scheduled (notification permission denied)") }
+            center.getNotificationSettings { settings in
+                switch settings.authorizationStatus {
+                case .authorized:
+                    addRequests()
+                case .notDetermined:
+                    // The user just enabled the alarm but was never asked for notification permission (nothing
+                    // else prompted — wrist alerts, which used to, may be off). Ask now, then schedule on grant
+                    // so the FIRST night is covered rather than only after some later re-arm.
+                    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                        if granted { addRequests() }
+                        else { log?("Smart alarm: backup notification NOT scheduled (notification permission denied)") }
+                    }
+                default:
+                    log?("Smart alarm: backup notification NOT scheduled (notifications not authorized)")
                 }
-            default:
-                log?("Smart alarm: backup notification NOT scheduled (notifications not authorized)")
             }
         }
         #endif
@@ -1660,8 +2920,10 @@ final class AppModel: ObservableObject {
     /// Cancel the smart-alarm backup wake notification(s). Called on disarm. No-op on macOS.
     static func cancelSmartAlarmBackupNotification() {
         #if os(iOS)
-        UNUserNotificationCenter.current()
-            .removePendingNotificationRequests(withIdentifiers: smartAlarmBackupIds)
+        let ids = smartAlarmBackupIds
+        smartAlarmNotificationQueue.async {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+        }
         #endif
     }
 
@@ -1701,6 +2963,130 @@ final class AppModel: ObservableObject {
             enabled: behavior.batteryAlerts)
     }
 
+    /// Raises "last night is missing" or "strap not worn?" on the page (`MissingNightRead`, messages page plan B1),
+    /// from the same wakes as `checkStrapNotSeen` and the return to the app. Never in a demo, whose history ends
+    /// on a fixed day. Kotlin twin: `StaleBatteryWorker` asking `messages.nightCheck`.
+    @MainActor
+    func checkMissingNight() async {
+        if CommandLine.arguments.contains("--demo-data") || CommandLine.arguments.contains("--demo-seed") { return }
+        guard let store = await repo.storeHandle() else { return }
+        await checkSleepDebt(reader: repo.storeReader(store))
+        await checkDayStreak(reader: repo.storeReader(store))
+        await checkWeekRecap(reader: repo.storeReader(store))
+        // The year letter, in the first two weeks of January only (`YearReviewRead.annual`); Kotlin twin:
+        // `YearLetterNotifier`.
+        await YearLetterDelivery.checkAnnual(repo: repo)
+        await checkCoachMessages()
+        checkHelpTip()
+        await checkPatternLetters()
+        let window = await SleepWindowProvider.refresh(repo: repo)
+        let now = Int(Date().timeIntervalSince1970)
+        guard let found = await MissingNightRead.check(reader: repo.storeReader(store), now: now, window: window) else {
+            // The night is there (or it is too early to tell): a message saying otherwise must not stay.
+            AppMessageNotifier.withdraw(.nightMissing)
+            AppMessageNotifier.withdraw(.notWorn)
+            return
+        }
+        let m = AppMessageText.message(for: found.finding, reason: found.reason, now: now)
+        // A missing night and a strap left off are one fact told two ways; only the current one stays.
+        AppMessageNotifier.withdraw(m.kind == .nightMissing ? .notWorn : .nightMissing)
+        guard let words = AppMessageText.words(m.kind, numbers: m.numbers) else { return }
+        AppMessageNotifier.raise(m.kind, words: words, numbers: m.numbers, id: m.id)
+    }
+
+    /// The coach's own message for the page (`CoachMessagePlan`, messages page plan C): worded at most once a day and
+    /// five times a week, from these daily wakes and never on opening the page. Only the plan offer may notify, held
+    /// for the morning. Kotlin twin: `CoachMessageNotifier` asking `coach.messages.compose`.
+    @MainActor
+    private func checkCoachMessages() async {
+        let now = Date()
+        guard let draft = await coach.composeCoachMessageIfDue(now: now) else { return }
+        let morning = Calendar.current.startOfDay(for: now).addingTimeInterval(9 * 3600)
+        AppMessageNotifier.raise(draft.kind, words: AppMessageText.Words(title: draft.title, body: draft.body),
+                                 numbers: [:], id: draft.id, now: now, mayNotify: draft.mayNotify, notBefore: morning)
+    }
+
+    /// The letters of suggestions and experiments (memory coach package 8): an offer that waits and a result that waits
+    /// for keep or let go, on the page only, while the owner shows hidden patterns. Kotlin twin: `PatternLetterNotifier`.
+    @MainActor
+    private func checkPatternLetters() async {
+        guard UserDefaults.standard.bool(forKey: PatternSuggestionsText.showKey) else { return }
+        // Letters off: suggestions and results wait on the coach's memory page only.
+        guard CoachLetterMode.current() != .off else { return }
+        for letter in await repo.patternLetters() {
+            guard let kind = AppMessageKind(rawValue: letter.kind) else { continue }
+            AppMessageNotifier.raise(kind, words: AppMessageText.Words(title: letter.title, body: letter.body),
+                                     id: letter.id, mayNotify: false)
+        }
+    }
+
+    /// A tip for the inbox (2026-12-12): one a day in the first two weeks, then "Did you know?" once a week
+    /// (`HelpTips.inboxTip`); never a notification. Kotlin twin: `HelpTipNotifier` asking `messages.tip`.
+    @MainActor
+    private func checkHelpTip() {
+        guard let tip = HelpTips.inboxTip(dayKey: Repository.logicalDayKey(Date())) else { return }
+        let m = HelpTips.message(for: tip.topic, kind: tip.kind)
+        AppMessageNotifier.raise(tip.kind, words: AppMessageText.Words(title: m.title, body: m.body), id: m.id,
+                                 mayNotify: false)
+    }
+
+    /// The weekly review on the first day of the week (`WeekRecapRead`, messages page plan B5): on the page, and as a
+    /// notification at 09:00 only when the wearer switched that on. Kotlin twin: `WeekRecapNotifier`.
+    @MainActor
+    private func checkWeekRecap(reader: StoreReader) async {
+        let now = Date()
+        let defaults = UserDefaults.standard
+        let firstWeekday = defaults.string(forKey: TrainingPreferences.weekStartKey) == "sunday" ? 1 : 2
+        guard let finding = await WeekRecapRead.check(reader: reader, now: now, firstWeekday: firstWeekday) else { return }
+        let m = AppMessageText.message(for: finding)
+        guard let words = AppMessageText.words(m.kind, numbers: m.numbers) else { return }
+        let morning = Calendar.current.startOfDay(for: now).addingTimeInterval(TimeInterval(WeekRecapRule.morningMinute * 60))
+        AppMessageNotifier.raise(m.kind, words: words, numbers: m.numbers, id: m.id, now: now,
+                                 mayNotify: defaults.bool(forKey: WeekRecapRule.notifyKey), notBefore: morning)
+        // The coach writes the week as a letter in its own words, once (2026-12-12); without a key the letter shows
+        // the app's words.
+        // One attempt per week, kept under `CoachLetterWriting.attemptKey`, so the hourly checks never ask twice.
+        guard CoachLetterMode.current(defaults: defaults) != .off,
+              defaults.string(forKey: CoachLetterWriting.attemptKey)
+                != CoachLetterWriting.attempt(id: m.id, body: words.body),
+              coach.canWriteLetter else { return }
+        defaults.set(CoachLetterWriting.attempt(id: m.id, body: words.body), forKey: CoachLetterWriting.attemptKey)
+        guard let text = await coach.writeLetter(kind: m.kind, id: m.id, body: words.body) else { return }
+        UpdateStore.shared.setLetterText(m.id, text: text)
+    }
+
+    /// Notes a run of recorded days reaching 7, 14, 30, 60 or 100 on the page (`DayStreakRead`, messages page plan
+    /// B4), never as a notification. Kotlin twin: `DayStreakNotifier` asking `messages.streakCheck`.
+    @MainActor
+    private func checkDayStreak(reader: StoreReader) async {
+        guard let finding = await DayStreakRead.check(reader: reader) else { return }
+        let m = AppMessageText.message(for: finding)
+        guard let words = AppMessageText.words(m.kind, numbers: m.numbers) else { return }
+        AppMessageNotifier.raise(m.kind, words: words, numbers: m.numbers, id: m.id)
+    }
+
+    /// Raises "sleep debt is growing" on the page (`SleepDebtRead`, messages page plan B3), from the same wakes as
+    /// `checkMissingNight`. A notification at most once a week, held for the evening; the message goes once the run
+    /// of growing nights ends. Kotlin twin: `SleepDebtNotifier` asking `messages.sleepDebtCheck`.
+    @MainActor
+    private func checkSleepDebt(reader: StoreReader) async {
+        let now = Date()
+        guard let finding = await SleepDebtRead.check(reader: reader, now: now) else {
+            AppMessageNotifier.withdraw(.sleepDebt)
+            return
+        }
+        let m = AppMessageText.message(for: finding)
+        guard let words = AppMessageText.words(m.kind, numbers: m.numbers) else { return }
+        let defaults = UserDefaults.standard
+        let today = StoreReader.localDayKey(now)
+        let evening = Calendar.current.startOfDay(for: now).addingTimeInterval(TimeInterval(SleepDebtRule.eveningMinute * 60))
+        AppMessageNotifier.raise(m.kind, words: words, numbers: m.numbers, id: m.id, now: now,
+                                 mayNotify: SleepDebtRule.mayNotify(today: today,
+                                                                    lastNotifiedDay: defaults.string(forKey: SleepDebtRule.lastPushKey)),
+                                 notBefore: evening,
+                                 onNotified: { UserDefaults.standard.set(today, forKey: SleepDebtRule.lastPushKey) })
+    }
+
     func applySmartAlarm() {
         let overrides = WindDownNudge.perDayWakeOverrides
         guard behavior.smartAlarmEnabled else {
@@ -1708,16 +3094,25 @@ final class AppModel: ObservableObject {
             Self.cancelSmartAlarmBackupNotification()
             return
         }
-        guard let next = Self.nextSmartAlarmDate(minutes: behavior.smartAlarmMinutes,
-                                                 weekdays: behavior.smartAlarmWeekdays,
-                                                 overrides: overrides) else {
-            // No enabled weekday in the next week (only possible from a corrupted set) , disarm rather
-            // than arm a misleading time the user never asked for.
+        // One resolver for the arm and every screen that states it (`NextStrapAlarm`). `willArm` stays true here:
+        // `armStrapAlarm` makes the 5/MG decision itself and logs it.
+        let resolved = NextStrapAlarm.resolve(enabled: true, willArm: true, minutes: behavior.smartAlarmMinutes,
+                                              weekdays: behavior.smartAlarmWeekdays, overrides: overrides,
+                                              followsPhone: behavior.smartAlarmFollowsPhone,
+                                              phoneAlarmEpoch: behavior.phoneAlarmEpoch, from: Date())
+        guard let next = resolved.fire else {
+            // No enabled weekday in the next week (only possible from a corrupted set), or "use the phone's
+            // alarm" is on and the phone has none: disarm rather than arm a time the user never asked for.
             ble.disableStrapAlarm()
             Self.cancelSmartAlarmBackupNotification()
             return
         }
         ble.armStrapAlarm(at: next)
+        // Following the phone alarm, the phone itself rings at that time; a backup notification would ring twice.
+        if resolved.source == .phone {
+            Self.cancelSmartAlarmBackupNotification()
+            return
+        }
         // Replace (remove + re-add by stable identifier) on every re-arm so the backup never stacks.
         // The log sink hops to the main actor because the auth check completes off-main and LiveState is
         // @MainActor - the same Task hop the importTraceSink uses.
@@ -1791,8 +3186,8 @@ final class AppModel: ObservableObject {
 
     // MARK: - Physical inputs / wear automation
 
-    /// Set by a running Lift Log session to CLAIM the strap's double-tap for the duration of that
-    /// session, so a set can be logged without picking the phone up — the one cue that works with the
+    /// Set by a running strength session (`ActiveSessionController`) to CLAIM the strap's double-tap for
+    /// the duration of that session, so a set can be logged without picking the phone up — the one cue that works with the
     /// phone face-down on a bench. Cleared when the session ends, handing the gesture straight back to
     /// whatever the user has configured; nothing about their setting is read or written.
     ///
@@ -1808,8 +3203,13 @@ final class AppModel: ObservableObject {
             return
         }
         lastDoubleTapAt = now
+        // A running "until tapped" alert takes the tap (PR #124): it stops, and nothing else runs.
+        if ble.tapStopsWristRepeat() {
+            live.append(log: Self.stamped("Double-tap → stopped the repeating wrist alert"))
+            return
+        }
         if let override = strapDoubleTapOverride {
-            live.append(log: Self.stamped("Double-tap → Lift Log: next"))
+            live.append(log: Self.stamped("Double-tap → strength session: next set"))
             override()
             return
         }
@@ -1859,29 +3259,38 @@ final class AppModel: ObservableObject {
     }
 
     /// #461: record a "sleep mark" , a bedtime / wake / mid-night tap. Stored like moments (survives
-    /// relaunch) and written as a distinct, greppable "Sleep mark @ HH:mm" line into the strap log so it
+    /// relaunch) and written as a typed, greppable "Sleep mark" line into the strap log so it
     /// rides along in the shared log / raw export. A single buzz confirms it registered. No start/end
     /// smarts yet (Phase 1): marks are logged in sequence; pairing into sleep bounds comes later.
     func markSleep() { markSleep(at: Date()) }
-    func markSleep(at date: Date) {
+    func markSleep(at date: Date, type: SleepMarkType = .bedtime) {
         sleepMarks.append(date)
         if sleepMarks.count > 500 { sleepMarks.removeFirst(sleepMarks.count - 500) }
         UserDefaults.standard.set(sleepMarks.map(\.timeIntervalSince1970), forKey: "sleepMarks")
         buzz(loops: 1)
-        let hhmm = DateFormatter()
-        hhmm.locale = Locale(identifier: "en_US_POSIX")
-        hhmm.dateFormat = "HH:mm"
-        live.append(log: "Sleep mark @ \(hhmm.string(from: date))")
+        let mark = SleepMark(type: type, at: date)
+        live.append(log: mark.logLine)
         // Persistence parity with Android's `AppViewModel.markSleep` (#461): also upsert the TYPED
         // `sleep_mark` metric-series row that the Sleep screen reads back (SleepView.logMark writes the
         // same row when the user taps a button). A physical double-tap can't choose bedtime vs wake, so
-        // it defaults to `.bedtime` , the boundary the gesture most naturally marks. Idempotent by
+        // it defaults to `.bedtime`; the Shortcut can explicitly choose `.wake` (#2266). Idempotent by
         // (deviceId, day, key) through the repo's live store handle: no new Repository API, no schema
-        // change. The UserDefaults list + buzz + freetext log line above are unchanged.
-        let mark = SleepMark(type: .bedtime, at: date)
+        // change. The UserDefaults timestamp list and confirming buzz above retain the existing path.
         Task { [weak self] in
-            guard let self, let store = await self.repo.storeHandle() else { return }
-            try? await store.upsertMetricSeries([mark.metricPoint], deviceId: self.repo.deviceId)
+            guard let self else { return }
+            // The buzz above already told the wearer the mark registered, and the UserDefaults list did
+            // keep it — but the Sleep screen reads this typed row, so when the store refuses it the mark
+            // is simply absent there. Saying so in the log is the only honest account available on this
+            // path, which has no screen of its own to correct (the Sleep screen's own button takes its
+            // confirmation back instead). Without the line the two accounts differ and nothing says why.
+            let stored: Bool
+            if let store = await self.repo.storeHandle() {
+                stored = (try? await store.upsertMetricSeries([mark.metricPoint, mark.instantPoint],
+                                                              deviceId: self.repo.deviceId)) != nil
+            } else {
+                stored = false
+            }
+            if !stored { self.live.append(log: "Sleep mark not stored") }
         }
     }
 
@@ -1899,17 +3308,153 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// HR-zone haptic coaching: buzz when crossing into the top zone (ease off) or back to recovery.
-    private func coachZone(_ hr: Int?) {
-        guard behavior.zoneCoaching, live.bonded, live.worn, let hr, hr >= 30 else { return }
-        guard profile.hrMax > 0 else { return }
-        // #531: route the haptic coach through the profile's effective zone set (personalized when set,
-        // conventional %HRmax otherwise) instead of hardcoded percentage bands.
-        let zone = profile.hrZoneSet.zoneNumber(forBPM: Double(hr))
-        defer { lastCoachZone = zone }
-        guard lastCoachZone != -1, zone != lastCoachZone else { return }
-        if zone == 5, lastCoachZone < 5 { buzz(loops: 3) }          // entered max , ease off
-        else if zone <= 1, lastCoachZone > 1 { buzz(loops: 1) }     // recovered
+    /// The effective ceiling shown in Automations and consumed by the state machine. Zone mode always
+    /// resolves through the profile's ONE zone set, including custom percent/BPM bands; direct BPM mode
+    /// deliberately bypasses HRmax and those bands.
+    var resolvedHRCeilingBPM: Double? {
+        switch behavior.hrCeilingThresholdMode {
+        case .zone:
+            return HRCeilingAlertEngine.profileZoneCeiling(
+                zoneSet: profile.hrZoneSet,
+                allowedZone: behavior.hrCeilingAllowedZone)
+        case .bpm:
+            return Double(behavior.hrCeilingBPM)
+        }
+    }
+
+    private var hrCeilingScopeActive: Bool {
+        switch behavior.hrCeilingScope {
+        case .always: return true
+        case .workout: return activeWorkout != nil || liveSessionActive
+        }
+    }
+
+    /// Called by `LiveSessionRunner` so the workout-only ceiling scope and target-zone coach cover both
+    /// workout entry points.
+    func setLiveSessionActive(_ active: Bool, targetZone: Int? = nil) {
+        liveSessionActive = active
+        liveSessionZoneTarget = active ? targetZone.flatMap { (1...5).contains($0) ? $0 : nil } : nil
+        zoneTrainingTargetZone = active ? liveSessionZoneTarget : activeWorkout?.targetZone
+        zoneTrainingEngine.reset()
+        zoneTrainingState = nil
+        cancelZoneTrainingHaptics(stopCurrent: true)
+        if active { ZoneTrainingPrefs.setLastTargetZone(liveSessionZoneTarget) }
+        if !active, behavior.hrCeilingScope == .workout {
+            hrCeilingEngine.reset()
+            lastHRCeilingGate = false
+        }
+    }
+
+    /// While the user's explicit hard-ceiling episode is active, every lower-priority adaptive Live
+    /// Session cue is dropped so the wrist carries only one unambiguous instruction.
+    var hrCeilingOwnsLiveSessionHaptics: Bool {
+        behavior.zoneCoaching && hrCeilingScopeActive && hrCeilingEngine.episodeActive
+    }
+
+    /// A selected target zone replaces the adaptive Live Session's wrist vocabulary. Its calculations,
+    /// display, and stored band totals continue unchanged; only overlapping hardware cues are suppressed.
+    var zoneTrainingOwnsLiveSessionHaptics: Bool {
+        HRCoachingHapticOwner.resolve(ceilingActive: hrCeilingEngine.episodeActive,
+                                      zoneTrainingActive: liveSessionZoneTarget != nil,
+                                      liveSessionActive: liveSessionActive) == .zoneTraining
+    }
+
+    @discardableResult
+    private func evaluateHRCeiling(_ hr: Int?, at date: Date) -> HRCeilingAlertEngine.Cue? {
+        let ceiling = resolvedHRCeilingBPM
+        let gate = behavior.zoneCoaching && live.bonded && live.worn && hrCeilingScopeActive && ceiling != nil
+
+        // Any configuration/scope transition starts a fresh episode; an old warning/reminder must never
+        // carry into a newly selected profile zone, fixed BPM value, or workout-only activation.
+        if lastHRCeilingBPM != ceiling || lastHRCeilingGate != gate
+            || lastHRCeilingReminderMode != behavior.hrCeilingReminderMode {
+            hrCeilingEngine.reset()
+            lastHRCeilingBPM = ceiling
+            lastHRCeilingGate = gate
+            lastHRCeilingReminderMode = behavior.hrCeilingReminderMode
+        }
+        guard let ceiling else { return nil }
+        let cue = hrCeilingEngine.update(now: Int(date.timeIntervalSince1970), bpm: hr,
+                                         ceilingBPM: ceiling, enabled: gate,
+                                         reminderMode: behavior.hrCeilingReminderMode)
+        switch cue {
+        case .warning:
+            cancelZoneTrainingHaptics(stopCurrent: true)
+            buzz(loops: behavior.hrCeilingReminderMode == .everyTwoSeconds ? 1 : 3)
+        case .recovered:
+            cancelZoneTrainingHaptics(stopCurrent: true)
+            buzz(loops: 1)
+        case nil:        break
+        }
+        return cue
+    }
+
+    private func evaluateHRZoneTraining(_ hr: Int?, at date: Date,
+                                        ceilingCue: HRCeilingAlertEngine.Cue?) {
+        let target = activeWorkout?.targetZone ?? liveSessionZoneTarget
+        let gate = target != nil && live.bonded && live.worn
+            && ((activeWorkout != nil && activeWorkout?.isPaused == false) || liveSessionActive)
+        let cue = zoneTrainingEngine.update(now: Int(date.timeIntervalSince1970), bpm: hr,
+                                            zoneSet: workoutZoneSet,
+                                            targetZone: target,
+                                            enabled: gate)
+        // Assigned only on a change: this runs on every heart-rate arrival, and a `@Published` assignment
+        // announces a change even when the value is the same, redrawing every view that observes the model.
+        let nextTarget = gate ? target : nil
+        if zoneTrainingTargetZone != nextTarget { zoneTrainingTargetZone = nextTarget }
+        if zoneTrainingState != zoneTrainingEngine.stableState { zoneTrainingState = zoneTrainingEngine.stableState }
+
+        let owner = HRCoachingHapticOwner.resolve(
+            ceilingActive: ceilingCue != nil || hrCeilingEngine.episodeActive,
+            zoneTrainingActive: gate,
+            liveSessionActive: liveSessionActive)
+        guard let cue, owner == .zoneTraining else { return }
+        fireZoneTrainingCue(cue)
+    }
+
+    private func fireZoneTrainingCue(_ cue: HRZoneTrainingEngine.Cue) {
+        let pulses: [HapticClock.Pulse]
+        switch cue {
+        case .target:
+            cancelZoneTrainingHaptics(stopCurrent: false)
+            buzz(loops: 1)
+            zoneHapticActiveUntil = Date().addingTimeInterval(0.2)
+            return
+        case .increase:
+            pulses = LiveSessionHaptics.pulses(for: .push)
+        case .easeOff:
+            pulses = LiveSessionHaptics.pulses(for: .easeOff)
+        }
+
+        cancelZoneTrainingHaptics(stopCurrent: true)
+        zoneHapticGeneration += 1
+        let generation = zoneHapticGeneration
+        var offsetMs = 0
+        for pulse in pulses {
+            let loops = pulse.isLong ? 2 : 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(offsetMs)) { [weak self] in
+                guard let self,
+                      self.zoneHapticGeneration == generation,
+                      self.zoneTrainingTargetZone != nil,
+                      !self.hrCeilingEngine.episodeActive else { return }
+                self.buzz(loops: UInt8(clamping: loops))
+            }
+            offsetMs += pulse.durationMs + pulse.gapMs
+        }
+        zoneHapticActiveUntil = Date().addingTimeInterval(Double(offsetMs) / 1000)
+    }
+
+    private func cancelZoneTrainingHaptics(stopCurrent: Bool) {
+        zoneHapticGeneration += 1
+        if stopCurrent, Date() < zoneHapticActiveUntil { stopHaptics() }
+        zoneHapticActiveUntil = .distantPast
+    }
+
+    private func endZoneTraining() {
+        zoneTrainingEngine.reset()
+        zoneTrainingState = nil
+        zoneTrainingTargetZone = nil
+        cancelZoneTrainingHaptics(stopCurrent: true)
     }
 
     /// Illness/strain early-warning (v5): the confounder-suppressed `IllnessSignalEngine`. For the last
@@ -1948,10 +3493,37 @@ final class AppModel: ObservableObject {
         return (c.hour ?? 0) * 3600 + (c.minute ?? 0) * 60 + (c.second ?? 0)
     }
 
+    /// The bedtime until which the strap should be charged because it will not last the coming night; nil when it will,
+    /// while it charges, or when that is unknown. The night guard's own question with the inputs `onBatteryUpdate` gives
+    /// it, without the once-a-night gate: a widget states what is so for as long as it is so. To the minute, so two
+    /// readings of one evening name one moment.
+    func strapFallsShortUntil(now: Date = Date()) -> Date? {
+        let answer = BatteryEstimator.bedtimeAlert(
+            nowSecOfDay: Self.localSecOfDayNow(now),
+            habitualMidsleepSec: habitualMidsleepCache,
+            typicalSleepHours: BatteryEstimator.typicalSleepHours(
+                nightlyHours: repo.days.compactMap { $0.totalSleepMin.map { $0 / 60.0 } }),
+            usableRemainingHours: live.batteryEstimate.map(BatteryEstimator.usableRemainingHours),
+            charging: live.charging,
+            alerted: false)
+        guard answer.fire, let runway = answer.runway else { return nil }
+        let bedtime = now.timeIntervalSince1970 + runway.hoursUntilBedtime * 3600
+        return Date(timeIntervalSince1970: (bedtime / 60).rounded() * 60)
+    }
+
+    /// Publishes only a real change. The illness reading runs after every refresh and mostly finds what it found before;
+    /// assigning it anyway redrew every view that watches the model.
+    private func setIfChanged<T: Equatable>(_ path: ReferenceWritableKeyPath<AppModel, T>, _ value: T) {
+        if self[keyPath: path] != value { self[keyPath: path] = value }
+    }
+
     private func evaluateIllness(_ days: [DailyMetric]) {
         guard behavior.illnessWatch, days.count >= 14,
               let latestDay = days.last?.day, latestDay == repo.today?.day else {
-            healthAlert = nil; illnessSignal = nil; illnessDistance = nil; return
+            setIfChanged(\.healthAlert, nil)
+            setIfChanged(\.illnessSignal, nil)
+            setIfChanged(\.illnessDistance, nil)
+            return
         }
         Task { [weak self] in
             guard let self else { return }
@@ -1959,15 +3531,21 @@ final class AppModel: ObservableObject {
             // engine's hot path , the engine only needs presence flags, not the rows.
             let recentDays = Set(days.suffix(2).map(\.day))
             let journal = await self.repo.journalEntries(days: 7)
-            var ctxAlcohol = false, ctxHardWorkout = false, ctxAlreadyUnwell = false
-            for e in journal where e.answeredYes && recentDays.contains(e.day) {
-                let q = e.question.lowercased()
-                if q.contains("alcohol") || q.contains("drink") { ctxAlcohol = true }
-                if q.contains("workout") || q.contains("train") || q.contains("exercise") { ctxHardWorkout = true }
-                if q.contains("sick") || q.contains("ill") || q.contains("unwell") { ctxAlreadyUnwell = true }
+            let causes = JournalCause.present(in: journal.filter { $0.answeredYes && recentDays.contains($0.day) }
+                .map { (question: $0.question, notes: $0.notes) })
+            // The cycle context is read here, with the reading, the way the Android core reads it
+            // (`CycleCurrentPhase.illnessContext`), never taken from a phase pass that may not have run yet: on a
+            // cold start the first evaluation would otherwise read no cycle and raise an unadjusted alert.
+            var cycle: IllnessSignalReading.CycleState?
+            if let store = await self.repo.storeHandle() {
+                cycle = await CycleCurrentPhase.illnessContext(
+                    reader: self.repo.storeReader(store),
+                    applies: self.cycleAwarenessEnabled && CycleAwarenessPrefs.phaseApplies(),
+                    today: latestDay)
             }
-            self.applyIllnessSignal(days, alcohol: ctxAlcohol, hardOrLateWorkout: ctxHardWorkout,
-                                    alreadyUnwell: ctxAlreadyUnwell)
+            self.applyIllnessSignal(days, alcohol: causes.contains(.alcohol), stress: causes.contains(.stress),
+                                    hardOrLateWorkout: causes.contains(.hardWorkout), travel: causes.contains(.travel),
+                                    alreadyUnwell: causes.contains(.sick), cycle: cycle)
         }
     }
 
@@ -1984,120 +3562,77 @@ final class AppModel: ObservableObject {
 
     /// Run the `IllnessSignalEngine` from the day history + the journal-derived confounder context, then
     /// publish the result + the semantic `healthAlert` banner payload.
-    private func applyIllnessSignal(_ days: [DailyMetric], alcohol: Bool,
-                                    hardOrLateWorkout: Bool, alreadyUnwell: Bool) {
+    private func applyIllnessSignal(_ days: [DailyMetric], alcohol: Bool, stress: Bool,
+                                    hardOrLateWorkout: Bool, travel: Bool, alreadyUnwell: Bool,
+                                    cycle: IllnessSignalReading.CycleState?) {
         // A newer day can arrive while the journal read is in flight. Never publish the older
         // task's alert over that day's result.
         guard days.last?.day == repo.days.last?.day, days.last?.day == repo.today?.day else { return }
-        let previous = healthAlert
-        let recent = Array(days.suffix(2))
-        let latest = days[days.count - 1]
-        let base = Array(days.suffix(31).dropLast(3))    // ~28 days ending 3 days ago
-        func mean(_ vals: [Double]) -> Double? { vals.isEmpty ? nil : vals.reduce(0, +) / Double(vals.count) }
-        func rm(_ kp: (DailyMetric) -> Double?) -> Double? { mean(recent.compactMap(kp)) }
-
-        // Build each signal's illness-ward z against the personal baseline (Baselines.deviation). The
-        // baseline is folded over the full pre-recent history; a trusted baseline (≥14 nights) is the
-        // engine's gate for actually raising. Skin-temp is already a stored DEVIATION (°C), so it's
-        // z-scored against a zero-centred personal spread; the others z-score the raw column.
-        func signal(_ kp: (DailyMetric) -> Double?, cfgKey: String, illnessUp: Bool) -> (IllnessSignalEngine.SignalReading, Bool)? {
-            guard let cfg = Baselines.metricCfg[cfgKey], let recentMean = rm(kp),
-                  let latestValue = kp(latest) else { return nil }
-            let state = Baselines.foldHistory(base.map(kp), cfg: cfg)
-            guard state.usable else { return (IllnessSignalEngine.SignalReading(zIllnessward: 0, present: false), false) }
-            let dev = Baselines.deviation(recentMean, state: state)
-            let latestDev = Baselines.deviation(latestValue, state: state)
-            // Keep the two-night smoothing, but only count a signal while the newest night
-            // independently clears the same illness-ward threshold (#2533).
-            let z = illnessUp ? min(dev.z, latestDev.z) : min(-dev.z, -latestDev.z)
-            return (IllnessSignalEngine.SignalReading(zIllnessward: z), state.trusted)
-        }
-
-        let rhr = signal({ $0.restingHr.map(Double.init) }, cfgKey: "resting_hr", illnessUp: true)
-        let hrv = signal({ $0.avgHrv }, cfgKey: "hrv", illnessUp: false)
-        let resp = signal({ $0.respRateBpm }, cfgKey: "resp", illnessUp: true)
-        // Skin-temp deviation: a stored °C delta. Build a small zero-centred state from its own recent
-        // spread so a +0.6 °C reads as a meaningful z without needing a separate baseline column.
-        var skin: (IllnessSignalEngine.SignalReading, Bool)? = nil
-        if let recentSkin = rm({ $0.skinTempDevC }), let latestSkin = latest.skinTempDevC {
-            let z = min(recentSkin, latestSkin) / 0.3 // ~0.3 °C ≈ one personal spread
-            skin = (IllnessSignalEngine.SignalReading(zIllnessward: z), true)
-        }
-
-        let inputs = IllnessSignalEngine.Inputs(
-            restingHR: rhr?.0, skinTemp: skin?.0, hrv: hrv?.0, respiration: resp?.0)
-
-        // PARALLEL Mahalanobis distance on the SAME illness-ward z-vector (RHR up, HRV negated, skin-temp
-        // up, respiration up). This NEVER gates the alert: the IllnessSignalEngine above remains the sole
-        // fire gate. We compute it here only so the Heads-Up card can show a "how strong" confidence band
-        // when the engine has already raised. nil where a reading is absent / not present (dropped from the
-        // distance). correlation: nil = identity, validated to agree ~100% with the z-sum detector.
-        func zIfPresent(_ r: (IllnessSignalEngine.SignalReading, Bool)?) -> Double? {
-            guard let reading = r?.0, reading.present else { return nil }
-            return reading.zIllnessward
-        }
-        let distanceFeatures = IllnessDistance.FeatureVector(
-            restingHR: zIfPresent(rhr),
-            rmssd: zIfPresent(hrv),       // hrv.zIllnessward is already the NEGATED HRV z
-            skinTemp: zIfPresent(skin),
-            respiration: zIfPresent(resp))
-        illnessDistance = IllnessDistance.evaluate(features: distanceFeatures, correlation: nil)
-
-        // baselineTrusted: require the HRV/RHR baselines to be trusted before the engine may raise.
-        let trusted = (rhr?.1 ?? false) || (hrv?.1 ?? false)
-        let context = IllnessSignalEngine.Context(
-            alcohol: alcohol, hardOrLateWorkout: hardOrLateWorkout,
-            alreadyUnwell: alreadyUnwell, baselineTrusted: trusted)
-
-        // Caller-rendered phrases for the signals that fire (the engine surfaces only the firing ones).
+        // The one illness reading both phones run (`IllnessSignalReading`): the illness-ward z-scores, the parallel
+        // distance, the trusted-baseline gate and, in the second half of a known cycle, the wearer's own rise taken
+        // off (Q70). Only the words of the fired signals are this phone's.
+        guard let prepared = IllnessSignalReading.prepare(days) else { return }
         var labels: [String: String] = [:]
-        if let r = latest.restingHr.map(Double.init), let b = mean(base.compactMap { $0.restingHr.map(Double.init) }), r > b {
-            let delta = Int((r - b).rounded())
-            labels["restingHR"] = String(localized: "RHR +\(delta)")
-        }
-        if let r = latest.avgHrv, let b = mean(base.compactMap { $0.avgHrv }), b > 0, r < b {
-            let percent = Int(((1 - r / b) * 100).rounded())
-            labels["hrv"] = String(localized: "HRV −\(percent)%")
-        }
-        if let r = latest.skinTempDevC, r > 0 {
-            // The value is STORED in °C but must be SHOWN in the reader's unit: this label welded "°C"
-            // into the translated string, so a Fahrenheit user got "+0.7 °C" from the banner while every
-            // other surface rendered the same night as "+1.3 Δ°F".
-            //
-            // #111/#622: skinTempDevC is BIMODAL — an imported night is an ABSOLUTE wrist °C, a live one
-            // a signed DEVIATION — so neither the conversion nor the unit chip may be assumed. Kind and
-            // chip come from SkinTempDisplay, the same authority the Today and Health tiles use. The
-            // NUMBER is formatted here rather than by SkinTempDisplay because these decimals go through
-            // AppLanguage.activeLocale: a German reader sees "0,7", which the package's plain
-            // String(format:) would flatten to "0.7".
+        if let delta = prepared.deltas.restingHRUp { labels["restingHR"] = String(localized: "RHR +\(delta)") }
+        if let percent = prepared.deltas.hrvDownPercent { labels["hrv"] = String(localized: "HRV −\(percent)%") }
+        if let r = prepared.deltas.skinTempUp {
+            // #111/#622: the value is STORED in °C but SHOWN in the reader's unit, through the one formatter the
+            // Today and Health tiles use, with the decimals of the app's language.
             let temperature = UnitFormatter.skinTempSignalPhrase(
                 r,
                 fahrenheit: displayTemperatureUnit == .fahrenheit,
                 locale: AppLanguage.activeLocale)
             labels["skinTemp"] = String(localized: "Skin temperature \(temperature)")
         }
-        if let r = latest.respRateBpm, let b = mean(base.compactMap { $0.respRateBpm }), r > b {
-            labels["respiration"] = String(localized: "Respiration up")
-        }
-
-        let result = IllnessSignalEngine.evaluate(inputs, context: context, firedLabels: labels)
-        illnessSignal = result
+        if prepared.deltas.respirationUp { labels["respiration"] = String(localized: "Respiration up") }
+        let context = IllnessSignalEngine.Context(
+            alcohol: alcohol, stress: stress, hardOrLateWorkout: hardOrLateWorkout, travelPhaseJump: travel,
+            alreadyUnwell: alreadyUnwell, baselineTrusted: prepared.baselineTrusted)
+        guard let output = IllnessSignalReading.evaluate(days, context: context, labels: labels,
+                                                         cycle: cycle) else { return }
+        setIfChanged(\.illnessDistance, output.distance)
+        setIfChanged(\.illnessCycleAdjusted, output.cycleAdjusted)
+        let result = output.result
+        setIfChanged(\.illnessSignal, result)
+        // Training Load plan, phase 2, Q22 rule 1: a raised signal turns the morning advice to rest.
+        TrainingGuidancePrefs.illnessRaised = result.level == .raised
         // The amber banner payload reflects the raised / already-unwell levels only (the calmer levels
         // surface in the Health hub's Heads-Up card, never as a scary banner).
         switch result.level {
         case .raised:
-            healthAlert = HealthAlert(message: result.message ?? .raised,
-                                      firedSignals: result.firedSignals)
+            setIfChanged(\.healthAlert, HealthAlert(message: result.message ?? .raised,
+                                                    firedSignals: result.firedSignals))
         case .alreadyUnwell:
-            healthAlert = HealthAlert(message: result.message ?? .alreadyUnwell,
-                                      firedSignals: result.firedSignals)
+            setIfChanged(\.healthAlert, HealthAlert(message: result.message ?? .alreadyUnwell,
+                                                    firedSignals: result.firedSignals))
         case .quiet, .mild, .suppressed:
-            healthAlert = nil
+            setIfChanged(\.healthAlert, nil)
         }
-        if healthAlert != nil, previous == nil {
-            // Notifications retain their established copy contract; Home renders the semantic result.
-            IllnessNotifier.post(result.copy)
-        }
+        // Every evaluation is reported, raised or clear: the notifier keeps the clear-to-raised edge in
+        // persisted state, so a cold start (healthAlert starts nil) can no longer fake a transition.
+        // Notifications retain their established copy contract; Home renders the semantic result.
+        IllnessNotifier.report(raised: healthAlert != nil,
+                               message: output.cycleAdjusted ? result.copy + " " + HeadsUpCard.probablyCycle : result.copy)
+        applyBodySignals(days, illnessRaised: healthAlert != nil, cycle: cycle)
+    }
+
+    /// The body signals the messages page tells on their own (messages page plan B2): a resting heart rate or a skin
+    /// temperature above the usual, one at a time, with one shared pause. Android asks the same rule through
+    /// `health.illness`.
+    private func applyBodySignals(_ days: [DailyMetric], illnessRaised: Bool,
+                                  cycle: IllnessSignalReading.CycleState?) {
+        let defaults = UserDefaults.standard
+        let now = Date()
+        let today = StoreReader.localDayKey(now)
+        guard let finding = BodySignalRule.evaluate(days, today: today, illnessRaised: illnessRaised,
+                                                    cycleSecondHalf: cycle?.inSecondHalf ?? false,
+                                                    lastRaisedDay: defaults.string(forKey: BodySignalRule.lastDayKey))
+        else { return }
+        let message = AppMessageText.message(for: finding, now: Int(now.timeIntervalSince1970))
+        guard let words = AppMessageText.words(message.kind, numbers: message.numbers) else { return }
+        defaults.set(today, forKey: BodySignalRule.lastDayKey)
+        AppMessageNotifier.withdraw(message.kind == .restingHRUp ? .skinTempUp : .restingHRUp)
+        AppMessageNotifier.raise(message.kind, words: words, numbers: message.numbers, id: message.id, now: now)
     }
 
     /// #593: once-a-day "optimal strain reached" nudge. Reads the resolved today-row (the same
@@ -2111,7 +3646,9 @@ final class AppModel: ObservableObject {
         StrainTargetNotifier.onDayUpdate(
             day: row.day,
             dayStrain21: row.strain.map { UnitFormatter.effortValue($0, scale: .whoop) },
-            target21: CoupledView.optimalStrainRange(recovery: row.recovery)?.lowerBound,
+            // Today's band as the morning advice capped it (Training Load plan, Q14), the one the ring shows.
+            target21: ((row.day == Repository.localDayKey(Date()) ? TrainingGuidanceAdviceStore.todayBand21() : nil)
+                ?? CoupledView.optimalStrainRange(recovery: row.recovery))?.lowerBound,
             enabled: behavior.strainTargetNudge)
     }
 
@@ -2131,7 +3668,7 @@ final class AppModel: ObservableObject {
 
     /// UserDefaults key for the cycle-awareness opt-in (default OFF , the most sensitive health category,
     /// manual-first). The Settings toggle + the card's opt-in CTA both write this single key.
-    static let cycleAwarenessKey = "noopCycleAwareness"
+    static let cycleAwarenessKey = CycleAwarenessPrefs.key
     var cycleAwarenessEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: Self.cycleAwarenessKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.cycleAwarenessKey) }
@@ -2208,43 +3745,27 @@ final class AppModel: ObservableObject {
     func refreshV5Signals() async {
         await computeCyclePhase()
         await computeCircadianPhase()
+        // The one sleep window the notifiers and quiet hours read (`SleepWindowProvider`), from the scored nights.
+        await SleepWindowProvider.refresh(repo: repo)
     }
 
     /// Cycle-phase awareness from the nightly skin-temperature shift (+ luteal RHR rise / HRV drop). Each
     /// night is z-scored against the personal baseline, then `CyclePhaseEngine.classify` reads the run.
     /// Gated behind the opt-in flag; clears the published result the moment it's turned off.
     private func computeCyclePhase() async {
-        guard cycleAwarenessEnabled else { cyclePhase = nil; cycleCurve = []; return }
-        let days = repo.days
-        guard let tempCfg = Baselines.metricCfg["skin_temp"],
-              let rhrCfg = Baselines.metricCfg["resting_hr"],
-              let hrvCfg = Baselines.metricCfg["hrv"] else { return }
-
-        // The nightly absolute skin-temp mean isn't in repo.days (only the °C DEVIATION is), so z-score
-        // the deviation against its own folded spread , a zero-centred personal baseline. RHR + HRV
-        // z-score their raw columns. Oldest→newest.
-        let sorted = days.sorted { $0.day < $1.day }
-        let skinState = Baselines.foldHistory(sorted.map { $0.skinTempDevC }, cfg: tempCfg)
-        let rhrState = Baselines.foldHistory(sorted.map { $0.restingHr.map(Double.init) }, cfg: rhrCfg)
-        let hrvState = Baselines.foldHistory(sorted.map { $0.avgHrv }, cfg: hrvCfg)
-
-        var nights: [CyclePhaseEngine.Night] = []
-        var curve: [Double] = []
-        for d in sorted {
-            let tempZ = d.skinTempDevC.map { skinState.usable ? Baselines.deviation($0, state: skinState).z : $0 / 0.3 }
-            let rhrZ = (rhrState.usable ? d.restingHr.map { Baselines.deviation(Double($0), state: rhrState).z } : nil)
-            let hrvZ = (hrvState.usable ? d.avgHrv.map { Baselines.deviation($0, state: hrvState).z } : nil)
-            nights.append(CyclePhaseEngine.Night(day: d.day, tempZ: tempZ, rhrZ: rhrZ, hrvZ: hrvZ))
-            if let fused = CyclePhaseEngine.fusedIndex(tempZ: tempZ, rhrZ: rhrZ, hrvZ: hrvZ) { curve.append(fused) }
+        // One gate (phase 3, Q59, Q60): tracking on, the audience rule, and no hormonal contraception, menopause or
+        // irregular cycle in the profile.
+        guard cycleAwarenessEnabled, CycleAwarenessPrefs.phaseApplies() else {
+            cyclePhase = nil; cycleCurve = []; cycleCurrent = nil; return
         }
-        // Optional user-entered cycle-day-1 anchors live under the isolated `noop-cycle` source.
-        // The pure engine cross-validates them against the temperature shift rather than trusting a
-        // mistimed log blindly.
-        let loggedPeriodStarts = await repo.periodStarts()
-        cyclePhase = CyclePhaseEngine.classify(nights,
-                                               baselineUsable: skinState.usable,
-                                               loggedPeriodStarts: loggedPeriodStarts)
-        cycleCurve = curve
+        // The nights, the logged starts and the day log go through the reading the Android core shares
+        // (`CycleCurrentPhase`), which also resolves the one phase every reader names.
+        guard let store = await repo.storeHandle() else { return }
+        let read = await CycleCurrentPhase.read(store: store, days: repo.days, today: Repository.localDayKey(Date()))
+        guard let output = read.output else { cycleCurrent = read.current; return }
+        cyclePhase = output.result
+        cycleCurve = output.curve
+        cycleCurrent = read.current
     }
 
     /// Body-clock phase estimate. Builds a coarse per-hour activity profile from the last ~14 days of
@@ -2254,7 +3775,12 @@ final class AppModel: ObservableObject {
         let now = Int(Date().timeIntervalSince1970)
         let from = now - 14 * 86_400
         let buckets = await repo.hrBuckets(from: from, to: now, bucketSeconds: 3_600)
-        guard buckets.count >= 24 else { circadianPhase = nil; return }
+        guard buckets.count >= 24 else {
+            emitCircadianTrace(CircadianTrace.rejectedLine(reason: .tooFewBuckets,
+                                                           detail: "buckets=\(buckets.count) need=24"))
+            circadianPhase = nil
+            return
+        }
         let tz = TimeZone.current.secondsFromGMT()
         // Pool HR by LOCAL hour-of-day → mean bpm per hour as the activity proxy (higher HR ≈ more active).
         var sums = [Double](repeating: 0, count: 24)
@@ -2269,11 +3795,64 @@ final class AppModel: ObservableObject {
         let bins: [CircadianEngine.ActivityBin] = (0..<24).compactMap { h in
             counts[h] > 0 ? CircadianEngine.ActivityBin(hour: Double(h), activity: sums[h] / Double(counts[h])) : nil
         }
-        guard bins.count >= 6 else { circadianPhase = nil; return }
+        emitCircadianTrace(CircadianTrace.inputLine(binCount: bins.count,
+                                                    daysObserved: daySet.count,
+                                                    hoursCovered: counts.filter { $0 > 0 }.count,
+                                                    minDaysForFit: CircadianEngine.minDaysForFit))
+        guard bins.count >= 6 else {
+            emitCircadianTrace(CircadianTrace.rejectedLine(reason: .tooFewBins,
+                                                           detail: "bins=\(bins.count) need=6"))
+            circadianPhase = nil
+            return
+        }
+        emitCircadianTrace(CircadianTrace.binsLine(bins))
         // Habitual wake from the most recent night's banked wake, falling back to a 07:00 default.
         let wakeHour = habitualWakeHour() ?? 7.0
-        circadianPhase = CircadianEngine.estimatePhase(
+        let estimate = CircadianEngine.estimatePhase(
             bins: bins, daysObserved: daySet.count, habitualWakeHour: wakeHour)
+        emitCircadianDerivation(bins: bins, daysObserved: daySet.count, wakeHour: wakeHour,
+                                estimate: estimate)
+        circadianPhase = estimate
+    }
+
+    /// Emit one Circadian & Body Clock test-mode line tagged `.circadian` iff the mode is on. Same shape
+    /// as `emitWorkoutsTrace`: the cheap `TestCentre.active` gate runs BEFORE the @autoclosure builds the
+    /// line, so an inactive mode costs one Bool read and constructs no string.
+    private func emitCircadianTrace(_ build: @autoclosure () -> String) {
+        guard TestCentre.active(.circadian) else { return }
+        live.append(log: build(), domain: .circadian)
+    }
+
+    /// The fit and its verdict, for the test mode only.
+    ///
+    /// This is the reason the mode exists: `estimatePhase` returns nil when the cosinor doesn't solve, and
+    /// returns an `unreadable` estimate when the run is too short OR the rhythm too flat — three different
+    /// outcomes that look identical on screen. Re-deriving the fit here (rather than plumbing it out of the
+    /// engine) keeps the production path byte-identical, and it only runs when the mode is on.
+    private func emitCircadianDerivation(bins: [CircadianEngine.ActivityBin],
+                                         daysObserved: Int,
+                                         wakeHour: Double,
+                                         estimate: CircadianEngine.PhaseEstimate?) {
+        guard TestCentre.active(.circadian) else { return }
+        guard let fit = CircadianEngine.cosinor(bins) else {
+            live.append(log: CircadianTrace.rejectedLine(reason: .noFit), domain: .circadian)
+            return
+        }
+        live.append(log: CircadianTrace.fitLine(fit,
+                                                minRelativeAmplitude: CircadianEngine.minRelativeAmplitude),
+                    domain: .circadian)
+        guard let estimate else {
+            live.append(log: CircadianTrace.rejectedLine(reason: .noFit), domain: .circadian)
+            return
+        }
+        live.append(log: CircadianTrace.phaseLine(estimate, habitualWakeHour: wakeHour), domain: .circadian)
+        if estimate.confidence == .unreadable {
+            var reasons: [CircadianTrace.Reason] = []
+            if daysObserved < CircadianEngine.minDaysForFit { reasons.append(.tooFewDays) }
+            let relative = fit.mesor != 0 ? fit.amplitude / abs(fit.mesor) : 0
+            if relative < CircadianEngine.minRelativeAmplitude { reasons.append(.flatRhythm) }
+            live.append(log: CircadianTrace.degradedLine(reasons: reasons), domain: .circadian)
+        }
     }
 
     /// A coarse habitual wake hour (local) from the most recent banked sleep session's end time, for the
@@ -2463,24 +4042,23 @@ final class AppModel: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 guard let store = await repo.storeHandle() else {
-                    finishImport(.whoop, summary: "Couldn't open the local store.", failed: true)
+                    failImport(.whoop, ImportFailure(problem: .storeUnavailable, technical: "store not open"))
                     return
                 }
                 let local = try await Self.materializeForImport(url)
                 defer { local.cleanup() }
                 emitImportFileMeta(kind: .whoopExport, url: local.url)
-                let summary = try await WhoopImporter.importExport(url: local.url, into: store,
-                                                                   deviceId: deviceId, trace: importTraceSink())
+                // Named here, while the staged copy still exists: `cleanup` runs before the outer catch.
+                let summary: ImportSummary
+                do {
+                    summary = try await WhoopImporter.importExport(url: local.url, into: store,
+                                                               deviceId: deviceId, trace: importTraceSink())
+                } catch { throw ImportFailure(error, file: local.url) }
                 try? await store.checkpointWAL()   // reclaim the WAL a bulk import grew (#590)
                 await repo.refresh()
-                let span: String
-                if let a = summary.earliest, let b = summary.latest {
-                    let f = DateFormatter(); f.dateFormat = "MMM yyyy"
-                    span = " · \(f.string(from: a))-\(f.string(from: b))"
-                } else { span = "" }
-                finishImport(.whoop, summary: "Imported \(summary.recordCount) records\(span)")
+                finishImport(.whoop, summary: ImportProblemText.done(summary))
             } catch {
-                finishImport(.whoop, summary: "Import failed: \(error)", failed: true)
+                failImport(.whoop, ImportFailure(error))
             }
         }
     }
@@ -2494,26 +4072,22 @@ final class AppModel: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 guard let store = await repo.storeHandle() else {
-                    finishImport(.xiaomi, summary: "Couldn't open the local store.", failed: true)
+                    failImport(.xiaomi, ImportFailure(problem: .storeUnavailable, technical: "store not open"))
                     return
                 }
                 let local = try await Self.materializeForImport(url)
                 defer { local.cleanup() }
                 emitImportFileMeta(kind: .xiaomiBand, url: local.url)
-                let summary = try await XiaomiImporter.importExport(url: local.url, into: store,
-                                                                    trace: importTraceSink())
+                // Named here, while the staged copy still exists: `cleanup` runs before the outer catch.
+                let summary: ImportSummary
+                do {
+                    summary = try await XiaomiImporter.importExport(url: local.url, into: store, trace: importTraceSink())
+                } catch { throw ImportFailure(error, file: local.url) }
                 try? await store.checkpointWAL()   // reclaim the WAL a bulk import grew (#590)
                 await repo.refresh()
-                let span: String
-                if let a = summary.earliest, let b = summary.latest {
-                    let f = DateFormatter(); f.dateFormat = "MMM yyyy"
-                    span = " · \(f.string(from: a))-\(f.string(from: b))"
-                } else { span = "" }
-                let days = summary.countsByCategory["days"] ?? 0
-                let sleeps = summary.countsByCategory["sleepSessions"] ?? 0
-                finishImport(.xiaomi, summary: "Imported \(days) days · \(sleeps) sleeps\(span)")
+                finishImport(.xiaomi, summary: ImportProblemText.done(summary))
             } catch {
-                finishImport(.xiaomi, summary: "Import failed: \(error)", failed: true)
+                failImport(.xiaomi, ImportFailure(error))
             }
         }
     }
@@ -2528,14 +4102,18 @@ final class AppModel: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 guard let store = await repo.storeHandle() else {
-                    finishImport(.appleHealth, summary: "Couldn't open the local store.", failed: true)
+                    failImport(.appleHealth, ImportFailure(problem: .storeUnavailable, technical: "store not open"))
                     return
                 }
                 let local = try await Self.materializeForImport(url)
                 defer { local.cleanup() }
                 emitImportFileMeta(kind: .appleHealth, url: local.url)
-                let summary = try await AppleHealthImport.importExport(url: local.url, into: store,
-                                                                       deviceId: appleDeviceId, trace: importTraceSink())
+                // Named here, while the staged copy still exists: `cleanup` runs before the outer catch.
+                let summary: ImportSummary
+                do {
+                    summary = try await AppleHealthImport.importExport(url: local.url, into: store,
+                                                                   deviceId: appleDeviceId, trace: importTraceSink())
+                } catch { throw ImportFailure(error, file: local.url) }
                 try? await store.checkpointWAL()   // reclaim the WAL a bulk import grew (#590)
                 await repo.refresh()
                 // #833/v7.7.2: an Apple Health import may write ONLY body-composition series (weight/body_fat/
@@ -2545,9 +4123,9 @@ final class AppModel: ObservableObject {
                 // the next visit re-reads the freshly imported data. (refresh() alone is insufficient here.)
                 repo.appleHealthCache = nil
                 repo.appleHealthLoadedSeq = -1
-                finishImport(.appleHealth, summary: "Imported \(summary.recordCount) records")
+                finishImport(.appleHealth, summary: ImportProblemText.done(summary))
             } catch {
-                finishImport(.appleHealth, summary: "Import failed: \(error)", failed: true)
+                failImport(.appleHealth, ImportFailure(error))
             }
         }
     }
@@ -2636,7 +4214,7 @@ final class AppModel: ObservableObject {
             pendingShortcutHealthImport = pending
         case .failure(let outcome):
             beginImport(.appleHealth)
-            Task { await finishShortcutHealthImport(outcome) }
+            Task { await finishShortcutHealthImport(outcome, linkRead: false) }
         }
     }
 
@@ -2650,15 +4228,15 @@ final class AppModel: ObservableObject {
         beginImport(.appleHealth)
         Task {
             guard let store = await repo.storeHandle() else {
-                finishImport(.appleHealth, summary: "Couldn't open the local store.", failed: true)
+                failImport(.appleHealth, ImportFailure(problem: .storeUnavailable, technical: "store not open"))
                 return
             }
             let outcome = await ShortcutHealthImport.ingest(prepared: pending, into: store)
-            await finishShortcutHealthImport(outcome)
+            await finishShortcutHealthImport(outcome, linkRead: true)
         }
     }
 
-    private func finishShortcutHealthImport(_ outcome: ShortcutHealthImport.Outcome) async {
+    private func finishShortcutHealthImport(_ outcome: ShortcutHealthImport.Outcome, linkRead: Bool) async {
         switch outcome {
         case .imported(let days, let workouts):
             await repo.refresh()
@@ -2668,12 +4246,13 @@ final class AppModel: ObservableObject {
             // next visit re-reads. (Same reasoning as the file-import path above.)
             repo.appleHealthCache = nil
             repo.appleHealthLoadedSeq = -1
-            let w = workouts > 0 ? " · \(workouts) workouts" : ""
-            finishImport(.appleHealth, summary: "Imported \(days) days\(w)")
+            finishImport(.appleHealth, summary: String(localized: "Entries imported: \(days + workouts)"))
         case .nothingToImport:
-            finishImport(.appleHealth, summary: "Nothing new to import.")
+            finishImport(.appleHealth, summary: String(localized: "Nothing new"))
         case .rejected(let reason):
-            finishImport(.appleHealth, summary: reason, failed: true)
+            // The link itself is judged before anything is stored; past that, the cause is not the Shortcut.
+            failImport(.appleHealth, ImportFailure(problem: linkRead ? .unknown : .wrongFile, technical: reason),
+                       as: .healthShortcut)
         }
     }
 
@@ -2691,6 +4270,23 @@ final class AppModel: ObservableObject {
             xiaomiImportSummary = nil
             xiaomiImportFailed = false
         }
+    }
+
+    /// A picker that could not hand the file over.
+    func failImport(_ kind: DataSourceImportKind, error: Error) { failImport(kind, ImportFailure(error)) }
+
+    /// Ends a failed import: plain words on the screen, the technical text in the log (no path, no file name).
+    func failImport(_ kind: DataSourceImportKind, _ failure: ImportFailure,
+                    as source: ImportProblemText.Source? = nil) {
+        let named: ImportProblemText.Source
+        switch kind {
+        case .whoop: named = .whoop
+        case .appleHealth: named = .appleHealth
+        case .xiaomi: named = .xiaomi
+        }
+        live.append(log: "[\(Self.logTimeFormatter.string(from: Date()))] Import \(named.rawValue) failed: "
+            + "\(failure.problem.rawValue) (\(failure.technical))")
+        finishImport(kind, summary: ImportProblemText.message(failure.problem, source ?? named), failed: true)
     }
 
     /// Stores the completed import summary (and typed failure flag) on the matching source card.

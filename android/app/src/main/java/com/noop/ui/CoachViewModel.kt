@@ -19,7 +19,14 @@ import com.noop.data.WhoopRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.noop.core.CoreCoach
+import com.noop.core.CoreCoach.ModelAction
+import kotlinx.coroutines.CancellationException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -43,7 +50,7 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     // The networked coach, over the local store. No key is held here; the engine reads it from
     // the encrypted store at call time.
     private val aiCoach = AiCoach(
-        WhoopRepository(WhoopDatabase.get(app.applicationContext)),
+        WhoopRepository.from(app.applicationContext),
         // #1304/#512: thread the active strap id (resolved lazily by NoopApplication) so the coach reasons
         // off the active strap's data — daysMerged/R-R/Lab markers union active ∪ canonical — instead of a
         // hardcoded "my-whoop" that misses a strap banked under "whoop-<uuid>".
@@ -64,6 +71,94 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     /** True while a request is in flight, the UI disables Send and shows a thinking state. */
     val sending: StateFlow<Boolean> = _sending.asStateFlow()
 
+    /** The coach's name from the shared coach (its default identity on Android), for the header and greeting. */
+    private val _coachName = MutableStateFlow("")
+    val coachName: StateFlow<String> = _coachName.asStateFlow()
+
+    /** The coach's whole identity (name, picture, tone), for the avatar and the identity editor. */
+    private val _identity = MutableStateFlow<CoreCoach.Identity?>(null)
+    val identity: StateFlow<CoreCoach.Identity?> = _identity.asStateFlow()
+
+    /** Reads the coach's identity once the core is up; the header shows "Coach" until then. */
+    fun loadCoachName() {
+        if (_identity.value != null) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.identity() }?.let { applyIdentity(it) }
+        }
+    }
+
+    /** Changes the identity in the shared coach, which also puts the name and tone into its prompt. */
+    fun updateIdentity(preset: String? = null, name: String? = null, voice: String? = null,
+                       avatarKind: String? = null, avatarValue: String? = null) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.setIdentity(preset, name, voice, avatarKind, avatarValue) }
+                ?.let { applyIdentity(it) }
+        }
+    }
+
+    /** The coaching and data-access settings of the shared coach. */
+    private val _coachSettings = MutableStateFlow<CoreCoach.CoachSettings?>(null)
+    val coachSettings: StateFlow<CoreCoach.CoachSettings?> = _coachSettings.asStateFlow()
+
+    fun loadCoachSettings() {
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.settings() }?.let(::showSettings) }
+    }
+
+    fun updateCoachSettings(change: org.json.JSONObject) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.updateSettings(change) }?.let(::showSettings)
+        }
+    }
+
+    /** The Android settings in the shared coach's terms, with the consent read fresh from its store. */
+    private fun coreSettings(appCtx: Context): CoreCoach.Settings {
+        val consentNow = AiKeyStore.readConsent(appCtx)
+        _consent.value = consentNow
+        val provider = _provider.value
+        return CoreCoach.Settings(
+            provider = provider, model = _model.value, key = AiKeyStore.read(appCtx, provider).orEmpty(),
+            consent = consentNow, customBaseUrl = _customBaseUrl.value,
+            customAuthHeader = _customAuthHeader.value, customConnected = _customConnected.value,
+        )
+    }
+
+    private val _connectionTest = MutableStateFlow<Pair<Boolean, String>?>(null)
+    /** The last "Test connection" result; an empty line while it runs. */
+    val connectionTest: StateFlow<Pair<Boolean, String>?> = _connectionTest.asStateFlow()
+
+    fun testConnection(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        _connectionTest.value = false to ""
+        viewModelScope.launch {
+            _connectionTest.value = withContext(Dispatchers.IO) {
+                CoreCoach.testConnection(appCtx, coreSettings(appCtx), com.noop.ui.forge.dismissedTrainingWorkouts(appCtx))
+            } ?: (false to getApplication<Application>().getString(R.string.coach_no_reply))
+        }
+    }
+
+    private fun showSettings(s: CoreCoach.CoachSettings) {
+        _coachSettings.value = s
+    }
+
+    /**
+     * "Enable AI Coach": Android's one master switch (`NoopPrefs.coachEnabled`, through the bar store so the brief
+     * and More follow). The shared coach receives it with its next `configure`, as `CoachFeaturePrefs`.
+     */
+    fun setCoachFeature(ctx: Context, on: Boolean) = BottomBarStyleStore.setCoachEnabled(ctx, on)
+
+    private val _info = MutableStateFlow<CoreCoach.Info?>(null)
+    /** The first-use note and "How Coach works", from the shared coach. */
+    val info: StateFlow<CoreCoach.Info?> = _info.asStateFlow()
+
+    fun loadInfo(acknowledge: Boolean = false) {
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.info(acknowledge) }?.let { _info.value = it } }
+    }
+
+    private fun applyIdentity(identity: CoreCoach.Identity) {
+        _identity.value = identity
+        _coachName.value = identity.name
+    }
+
     private val _error = MutableStateFlow<String?>(null)
     /** Non-null when the last send failed; the UI shows it in red. Cleared on the next send. */
     val error: StateFlow<String?> = _error.asStateFlow()
@@ -80,17 +175,10 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     /** The currently selected model id. Persisted per provider. May be a custom/live id. */
     val model: StateFlow<String> = _model.asStateFlow()
 
-    private val _availableModels = MutableStateFlow(seedModels(_provider.value, _model.value))
-    /**
-     * The models offered in the picker for the current provider: the provider's curated list,
-     * plus any live-fetched ids merged in, plus the currently-selected id if it's a custom one.
-     * Re-seeded whenever the provider changes; extended by [refreshModels].
-     */
-    val availableModels: StateFlow<List<String>> = _availableModels.asStateFlow()
-
-    private val _refreshingModels = MutableStateFlow(false)
-    /** True while a live model-list fetch is in flight; the UI disables the Refresh action. */
-    val refreshingModels: StateFlow<Boolean> = _refreshingModels.asStateFlow()
+    private val _catalogue = MutableStateFlow(CoreCoach.Catalogue())
+    val catalogue = _catalogue.asStateFlow()
+    private val modelRequests = ModelRequests(viewModelScope)
+    val refreshingModels = modelRequests.refreshing
 
     private val _consent = MutableStateFlow(AiKeyStore.readConsent(app.applicationContext))
     /** Explicit permission for the coach to read & send the user's data. Off by default. */
@@ -182,18 +270,30 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     /** True when an edited prompt differs from the default, gates the "Reset to default" control. */
     val hasCustomPrompt: StateFlow<Boolean> = _hasCustomPrompt.asStateFlow()
 
-    /** Persist the edited [prompt] (blank clears it back to default) and reflect it in the editor. */
-    fun setSystemPrompt(ctx: Context, prompt: String) {
-        NoopPrefs.setCoachSystemPrompt(ctx, prompt)
-        _systemPrompt.value = prompt
-        _hasCustomPrompt.value = prompt.isNotBlank() && prompt.trim() != AiCoach.DEFAULT_SYSTEM_PROMPT
+    /** Shows the shared coach's instructions in the editor: the ones that actually frame every reply. */
+    fun loadSystemPrompt() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.prompt() }?.let { (prompt, custom) ->
+                _systemPrompt.value = prompt; _hasCustomPrompt.value = custom
+            }
+        }
     }
 
-    /** Restore the built-in default prompt by clearing any override. */
-    fun resetSystemPrompt(ctx: Context) {
-        NoopPrefs.setCoachSystemPrompt(ctx, "")
-        _systemPrompt.value = AiCoach.DEFAULT_SYSTEM_PROMPT
-        _hasCustomPrompt.value = false
+    /** Persist the edited [prompt] in the shared coach (blank restores its default) and reflect it in the editor. */
+    fun setSystemPrompt(@Suppress("UNUSED_PARAMETER") ctx: Context, prompt: String) {
+        _systemPrompt.value = prompt
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.prompt(set = prompt) }?.let { (_, custom) -> _hasCustomPrompt.value = custom }
+        }
+    }
+
+    /** Restore the shared coach's default instructions. */
+    fun resetSystemPrompt(@Suppress("UNUSED_PARAMETER") ctx: Context) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.prompt(set = "") }?.let { (prompt, custom) ->
+                _systemPrompt.value = prompt; _hasCustomPrompt.value = custom
+            }
+        }
     }
 
     // Bumped whenever the stored key changes so the UI recomposes its setup/chat gate.
@@ -204,7 +304,61 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     // MARK: - Key gate
 
     /** True when a non-blank API key is stored. The UI shows the chat only when this is true. */
-    fun hasKey(ctx: Context): Boolean = AiKeyStore.hasKey(ctx)
+    fun hasKey(ctx: Context): Boolean =
+        if (_provider.value == AiProvider.CHATGPT) AiKeyStore.readChatGpt(ctx) != null else AiKeyStore.hasKey(ctx)
+
+    // MARK: - Sign in with ChatGPT
+
+    private val _chatGptSigningIn = MutableStateFlow(false)
+    /** True while the browser sign-in is open. */
+    val chatGptSigningIn: StateFlow<Boolean> = _chatGptSigningIn.asStateFlow()
+
+    /** "Signed in as …": the account the stored sign-in belongs to, or null when there is none. */
+    fun chatGptAccount(ctx: Context): String? = AiKeyStore.readChatGpt(ctx)?.let { CoreCoach.chatGptAccount(it) }
+
+    /** Signs in through the browser; on success the coach runs on the plan with the plan's own model list. */
+    fun signInWithChatGpt(ctx: Context) {
+        if (_chatGptSigningIn.value) return
+        val appCtx = ctx.applicationContext
+        _error.value = null
+        _chatGptSigningIn.value = true
+        viewModelScope.launch {
+            try {
+                when (val result = com.noop.ai.ChatGPTLogin.signIn(appCtx)) {
+                    is com.noop.ai.ChatGPTLogin.Result.SignedIn -> {
+                        // The core saved the sign-in; ChatGptCredentialSync has already copied it to AiKeyStore.
+                        selectProvider(appCtx, AiProvider.CHATGPT)
+                        _keyVersion.value += 1
+                        updateModels(ModelAction.SIGNED_IN)
+                    }
+                    is com.noop.ai.ChatGPTLogin.Result.Failed ->
+                        _error.value = result.message.ifBlank { getApplication<Application>().getString(R.string.chatgpt_sign_in_failed) }
+                    com.noop.ai.ChatGPTLogin.Result.Cancelled -> Unit
+                }
+            } finally {
+                _chatGptSigningIn.value = false
+            }
+        }
+    }
+
+    fun cancelChatGptSignIn() = com.noop.ai.ChatGPTLogin.cancel()
+
+    /** Revokes the sign-in at OpenAI and forgets it on both sides. The conversations stay. */
+    fun signOutOfChatGpt(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                // The core only holds the sign-in once it was handed in, so hand it in before revoking it.
+                CoreCoach.configure(appCtx, coreSettings(appCtx), com.noop.ui.forge.dismissedTrainingWorkouts(appCtx))
+                CoreCoach.chatGptSignOut()
+            }
+            AiKeyStore.saveChatGpt(appCtx, "")
+            if (_provider.value == AiProvider.CHATGPT) updateModels(ModelAction.RESET)
+            _messages.value = emptyList()
+            conversationDay = null
+            _keyVersion.value += 1
+        }
+    }
 
     /**
      * True once the coach can actually send: a stored key for the cloud providers, or, for the
@@ -215,10 +369,7 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
 
     // MARK: - Selection mutators
 
-    /**
-     * Choose a provider; resets the model to that provider's stored/default model, re-seeds
-     * the available-models list for the new provider, and persists.
-     */
+    /** Restore the new provider’s selection and invalidate any response still in flight. */
     fun selectProvider(ctx: Context, p: AiProvider) {
         if (p == _provider.value) return
         // The message names a provider ("Your OpenAI API key was rejected"), so it cannot survive
@@ -230,113 +381,41 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
         AiKeyStore.saveProvider(ctx, p)
         val resolved = AiKeyStore.readModel(ctx, p)
         _model.value = resolved
-        AiKeyStore.saveModel(ctx, p, resolved)
-        // Reset the picker to the new provider's catalogue (plus the resolved id if custom).
-        _availableModels.value = seedModels(p, resolved)
+        modelRequests.invalidate()
+        _catalogue.value = CoreCoach.Catalogue()
     }
 
-    /**
-     * Choose a model id and persist it for the current provider. Any non-blank id is accepted
-     * (curated, live-fetched, or a custom id typed by the user); a brand-new custom id is also
-     * merged into [availableModels] so it shows in the picker.
-     */
-    fun selectModel(ctx: Context, m: String) {
-        val id = m.trim()
-        if (id.isEmpty()) return
-        _model.value = id
-        AiKeyStore.saveModel(ctx, _provider.value, id)
-        if (!_availableModels.value.contains(id)) {
-            _availableModels.value = _availableModels.value + id
-        }
-    }
+    fun selectModel(id: String) = updateModels(ModelAction.SELECT, selection = id.trim())
+    fun dismissNewModels() = updateModels(ModelAction.DISMISS)
+    fun setDaily(enabled: Boolean) = updateModels(ModelAction.DAILY, enabled)
+    fun setFollow(enabled: Boolean) = updateModels(ModelAction.FOLLOW, enabled)
+    fun refreshModels() = updateModels(ModelAction.REFRESH)
+    fun checkModels() = updateModels(ModelAction.CHECK)
 
-    /**
-     * Best-effort: fetch the current provider's live model list using the saved key and merge
-     * the returned ids into [availableModels] (curated ids first, then any new live ids). Never
-     * throws and never changes the current selection; a failure simply leaves the list as-is.
-     */
-    fun refreshModels(ctx: Context, silent: Boolean = false) {
-        if (_refreshingModels.value) return
-        val appCtx = ctx.applicationContext
-        val p = _provider.value
-        val url = _customBaseUrl.value
-        // Clear before trying, not only on success. The setup card renders this now, so without it a
-        // stale message from the previous attempt would sit under a refresh that has just succeeded.
-        //
-        // [silent] leaves the error surface entirely alone, in both directions. An automatic refresh
-        // must not wipe a message the user is still reading, and must not raise one they never asked
-        // for: they opened a settings screen, they did not ask this provider anything. Matches the
-        // save/restore the Swift twin does around `refreshModels()`.
-        if (!silent) {
-            _error.value = null
-            _keyRejected.value = false
-        }
-        _refreshingModels.value = true
-        viewModelScope.launch {
+    private fun updateModels(action: ModelAction, value: Boolean = false, selection: String = _model.value) {
+        val ctx = getApplication<Application>()
+        val settings = coreSettings(ctx).copy(model = selection)
+        modelRequests.launch(action, value) {
             try {
-                val live = aiCoach.fetchModels(appCtx, p, url, _customAuthHeader.value)
-                if (p == _provider.value) {
-                    val merged = (_availableModels.value + live).distinct()
-                    _availableModels.value = merged
-                    // For Custom there's no curated/default model, adopt the first the server lists.
-                    if (p == AiProvider.CUSTOM && _model.value.isBlank() && merged.isNotEmpty()) {
-                        selectModel(appCtx, merged.first())
-                    }
-                    // Stamp only on a pull that actually returned something, so a provider that is
-                    // down does not buy itself a week of silence from [refreshModelsIfStale]. An empty
-                    // list is a failed pull in substance even though the call returned: a 200 with no
-                    // models is what a misconfigured proxy or a changed API looks like, and stamping it
-                    // would freeze the catalogue for a week with nothing to show for it. The Swift twin
-                    // reaches the same point through its `guard !ids.isEmpty`.
-                    if (live.isNotEmpty()) {
-                        NoopPrefs.setCoachModelsRefreshedAt(appCtx, p.name, System.currentTimeMillis())
-                    }
+                val state = withContext(Dispatchers.IO) { CoreCoach.models(settings, action, value) }
+                if (settings.provider != _provider.value) return@launch
+                if (state != null) _catalogue.value = state
+                val selected = state?.selected ?: selection.takeIf {
+                    action == ModelAction.SELECT && !settings.provider.requiresCore && it.isNotBlank()
                 }
+                if (selected != null && selected != _model.value) {
+                    _model.value = selected
+                    AiKeyStore.saveModel(ctx, settings.provider, selected)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // Best-effort about the LIST: whatever we already have stays. But a key the provider
-                // turned away is not a list problem, and swallowing it left Refresh looking like it
-                // simply did nothing. Refresh is one of the two places a wrong key shows itself, so it
-                // now says so and opens the field to fix it. Every other failure stays quiet, which is
-                // what "best-effort" was protecting. Mirrors the typed catch in Swift refreshModels.
-                if (!silent && e is AiKeyRejectedException) {
+                if (action == ModelAction.REFRESH || action == ModelAction.SIGNED_IN) {
                     _error.value = e.message
-                    _keyRejected.value = true
+                    _keyRejected.value = e is AiKeyRejectedException
                 }
-            } finally {
-                _refreshingModels.value = false
             }
         }
-    }
-
-    /**
-     * Pull the live catalogue at most once every [MODEL_REFRESH_INTERVAL_MS], so the picker offers what
-     * the provider sells today without this app shipping a build for every model release (#2255 had to
-     * hand-edit two lists to add one generation).
-     *
-     * Quiet about FAILURE: `silent` leaves the error surface untouched in both directions, so this
-     * neither wipes a message the user is reading nor raises one they never asked for. A failure leaves
-     * the built-in list in place, which is what they would have seen anyway, and the explicit Refresh
-     * control still reports properly for anyone who wants to know whether it worked.
-     *
-     * The refresh indicator DOES run while this is in flight: `_refreshingModels` is the re-entrancy
-     * guard as well as the spinner, so suppressing it would let a manual tap race this one for the
-     * model list. A briefly spinning control on a screen the user just opened is honest about what the
-     * app is doing; a banner about a provider they did not address is not.
-     *
-     * Requires a stored key, so it cannot fire during first-run setup where there is nothing to
-     * authenticate with. Custom is excluded: [connectCustom] already pulls its list on connect, and its
-     * server is the user's own machine rather than a vendor catalogue.
-     *
-     * Only the LIST moves. The selected model is never changed underneath the user: a new generation
-     * appears in the picker, it does not silently become what answers their questions.
-     */
-    fun refreshModelsIfStale(ctx: Context) {
-        val appCtx = ctx.applicationContext
-        val p = _provider.value
-        if (p == AiProvider.CUSTOM || !hasKey(appCtx)) return
-        val last = NoopPrefs.coachModelsRefreshedAt(appCtx, p.name)
-        if (!isCatalogueStale(last, System.currentTimeMillis())) return
-        refreshModels(appCtx, silent = true)
     }
 
     /**
@@ -349,7 +428,7 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
         _customConnected.value = true
         AiKeyStore.saveCustomConnected(appCtx, true)
         _error.value = null
-        refreshModels(appCtx)
+        refreshModels()
     }
 
     // MARK: - Key management
@@ -381,16 +460,15 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
         _keyRejected.value = false
         _keyVersion.value += 1
-        // #288: do NOT auto-fetch the provider's model list on key-save. For a cloud provider that GET hits
-        // the provider the MOMENT a key is saved (leaking IP + request timing + key-validity) — before the
-        // user has sent anything, in an app that is zero-network by default. The picker shows the curated
-        // shipped models (seedModels); the LIVE list is pulled only when the user taps Refresh (an explicit
-        // action that is its own consent) or sends. Local Custom servers still refresh on Connect.
+        // Saving a key never contacts the provider (#288). A new credential starts with daily checks and following
+        // the model's own line on (owner decision 2026-12-21); the first check runs when the Coach settings open.
+        updateModels(ModelAction.RESET, true)
     }
 
     /** Clear the stored key and reset the transcript back to the setup screen. */
     fun clearKey(ctx: Context) {
         AiKeyStore.clear(ctx)
+        updateModels(ModelAction.RESET)
         _messages.value = emptyList()
         // The day belongs to the transcript, so it goes with it. Harmless if left (a stale day only ever
         // clears an already-empty list) but it would be a field claiming something untrue.
@@ -405,7 +483,10 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
      * the setup screen. The Custom base URL is kept so reconnecting pre-fills it.
      */
     fun disconnect(ctx: Context) {
+        // A ChatGPT sign-in has no key to drop: disconnecting it is signing out.
+        if (_provider.value == AiProvider.CHATGPT) { signOutOfChatGpt(ctx); return }
         AiKeyStore.clear(ctx)
+        updateModels(ModelAction.RESET)
         _customConnected.value = false
         AiKeyStore.saveCustomConnected(ctx, false)
         _messages.value = emptyList()
@@ -463,67 +544,29 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
 
         val appCtx = ctx.applicationContext
         _error.value = null
-        appendMessage(ChatMsg(role = "user", text = question))
+        _keyRejected.value = false
         _sending.value = true
 
-        // K1: append a placeholder assistant message, then mutate its text as chunks arrive.
-        val placeholderId = java.util.UUID.randomUUID().toString()
-        appendMessage(ChatMsg(id = placeholderId, role = "assistant", text = ""))
-        var accumulated = ""
-
+        // The reply comes from the shared coach in the Swift core (`CoreCoach`, Apple's `AICoachEngine`): its
+        // tools read the wearer's data on demand, and it keeps its own transcript, which this screen mirrors.
         viewModelScope.launch {
             try {
-                // Re-read the stored grant rather than trusting the copy this instance was built
-                // with. Consent is editable from CoachSettingsScreen, and the system prompt already
-                // works this way (`resolveSystemPrompt` is read fresh per send); a revoked grant
-                // must not be able to survive in memory on the one call that egresses data.
-                val consentNow = AiKeyStore.readConsent(appCtx)
-                _consent.value = consentNow
-                aiCoach.chatStream(
-                    ctx = appCtx,
-                    history = _messages.value.dropLast(1), // exclude the placeholder
-                    provider = _provider.value,
-                    model = _model.value,
-                    consent = consentNow,
-                    customBaseUrl = _customBaseUrl.value,
-                    customAuthHeader = _customAuthHeader.value,
-                    includeSignals = consentNow && NoopPrefs.coachSignals(appCtx),
-                ) { delta ->
-                    accumulated += delta
-                    // Replace the placeholder's text with the accumulated stream so far.
-                    _messages.value = _messages.value.map { msg ->
-                        if (msg.id == placeholderId) ChatMsg(id = placeholderId, role = "assistant", text = accumulated)
-                        else msg
-                    }
+                // Re-read the stored grant rather than trusting the copy this instance was built with: a
+                // revoked grant must not survive in memory on the one call that egresses data.
+                val settings = coreSettings(appCtx)
+                val dismissed = com.noop.ui.forge.dismissedTrainingWorkouts(appCtx)
+                val started = withContext(Dispatchers.IO) {
+                    CoreCoach.configure(appCtx, settings, dismissed) && CoreCoach.send(question)
                 }
-                // Finalize: trim whitespace. If the stream produced nothing, show "(no reply)".
-                val clean = accumulated.trim()
-                _messages.value = _messages.value.map { msg ->
-                    if (msg.id == placeholderId) {
-                        ChatMsg(id = placeholderId, role = "assistant",
-                                text = if (clean.isEmpty()) getApplication<Application>().getString(R.string.coach_no_reply) else clean)
-                    } else msg
+                if (!started) {
+                    _error.value = getApplication<Application>().getString(R.string.coach_no_reply)
+                    return@launch
                 }
+                followReply()
             } catch (e: Exception) {
-                val partial = accumulated.trim()
-                if (partial.isNotEmpty()) {
-                    _messages.value = _messages.value.map { msg ->
-                        if (msg.id == placeholderId) {
-                            ChatMsg(id = placeholderId, role = "assistant",
-                                    text = getApplication<Application>().getString(R.string.coach_stream_interrupted, partial))
-                        } else msg
-                    }
-                } else {
-                    // No text received at all — remove the empty placeholder.
-                    _messages.value = _messages.value.filterNot { it.id == placeholderId }
-                }
                 _error.value = e.message ?: "Something went wrong. Please try again."
-                // Typed, never text-matched: the message is localized and the type is not.
-                _keyRejected.value = e is AiKeyRejectedException
             } finally {
                 _sending.value = false
-                // K2: persist once the turn is fully settled (success, mid-stream error, or empty-
-                // stream removal) — not per streamed chunk, so a long reply doesn't hammer the store.
                 persistMessages()
             }
         }
@@ -600,10 +643,225 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
      *  persisted table. */
     fun clearConversation() {
         _messages.value = emptyList()
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.newConversation() } }
         // Goes with the transcript, as in [clearKey] and [disconnect]: a field claiming the empty
         // transcript belongs to some past day would not be true.
         conversationDay = null
         viewModelScope.launch { runCatching { coachDao.clearCoachMessages() } }
+    }
+
+    /** How the last failure can be answered (`AICoachError.Recovery`): "reauthenticate", "retry" or "none". */
+    private val _recovery = MutableStateFlow<Pair<String, Int?>?>(null)
+    val recovery: StateFlow<Pair<String, Int?>?> = _recovery.asStateFlow()
+    private val _canDeepen = MutableStateFlow(false)
+    val canDeepen: StateFlow<Boolean> = _canDeepen.asStateFlow()
+    private val _chrome = MutableStateFlow(CoreCoach.Chrome())
+    val chrome: StateFlow<CoreCoach.Chrome> = _chrome.asStateFlow()
+
+    /** A memory receipt's control (`confirm`, `update`, `remove`) on the fact [id], then the chat again. */
+    fun receipt(op: String, id: String, text: String? = null) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { CoreCoach.memory(op, id = id, text = text) }
+            withContext(Dispatchers.IO) { CoreCoach.state() }?.let(::apply)
+        }
+    }
+
+    /** The chat is on screen: what the coach said on its own counts as seen, so the floating button's dot clears. */
+    fun markSeen() {
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.seen() } }
+    }
+
+    /** Re-reads the chat's surroundings (the plan dot after the plan book, consent after settings). */
+    fun refreshChrome() {
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.state() }?.let(::apply) }
+    }
+
+    private fun apply(state: CoreCoach.State) {
+        _messages.value = state.messages.takeLast(MAX_STORED_MESSAGES)
+        _canDeepen.value = state.canDeepen
+        _chrome.value = state.chrome
+        _recovery.value = state.recovery?.let { it to state.retryAfter }
+    }
+
+    /**
+     * Mirrors the shared coach's transcript while a reply streams, then its error if it ended in one. iOS draws
+     * every delta the moment it arrives; a poll brings several words at once, so the words that came since the
+     * last poll are laid down one by one across the poll interval instead of landing as a block.
+     */
+    private suspend fun followReply() {
+        var streamingId: String? = null
+        var shown = 0
+        while (true) {
+            val state = withContext(Dispatchers.IO) { CoreCoach.state() } ?: break
+            val last = state.messages.lastOrNull()
+            var paced = false
+            if (state.sending && last != null && last.role == "assistant") {
+                if (last.id != streamingId) { streamingId = last.id; shown = 0 }
+                val ends = wordEnds(last.text, shown)
+                if (ends.size > 1) {
+                    val step = STREAM_POLL_MS / ends.size
+                    for (end in ends.dropLast(1)) {
+                        apply(state.copy(messages = state.messages.dropLast(1) + last.copy(text = last.text.substring(0, end))))
+                        delay(step)
+                    }
+                    paced = true
+                }
+                shown = last.text.length
+            }
+            apply(state)
+            // A waiting question or a voice message still being transcribed keeps the chat following.
+            if (!state.sending && !state.chrome.transcribing && state.chrome.queued.isEmpty()) {
+                _error.value = state.error
+                break
+            }
+            delay(if (paced) STREAM_POLL_MS / 4 else STREAM_POLL_MS)
+        }
+    }
+
+    /**
+     * On opening the chat (iOS `CoachView`): the shared coach's morning brief, proactive nudge, goal look-back or
+     * weekly review, at most one, each behind its own lock. The chat follows a turn that starts as it does a reply.
+     */
+    fun runOpeningTurns(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        if (_sending.value || !NoopPrefs.coachEnabled(appCtx)) return
+        viewModelScope.launch {
+            val ready = withContext(Dispatchers.IO) {
+                CoreCoach.configure(appCtx, coreSettings(appCtx), com.noop.ui.forge.dismissedTrainingWorkouts(appCtx))
+            }
+            if (!ready) return@launch
+            val turn = async(Dispatchers.IO) { CoreCoach.openingTurns() }
+            while (turn.isActive) {
+                delay(STREAM_POLL_MS)
+                if (withContext(Dispatchers.IO) { CoreCoach.state() }?.sending == true) followReply()
+            }
+            if (turn.await()) withContext(Dispatchers.IO) { CoreCoach.state() }?.let(::apply)
+        }
+    }
+
+    /** "Ask coach" on a metric: the shared coach reads the card, and the chat follows the read as it does a reply. */
+    fun askAboutCard(ctx: Context, title: String, summary: String, questions: List<String>? = null) {
+        if (_sending.value) return
+        val appCtx = ctx.applicationContext
+        _error.value = null
+        _sending.value = true
+        viewModelScope.launch {
+            try {
+                val started = withContext(Dispatchers.IO) {
+                    CoreCoach.configure(appCtx, coreSettings(appCtx), com.noop.ui.forge.dismissedTrainingWorkouts(appCtx)) &&
+                        CoreCoach.card(title, summary, questions)
+                }
+                if (started) { delay(STREAM_POLL_MS); followReply() }
+            } finally {
+                _sending.value = false
+            }
+        }
+    }
+
+    /** Regenerate, or with [deeper] look at the last answer again with the deep-analysis model. */
+    fun regenerate(deeper: Boolean = false) {
+        if (_sending.value) return
+        _error.value = null
+        _sending.value = true
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { if (deeper) CoreCoach.deeper() else CoreCoach.regenerate() }
+                followReply()
+            } finally {
+                _sending.value = false
+                persistMessages()
+            }
+        }
+    }
+
+    /** "Edit and ask again": hands the last question back for the composer and removes its exchange. */
+    fun reclaimLastQuestion(onQuestion: (String) -> Unit) {
+        if (_sending.value) return
+        viewModelScope.launch {
+            val (question, state) = withContext(Dispatchers.IO) { CoreCoach.reclaim() }
+            state?.let(::apply)
+            question?.let(onQuestion)
+        }
+    }
+
+    // MARK: - The chat overhaul (COACH_CHAT_PLAN.md, part B)
+
+    private fun coreOp(op: () -> CoreCoach.State?) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { op() }?.let(::apply)
+            persistMessages()
+        }
+    }
+
+    fun rate(id: String, value: Int?) = coreOp { CoreCoach.rate(id, value) }
+    fun actOnReceipt(messageId: String, receiptId: String) = coreOp { CoreCoach.actOnReceipt(messageId, receiptId) }
+    fun showVersion(id: String, index: Int) = coreOp { CoreCoach.showVersion(id, index) }
+    fun setTopic(topic: String?) = coreOp { CoreCoach.setTopic(topic) }
+    fun setChatVerbosity(verbosity: String?) = coreOp { CoreCoach.setChatVerbosity(verbosity) }
+    fun removeQueued(index: Int) = coreOp { CoreCoach.removeQueued(index) }
+    fun newPrivateChat() { if (!_sending.value) coreOp { CoreCoach.newPrivate() } }
+
+    /** A question typed while a reply arrives waits in the core and goes out once that reply is done. */
+    fun enqueue(text: String) = coreOp { CoreCoach.enqueue(text) }
+
+    /** Edits any question: the last one in place, an older one in a new chat that keeps everything before it. */
+    fun editQuestion(id: String, onQuestion: (String) -> Unit) {
+        if (_sending.value) return
+        viewModelScope.launch {
+            val (question, state) = withContext(Dispatchers.IO) { CoreCoach.editQuestion(id) }
+            state?.let(::apply)
+            question?.let(onQuestion)
+        }
+    }
+
+    /** The open chat as Markdown for sharing, or every saved chat with [all]. */
+    suspend fun exportChat(all: Boolean = false): String = withContext(Dispatchers.IO) { CoreCoach.exportChat(all) }
+
+    /** Sends a photo or a voice message through the core, then follows the reply as a typed question's. */
+    private fun sendThroughCore(ctx: Context, start: () -> Boolean) {
+        if (_sending.value || !NoopPrefs.coachEnabled(ctx.applicationContext)) return
+        val appCtx = ctx.applicationContext
+        _error.value = null
+        _sending.value = true
+        viewModelScope.launch {
+            try {
+                val started = withContext(Dispatchers.IO) {
+                    CoreCoach.configure(appCtx, coreSettings(appCtx), com.noop.ui.forge.dismissedTrainingWorkouts(appCtx)) &&
+                        start()
+                }
+                if (!started) {
+                    _error.value = getApplication<Application>().getString(R.string.coach_no_reply)
+                    return@launch
+                }
+                delay(STREAM_POLL_MS)
+                followReply()
+            } finally {
+                _sending.value = false
+                persistMessages()
+            }
+        }
+    }
+
+    fun sendPhoto(ctx: Context, jpeg: ByteArray, question: String) = sendThroughCore(ctx) {
+        CoreCoach.sendChatPhoto(android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP), question)
+    }
+
+    fun sendVoice(ctx: Context, wav: ByteArray, transcript: String) = sendThroughCore(ctx) {
+        CoreCoach.sendVoice(android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP), transcript)
+    }
+
+    /** Shows the shared coach's active conversation, after the history switched or deleted one. */
+    fun showCoreConversation() {
+        viewModelScope.launch {
+            val state = withContext(Dispatchers.IO) { CoreCoach.state() } ?: return@launch
+            apply(state)
+            _error.value = null
+        }
+    }
+
+    /** Stops the reply mid-stream, keeping what already arrived (the shared coach's `stop`). */
+    fun stopReply() {
+        viewModelScope.launch { withContext(Dispatchers.IO) { CoreCoach.stop() } }
     }
 
     /** Dismiss the current error (e.g. when the user edits the input again). */
@@ -623,7 +881,7 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
         val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
         viewModelScope.launch {
             runCatching {
-                WhoopRepository(WhoopDatabase.get(app.applicationContext)).upsertJournal(
+                WhoopRepository.from(app.applicationContext).upsertJournal(
                     listOf(
                         JournalEntry(
                             deviceId = (app as NoopApplication).activeDeviceId,
@@ -713,9 +971,19 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
     fun consumeScheduledBriefIfAny(ctx: Context) {
         if (_messages.value.isNotEmpty()) return
         val text = CoachBriefSettings.from(ctx.applicationContext).consumeStoredBrief() ?: return
-        appendMessage(ChatMsg(role = "assistant", text = getApplication<Application>().getString(R.string.coach_today_brief_format, text)))
-        conversationDay = LocalDate.now().toEpochDay()
-        persistMessages()
+        viewModelScope.launch {
+            // A brief the shared coach wrote is already in its chat, marked as the coach getting in touch: show
+            // that chat rather than a second copy.
+            val state = withContext(Dispatchers.IO) { CoreCoach.state() }
+            val today = LocalDate.now().toEpochDay()
+            if (state != null && state.messages.any { it.gotInTouch != null && it.date > 0 && localEpochDay(it.date.toLong()) == today }) {
+                apply(state)
+                return@launch
+            }
+            appendMessage(ChatMsg(role = "assistant", text = getApplication<Application>().getString(R.string.coach_today_brief_format, text)))
+            conversationDay = LocalDate.now().toEpochDay()
+            persistMessages()
+        }
     }
 
     companion object {
@@ -728,25 +996,22 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
          * what's sent. (parity with Swift `maxStoredMessages`)
          */
         private const val MAX_STORED_MESSAGES = 40
+        /** How often the transcript is read back from the shared coach while a reply streams. */
+        private const val STREAM_POLL_MS = 120L
 
-        /** How long a pulled model catalogue is trusted before [refreshModelsIfStale] pulls again. */
-        internal const val MODEL_REFRESH_INTERVAL_MS = 7L * 24 * 60 * 60 * 1000
-
-        /**
-         * Whether a catalogue last pulled at [lastMillis] is due another pull at [nowMillis].
-         *
-         * Pure, and deliberately a companion function rather than logic buried in
-         * [refreshModelsIfStale]: CoachViewModel needs an Application, so nothing that lives on the
-         * instance can be pinned by a JVM test. [isStaleConversation] is split out for the same reason
-         * and tested the same way.
-         *
-         * A never-pulled catalogue (0) is stale, so the first visit fetches. A clock that has moved
-         * BACKWARDS yields a negative age and is treated as fresh, which keeps the cached list rather
-         * than refetching on every visit until the clock catches up. That matches the direction
-         * [isStaleConversation] chose for the same situation.
-         */
-        internal fun isCatalogueStale(lastMillis: Long, nowMillis: Long): Boolean =
-            nowMillis - lastMillis >= MODEL_REFRESH_INTERVAL_MS
+        /** Where each word after [from] ends in [text] (after its trailing spaces), the last one being the text's end. */
+        internal fun wordEnds(text: String, from: Int): List<Int> {
+            if (from >= text.length) return emptyList()
+            val ends = mutableListOf<Int>()
+            var i = from
+            while (i < text.length) {
+                while (i < text.length && text[i].isWhitespace()) i++
+                while (i < text.length && !text[i].isWhitespace()) i++
+                while (i < text.length && text[i].isWhitespace()) i++
+                ends += i
+            }
+            return ends
+        }
 
         /**
          * The LOCAL epoch day an epoch-SECONDS instant falls on: the same value
@@ -773,14 +1038,5 @@ class CoachViewModel(app: Application) : AndroidViewModel(app) {
         internal fun isStaleConversation(lastEpochDay: Long?, todayEpochDay: Long): Boolean =
             lastEpochDay != null && todayEpochDay > lastEpochDay
 
-        /**
-         * Initial model list for [provider]: its curated ids, plus [selected] appended if it's a
-         * custom id not already in that list (so a previously-saved custom model still shows).
-         */
-        private fun seedModels(provider: AiProvider, selected: String): List<String> = when {
-            selected.isBlank() -> provider.models          // Custom has no default, start empty
-            provider.models.contains(selected) -> provider.models
-            else -> provider.models + selected
-        }
     }
 }

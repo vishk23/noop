@@ -324,6 +324,8 @@ data class FrameCheck(
 )
 
 object Framing {
+    /** The GET_HELLO revision whose reply carries the strap's lock state (Swift `HelloLockState.revision`). */
+    const val HELLO_LOCK_REVISION: Byte = 3
 
     // MARK: - validation
 
@@ -626,8 +628,9 @@ object Framing {
      * EVENT (type 48) for WHOOP 5.0/MG — the 4.0 layout + 4: event@10 (u8, EventNumber),
      * event_timestamp@12 (u32), opaque payload bytes @16..size-4 (kept as hex for protocol research —
      * real captures show uncatalogued events, e.g. 0x1D(29) with a 16-byte payload). For
-     * BATTERY_LEVEL the 4.0 payload decode shifts with it: soc%=u16@21/10, mV=u16@25, charging@30
-     * bit0 (mirrors Swift Interpreter's whoop5 event decode; all gated, fail closed). (#78 fork)
+     * BATTERY_LEVEL the 4.0 payload decode shifts with it: soc%=u16@21/10, mV=u16@25; the charger flag
+     * is @29, not the +4 image of 4.0's @26 (mirrors Swift Interpreter's whoop5 event decode; all gated,
+     * fail closed). (#78 fork)
      */
     private fun decodeEventWhoop5(frame: ByteArray, limit: Int, parsed: MutableMap<String, Any?>) {
         val evVal = frame.u8(10, limit) ?: return
@@ -639,8 +642,11 @@ object Framing {
         }
         if (EventNumber.fromRaw(evVal) == EventNumber.BATTERY_LEVEL) {
             frame.u16(21, limit)?.let { raw -> if (raw <= 1100) parsed["battery_pct"] = raw.toDouble() / 10.0 }
-            frame.u16(25, limit)?.let { mv -> if (mv in 3000..4300) parsed["battery_mV"] = mv }
-            frame.u8(30, limit)?.let { ch -> if (ch <= 1) parsed["battery_charging"] = ch and 1 }
+            // 4500, not 4300: an MG on its charger reports up to 4472 mV (2026-10-31 capture). The charger
+            // flag is byte 29: in that capture's 185 on-charger events byte 29 is 1 and byte 30 is 0 in
+            // every one, so reading byte 30 said "not charging" throughout.
+            frame.u16(25, limit)?.let { mv -> if (mv in 3000..4500) parsed["battery_mV"] = mv }
+            frame.u8(29, limit)?.let { ch -> if (ch <= 1) parsed["battery_charging"] = ch and 1 }
         }
     }
 
@@ -674,10 +680,11 @@ object Framing {
         if (CommandNumber.fromRaw(cmd) == CommandNumber.GET_BATTERY_LEVEL) {
             frame.u8(13, limit)?.let { pct -> if (pct <= 100) parsed["battery_pct"] = pct.toDouble() }
         }
-        // GET_HELLO (145): device name + firmware version. Mirrors the Swift Interpreter decode of the
-        // same 50.38.1.0 capture: payload base is frame[11]; the name is printable ASCII at pay[16],
-        // the firmware is 4 bytes at pay[93] gated on pay[93]==50 (the "5.x" generation). The session
-        // token in the same block is deliberately never read. Surfaced on the Devices card.
+        // GET_HELLO (145): strap serial + firmware version. Mirrors the Swift Interpreter decode: payload
+        // base is frame[11]; the serial is printable ASCII at pay[16] (first read as a device name, but
+        // on a WHOOP MG it starts with the MG serial prefix "5AM", #1303; nothing logs it), the firmware
+        // is 4 bytes at pay[93] gated on pay[93]==50 (the "5.x" generation). The session token in the
+        // same block is deliberately never read.
         if (cmd == 145) {
             val payEnd = limit // payload only: stops where the CRC32 trailer starts (D7)
             if (payEnd > 11) {
@@ -689,7 +696,12 @@ object Framing {
                 ) {
                     name.append((pay[i].toInt() and 0xFF).toChar()); i++
                 }
-                if (name.length >= 6) parsed["device_name"] = name.toString()
+                if (name.length >= 6) parsed["strap_serial"] = name.toString()
+                // Carried raw for comparison across straps: 0 on the MG capture. Meaning not established.
+                if (pay.size >= 93) {
+                    parsed["hello_u32_89"] = (pay[89].toLong() and 0xFF) or ((pay[90].toLong() and 0xFF) shl 8) or
+                        ((pay[91].toLong() and 0xFF) shl 16) or ((pay[92].toLong() and 0xFF) shl 24)
+                }
                 if (pay.size >= 97 && (pay[93].toInt() and 0xFF) == 50) {
                     parsed["fw_version"] = "${pay[93].toInt() and 0xFF}.${pay[94].toInt() and 0xFF}." +
                         "${pay[95].toInt() and 0xFF}.${pay[96].toInt() and 0xFF}"
@@ -698,6 +710,20 @@ object Framing {
                     // say WHY - a different generation byte and a MOVED offset look identical from a log. Carry
                     // the evidence instead; see [firmwareGateDiagnostic].
                     parsed["fw_gate"] = firmwareGateDiagnostic(pay, i)
+                }
+                // Lock state of a revision-3 hello (Swift `HelloLockState`): error byte bits 0x80 not
+                // initialised, 0x40 locked, else unlocked; u32 LE counter of entitlement seconds after it.
+                if (pay.size > 105 && (pay[2].toInt() and 0xFF) == 3) {
+                    val error = pay[105].toInt() and 0xFF
+                    parsed["lock_state"] = when {
+                        error and 0x80 != 0 -> "not_initialised"
+                        error and 0x40 != 0 -> "locked"
+                        else -> "unlocked"
+                    }
+                    if (pay.size >= 113) {
+                        parsed["lock_counter_s"] = (pay[109].toLong() and 0xFF) or ((pay[110].toLong() and 0xFF) shl 8) or
+                            ((pay[111].toLong() and 0xFF) shl 16) or ((pay[112].toLong() and 0xFF) shl 24)
+                    }
                 }
             }
         }
@@ -820,6 +846,37 @@ object Framing {
             frame.u16(17, limit)?.let { raw -> if (raw <= 1100) parsed["battery_pct"] = raw.toDouble() / 10.0 }
             frame.u16(21, limit)?.let { mv -> if (mv in 3000..4300) parsed["battery_mV"] = mv }
             frame.u8(26, limit)?.let { ch -> if (ch <= 1) parsed["battery_charging"] = ch and 1 }
+        } else if (EventNumber.fromRaw(evVal) == EventNumber.STRAP_CONDITION_REPORT) {
+            // Event 29 (#87): pending history pages u32@16, the same in 0.1 % of the flash u16@20, battery u16@22
+            // (/10), charging u8@25, worn u8@26. Twin of Swift PostHooks "event". Only when the u16 event number is
+            // 29 (@7 is 0), u16@14 declares the 12-byte body every event 29 seen carries, and the frame holds it.
+            if (frame.u8(7, limit) == 0 && frame.u16(14, limit) == 12 && limit >= 28) {   // u16 event 29, not 285
+                frame.u32(16, limit)?.let { p -> if (p <= 131_072L) parsed["pending_pages"] = p.toInt() }
+                frame.u16(20, limit)?.let { pm -> if (pm <= 1000) parsed["pending_permille"] = pm }
+                frame.u16(22, limit)?.let { raw -> if (raw <= 1100) parsed["battery_pct"] = raw.toDouble() / 10.0 }
+                frame.u8(25, limit)?.let { ch -> if (ch <= 1) parsed["battery_charging"] = ch }
+                frame.u8(26, limit)?.let { on -> if (on <= 1) parsed["wrist_on"] = on }
+            }
+        } else if (EventNumber.fromRaw(evVal) == EventNumber.CAPTOUCH_AUTOTHRESHOLD_ACTION) {
+            // Event 32 on a WHOOP 4.0: the wear detector's report (32-byte body at @16). Twin of Swift PostHooks
+            // "event"; the evidence is in its comment. Only when @7 is 0, u16@14 declares 32, the frame holds the
+            // body and f32@44 is finite.
+            val stab = frame.u32(44, limit)?.let { java.lang.Float.intBitsToFloat(it.toInt()) }
+            if (frame.u8(7, limit) == 0 && frame.u16(14, limit) == 32 && limit >= 48 && stab != null && stab.isFinite()) {
+                val from = frame.u8(16, limit)
+                val to = frame.u8(17, limit)
+                if (from != null && to != null) {
+                    parsed["wear_state_from"] = from
+                    parsed["wear_state_to"] = to
+                    parsed["wear_off_body"] = if (to == 3) 1 else 0
+                    frame.u8(18, limit)?.let { parsed["wear_reason"] = it }
+                    frame.u8(19, limit)?.let { parsed["wear_ir_near_x16"] = it }
+                    frame.u8(20, limit)?.let { parsed["wear_ir_ratio_x4"] = it }
+                    frame.u8(21, limit)?.let { parsed["wear_ambient_x16"] = it }
+                    frame.u8(22, limit)?.let { parsed["wear_cap_touch"] = if (it != 0) 1 else 0 }
+                    frame.u16(38, limit)?.let { parsed["wear_state_count"] = it }
+                }
+            }
         }
     }
 

@@ -24,14 +24,21 @@ object WorkoutEditing {
      * Classify a row's origin from its `source`. Order matters: the computed detected source
      * "<id>-noop" also contains "whoop", so the "-noop" suffix is checked FIRST — otherwise a
      * detected bout would read as an imported WHOOP row and become un-dismissable.
+     *
+     * A suggestion the wearer confirmed (`detected-confirmed`, written by `confirmActivitySuggestion`) is the
+     * wearer's own session, as `WorkoutSource.confirmed` is on iOS, so it is edited and deleted like a manual one.
+     * It used to fall through to APPLE: the menu then offered only "Duplicate as manual", and the duplicate left the
+     * confirmed session behind with no way to delete it.
      */
     fun classify(source: String): WorkoutSource {
         val s = source.lowercase()
         return when {
             s.endsWith("-noop") -> WorkoutSource.DETECTED // BEFORE whoop: "my-whoop-noop" contains "whoop"
             s == "manual" -> WorkoutSource.MANUAL
+            s == CONFIRMED_SUGGESTION_SOURCE -> WorkoutSource.MANUAL // the wearer's own, like iOS `.confirmed`
             s == "lifting" -> WorkoutSource.LIFTING       // imported Hevy / Liftosaur strength session
             s == "activity-file" -> WorkoutSource.ACTIVITY_FILE // imported GPX / TCX / FIT activity file
+            s == "intervals" -> WorkoutSource.ACTIVITY_FILE     // an activity file fetched from intervals.icu
             s.contains("whoop") -> WorkoutSource.WHOOP
             else -> WorkoutSource.APPLE
         }
@@ -45,9 +52,28 @@ object WorkoutEditing {
      * `replacing` key pointing INTO the source being copied from, and the save would retire the very row
      * the menu promises not to touch — a strap session lives under the active strap id, which the delete
      * path can reach. Re-seeding keeps every delete that save can issue inside "my-whoop". (#1488)
+     *
+     * It also starts one second after the original. An import stored under "my-whoop" itself (a WHOOP export,
+     * the demo) has the same deviceId, start and sport as the copy, so saving the copy unchanged REPLACED the
+     * import, and deleting the copy then lost the session (found 2026-11-22). The form shows minutes, so the
+     * second is invisible there.
      */
     fun asManualCopy(row: WorkoutRow): WorkoutRow =
-        row.copy(source = "manual", deviceId = "my-whoop", sport = displaySport(row.sport))
+        row.copy(source = "manual", deviceId = "my-whoop", sport = displaySport(row.sport),
+                 startTs = row.startTs + COPY_OFFSET_S, endTs = row.endTs + COPY_OFFSET_S)
+
+    /** How far a "Duplicate as manual" copy starts after its original, so the two never share a key. */
+    const val COPY_OFFSET_S = 1L
+
+    /** The source of a confirmed activity suggestion (Swift `WorkoutSource.confirmedSuggestionSource`). */
+    const val CONFIRMED_SUGGESTION_SOURCE = "detected-confirmed"
+
+    /** [displaySport] in the wearer's language, for display only ([com.noop.core.CoreSportName]); it may wait for the
+     *  core, so a screen uses [shownSport]. */
+    fun localizedSport(sport: String): String = com.noop.core.CoreSportName.name(sport)
+
+    /** [localizedSport] for a screen: never waits, empty until the name is there, then the screen draws again. */
+    fun shownSport(sport: String): String = com.noop.core.CoreSportName.shown(sport)
 
     /**
      * Sport-cell text. "detected" reads as a neutral "Activity". WHOOP sport names arrive as
@@ -57,7 +83,8 @@ object WorkoutEditing {
      */
     fun displaySport(sport: String): String {
         if (sport == "detected") return "Activity"
-        if (sport.isEmpty() || sport.contains(" ")) return sport
+        // A catalogue name is already written as it should read ("CrossFit", "Hurling/Camogie").
+        if (sport.isEmpty() || sport.contains(" ") || sport in catalogueNames) return sport
         val out = StringBuilder()
         var prev: Char? = null
         for (ch in sport) {
@@ -67,6 +94,20 @@ object WorkoutEditing {
             prev = ch
         }
         return out.toString()
+    }
+
+    private val catalogueNames by lazy { com.noop.analytics.WorkoutSport.all.mapTo(HashSet()) { it.name } }
+
+    /** The picker's search: the stored English name and the name the wearer reads, as on the iPhone. */
+    fun sportMatches(name: String, query: String): Boolean =
+        name.contains(query, ignoreCase = true) || shownSport(name).contains(query, ignoreCase = true)
+
+    /** The catalogue name behind what the wearer typed, in English or in their own language; any other text stays. */
+    fun storedSport(typed: String, localized: (String) -> String = com.noop.core.CoreSportName::known): String {
+        val t = typed.trim()
+        return com.noop.analytics.WorkoutSport.all
+            .firstOrNull { it.name.equals(t, ignoreCase = true) || localized(it.name).equals(t, ignoreCase = true) }
+            ?.name ?: typed
     }
 
     // MARK: - Dismissed detected bouts (legacy rows + suggestion suppression)
@@ -242,7 +283,7 @@ object WorkoutEditing {
      * live+detected duplicate never shows and can't pollute the Effort/HR read-out.
      */
     fun dedupCrossSource(rows: List<WorkoutRow>): List<WorkoutRow> =
-        collapseCrossSource(dropDetectedShadows(rows))
+        collapseCrossSport(collapseCrossSource(dropDetectedShadows(rows)))
 
     /**
      * The shared cross-source collapse walk behind [dedupCrossSource] and [dedupCrossSourceTrace]. Byte-
@@ -276,6 +317,107 @@ object WorkoutEditing {
                 bucket.add(kept.size)
                 kept.add(row)
             }
+        }
+        return kept
+    }
+
+    // ---- One session under two sport names (#2929) ----
+
+    /**
+     * How far two starts may sit apart and still be the same session logged twice. Tight on purpose: an
+     * app that copies a session back into the phone's health store keeps its clock, so the drift is
+     * seconds, while two genuinely different activities around the same time start minutes apart.
+     * Mirrors Swift's `crossSportStartToleranceS`.
+     */
+    const val CROSS_SPORT_START_TOLERANCE_S = 60L
+
+    /** Which side of a cross-sport pair a source sits on. Mirrors Swift's `CrossSportSide`. */
+    enum class CrossSportSide { PHONE_HEALTH, NOOP_OWN, OTHER_IMPORT }
+
+    /**
+     * The side table, read off the raw source rather than [classify] because this enum is narrower than
+     * Swift's: a confirmed suggestion, a native training session, the Hevy and Oura lanes all fall into
+     * [WorkoutSource.APPLE] here, and treating those as the phone's store would merge sessions Apple
+     * never wrote. Only a phone-health row paired with one of NOOP's own can be the same session under
+     * two names; a second importer legitimately holds its OWN session. Mirrors Swift's `crossSportSide`,
+     * including its "unknown source reads as the phone's store" fallback. (Refs #2929)
+     */
+    fun crossSportSide(source: String): CrossSportSide {
+        val s = source.lowercase()
+        return when {
+            s == "lifting" || s == "activity-file" || s == "intervals" || s == "hevy" || s == "oura-api" ->
+                CrossSportSide.OTHER_IMPORT
+            s.endsWith("-noop") || s == "manual" || s == "detected-confirmed" ||
+                s.startsWith("native-training") || s.contains("whoop") -> CrossSportSide.NOOP_OWN
+            else -> CrossSportSide.PHONE_HEALTH   // apple-health / apple_health / health-connect / unknown
+        }
+    }
+
+    /**
+     * True when a phone-health row and one of NOOP's OWN rows are the SAME session under two different
+     * sport names.
+     *
+     * [sameActivity] requires the sports to match, which is right for two imports of one activity, and
+     * wrong for the session another app copied back into the health store under a name of its choosing: a
+     * NOOP "Treadmill run" and a Health "Running" starting in the same second stood in the list as two
+     * workouts. Mirrors Swift's `crossSportSameSession`. (Refs #2929)
+     */
+    fun crossSportSameSession(a: WorkoutRow, b: WorkoutRow): Boolean {
+        if (sportKey(a.sport) == sportKey(b.sport)) return false
+        val sides = setOf(crossSportSide(a.source), crossSportSide(b.source))
+        if (sides != setOf(CrossSportSide.PHONE_HEALTH, CrossSportSide.NOOP_OWN)) return false
+        if (kotlin.math.abs(a.startTs - b.startTs) > CROSS_SPORT_START_TOLERANCE_S) return false
+        return overlapsInTime(a, b)
+    }
+
+    /**
+     * Of a [crossSportSameSession] pair, the row to KEEP: NOOP's own. It carries the sport the wearer
+     * chose and the strap trace behind it. Mirrors Swift's `preferredCrossSport`.
+     */
+    fun preferredCrossSport(a: WorkoutRow, b: WorkoutRow): WorkoutRow =
+        if (crossSportSide(a.source) == CrossSportSide.PHONE_HEALTH) b else a
+
+    /**
+     * Collapse [crossSportSameSession] pairs, after the same-sport collapse has run.
+     *
+     * The walk is the plainest one: rows in INPUT order, each compared with the rows already kept, the
+     * FIRST match wins — the same shape as [collapseCrossSource] before it. It matters: several rows can
+     * sit inside one tolerance window, and which of them pair up depends on the order they are walked in,
+     * so the order is part of the contract. It stays near-linear by comparing a row only with the kept
+     * rows whose start can be within [CROSS_SPORT_START_TOLERANCE_S], indexing kept slots by their start
+     * bucket and moving a merged slot's bucket with its winner. Mirrors Swift's `collapseCrossSport`.
+     */
+    private fun collapseCrossSport(
+        input: List<WorkoutRow>,
+        onMerge: ((winner: WorkoutRow, loser: WorkoutRow) -> Unit)? = null,
+    ): List<WorkoutRow> {
+        if (input.size < 2) return input
+        fun bucket(ts: Long): Long = ts / CROSS_SPORT_START_TOLERANCE_S
+        val kept = ArrayList<WorkoutRow>(input.size)
+        val slotsByBucket = HashMap<Long, ArrayList<Int>>()
+        for (row in input) {
+            val home = bucket(row.startTs)
+            val candidates = ArrayList<Int>()
+            for (neighbour in (home - 1)..(home + 1)) {
+                slotsByBucket[neighbour]?.let { candidates.addAll(it) }
+            }
+            candidates.sort()
+            val hit = candidates.firstOrNull { crossSportSameSession(kept[it], row) }
+            if (hit == null) {
+                slotsByBucket.getOrPut(home) { ArrayList() }.add(kept.size)
+                kept.add(row)
+                continue
+            }
+            val existing = kept[hit]
+            val winner = preferredCrossSport(existing, row)
+            onMerge?.invoke(winner, if (winner === existing) row else existing)
+            val was = bucket(existing.startTs)
+            val now = bucket(winner.startTs)
+            if (was != now) {
+                slotsByBucket[was]?.remove(hit)
+                slotsByBucket.getOrPut(now) { ArrayList() }.add(hit)
+            }
+            kept[hit] = winner
         }
         return kept
     }
@@ -321,7 +463,7 @@ object WorkoutEditing {
         // shows; the callback records one dedup line per collapsed pair. winner/loser come from the REAL
         // [preferred] decision (identity, not a startTs+source tuple that collides on a same-start same-source
         // pair). traceSportKey reads the winner's sport — same sportKey as the loser, so the token is stable.
-        val kept = collapseCrossSource(input) { winner, loser ->
+        val record: (WorkoutRow, WorkoutRow) -> Unit = { winner, loser ->
             lines.add(
                 WorkoutsTrace.dedupLine(
                     sportKey = traceSportKey(winner.sport), // PRIVACY: catalogue key or "custom", never free text
@@ -330,6 +472,8 @@ object WorkoutEditing {
                 ),
             )
         }
+        // Both passes the plain path runs, in the same order (#2929), so the kept list can never diverge.
+        val kept = collapseCrossSport(collapseCrossSource(input, record), record)
         return kept to lines
     }
 

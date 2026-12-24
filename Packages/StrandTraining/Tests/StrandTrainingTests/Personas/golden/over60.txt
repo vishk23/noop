@@ -1,0 +1,288 @@
+# Persona over60
+engine 4
+Health and mobility at home, spares a knee, age 67.
+
+## primaryFirst: 114 min a week, 12 weeks
+phases base×6 build×6
+coverage health 0.75, mobility 1.00
+gives up health
+conflicts tooLittleTime health
+week 1: 114 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 36' key Brisk walk | warmup s(300), 2×(work s(600), recover s(180)), cooldown s(300)
+week 2: 114 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 36' key Brisk walk | warmup s(300), 2×(work s(600), recover s(180)), cooldown s(300)
+week 3: 114 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 36' key Brisk walk | warmup s(300), 2×(work s(600), recover s(180)), cooldown s(300)
+week 4: 95 min
+  1 strength hard 8' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 32' Easy walk | steady s(1920)
+  7 walking steady 29' key Brisk walk | warmup s(300), 2×(work s(480), recover s(180)), cooldown s(300)
+week 5: 114 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 36' key Brisk walk | warmup s(300), 2×(work s(600), recover s(180)), cooldown s(300)
+week 6: 114 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 36' key Brisk walk | warmup s(300), 2×(work s(600), recover s(180)), cooldown s(300)
+week 7: 113 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 35' key Brisk walk | warmup s(300), 5×(work s(180), recover s(120)), cooldown s(300)
+week 8: 108 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking hard 30' key Field test | warmup s(300), work meters(1609.344), cooldown s(600)
+week 9: 113 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 35' key Brisk walk | warmup s(300), 5×(work s(180), recover s(120)), cooldown s(300)
+week 10: 94 min
+  1 strength hard 8' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 32' Easy walk | steady s(1920)
+  7 walking steady 28' key Brisk walk | warmup s(300), 5×(work s(144), recover s(120)), cooldown s(300)
+week 11: 113 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 35' key Brisk walk | warmup s(300), 5×(work s(180), recover s(120)), cooldown s(300)
+week 12: 113 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 40' Easy walk | steady s(2400)
+  7 walking steady 35' key Brisk walk | warmup s(300), 5×(work s(180), recover s(120)), cooldown s(300)
+content 382f3dd30b4c2c79
+
+## balanced: 117 min a week, 12 weeks
+phases base×6 build×6
+coverage health 0.72, mobility 1.00
+gives up health
+conflicts tooLittleTime health
+week 1: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | work s(1800)
+  7 mobility recovery 9' Mobility | 6 drills
+week 2: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | work s(1800)
+  7 mobility recovery 9' Mobility | 6 drills
+week 3: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | work s(1800)
+  7 mobility recovery 9' Mobility | 6 drills
+week 4: 99 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 30' Easy walk | steady s(1776)
+  7 walking steady 24' key Brisk walk | work s(1440)
+  7 mobility recovery 9' Mobility | 6 drills
+week 5: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | work s(1800)
+  7 mobility recovery 9' Mobility | 6 drills
+week 6: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | work s(1800)
+  7 mobility recovery 9' Mobility | 6 drills
+week 7: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | warmup s(300), 4×(work s(180), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+week 8: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | warmup s(300), 4×(work s(180), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+week 9: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | warmup s(300), 4×(work s(180), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+week 10: 99 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 30' Easy walk | steady s(1776)
+  7 walking steady 24' key Brisk walk | warmup s(300), 4×(work s(144), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+week 11: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | warmup s(300), 4×(work s(180), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+week 12: 117 min
+  1 strength hard 13' Full body A | noop:push-up 3×5-8@3, noop:plank 3×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 3×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking steady 30' key Brisk walk | warmup s(300), 4×(work s(180), recover s(120)), cooldown s(300)
+  7 mobility recovery 9' Mobility | 6 drills
+content 7e1ed1e9b921bb5
+
+## minimal: 115 min a week, 12 weeks
+phases base×6 build×6
+coverage health 0.75, mobility 1.00
+gives up health
+conflicts tooLittleTime health
+week 1: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 2: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 3: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 4: 96 min
+  1 strength hard 8' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 30' Easy walk | steady s(1776)
+  7 walking easy 32' key Long walk | steady s(1920)
+week 5: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 6: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 7: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 8: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 9: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 10: 96 min
+  1 strength hard 8' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 8' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 30' Easy walk | steady s(1776)
+  7 walking easy 32' key Long walk | steady s(1920)
+week 11: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+week 12: 115 min
+  1 strength hard 10' Full body A | noop:push-up 2×5-8@3, noop:plank 2×45s@3
+  1 mobility recovery 9' Mobility | 6 drills
+  3 strength hard 10' Full body B | noop:plank 2×45s@3
+  3 mobility recovery 9' Mobility | 6 drills
+  5 walking easy 37' Easy walk | steady s(2220)
+  7 walking easy 40' key Long walk | steady s(2400)
+content 332873451008a41d

@@ -33,6 +33,7 @@ struct AppleWatchSetupView: View {
     }
 
     @State private var step: Step = .intro
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -96,12 +97,12 @@ struct AppleWatchSetupView: View {
             HStack {
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { step = .permission }
+                    setStep(.permission)
                 } label: {
                     Text("Continue").frame(minWidth: 120).padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(StrandPalette.accent)
+                .buttonStyle(.noopProminent)
+                .appleInspiredTint("health")
                 .keyboardShortcut(.defaultAction)
                 .accessibilityHint("Goes to the Apple Health permission step")
             }
@@ -109,10 +110,10 @@ struct AppleWatchSetupView: View {
         case .permission:
             HStack(spacing: 12) {
                 Button("Back") {
-                    withAnimation(.easeInOut(duration: 0.2)) { step = .intro }
+                    setStep(.intro)
                 }
                 .buttonStyle(.bordered)
-                .tint(StrandPalette.accent)
+                .appleInspiredTint("health")
                 Spacer()
                 #if os(iOS)
                 if health.auth == .authorized {
@@ -121,8 +122,8 @@ struct AppleWatchSetupView: View {
                     } label: {
                         Text("Done").frame(minWidth: 120).padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(StrandPalette.accent)
+                    .buttonStyle(.noopProminent)
+                    .appleInspiredTint("health")
                     .keyboardShortcut(.defaultAction)
                 } else {
                     Button("Not now") { onClose() }
@@ -132,10 +133,18 @@ struct AppleWatchSetupView: View {
                 #else
                 Button("Close") { onClose() }
                     .buttonStyle(.bordered)
-                    .tint(StrandPalette.accent)
+                    .appleInspiredTint("health")
                 #endif
             }
             .padding(16)
+        }
+    }
+
+    private func setStep(_ newStep: Step) {
+        if reduceMotion {
+            step = newStep
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) { step = newStep }
         }
     }
 
@@ -171,7 +180,7 @@ struct AppleWatchSetupView: View {
 
             Text("Want the full breakdown of every metric and how sure NOOP is about each one? The \u{201C}About Apple Watch data\u{201D} page in Settings has the honest table.")
                 .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.textTertiary)
+                .foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 4)
         }
@@ -182,7 +191,7 @@ struct AppleWatchSetupView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("WHAT IT'S GREAT AT").font(StrandFont.overline)
                     .tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.statusPositive)
+                    .foregroundStyle(StrandPalette.statusPositive.legibleText)
                 bullet("bed.double.fill", String(localized: "Sleep & Rest"),
                        String(localized: "Apple's sleep stages are strong, and they drive your Rest score directly."))
                 bullet("figure.walk", String(localized: "Steps & workouts"),
@@ -195,11 +204,11 @@ struct AppleWatchSetupView: View {
     }
 
     private var lighterCard: some View {
-        NoopCard(tint: StrandPalette.statusWarning) {
+        NoopCard(tint: StrandPalette.statusWarning, kind: .state) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("WHERE IT'S LIGHTER THAN A STRAP").font(StrandFont.overline)
                     .tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                 bullet("heart.fill", String(localized: "Recovery takes about a week"),
                        String(localized: "A watch samples your heart-rate variability rather than streaming it all night, so your Charge score needs roughly seven nights to calibrate. Until then NOOP shows \u{201C}needs more data\u{201D}, never a guessed number."))
                 bullet("drop.degreesign", String(localized: "A couple of metrics depend on your model"),
@@ -273,7 +282,7 @@ struct AppleWatchSetupView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Text("You can still bring your data in by importing a Health export from Data Sources. A build from the App Store, or one signed with a paid Apple Developer account, connects directly.")
                         .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.textTertiary)
+                        .foregroundStyle(StrandPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                 case .unknown, .denied:
@@ -293,7 +302,7 @@ struct AppleWatchSetupView: View {
                     if health.auth == .denied {
                         Text("If you don't see the prompt, turn NOOP on under Settings › Health › Data Access & Devices.")
                             .font(StrandFont.footnote)
-                            .foregroundStyle(StrandPalette.textTertiary)
+                            .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -304,7 +313,7 @@ struct AppleWatchSetupView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Text("You can change what you share any time in Settings › Health › Data Access & Devices.")
                         .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
+                        .foregroundStyle(StrandPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 

@@ -14,11 +14,13 @@ import java.time.ZonedDateTime
  * morning the dashboard would look up a brand-new calendar day that has no banked row yet and blank
  * out — even though the user is still in the same wear/sleep cycle as the previous evening (#144).
  *
- * The logical day rolls at [rolloverHour] (04:00 LOCAL) instead: it is the calendar date of
- * `now - rolloverHour hours`, so the small hours after midnight still resolve to the PRIOR calendar
- * date's row. This is a PRESENTATION-layer remap only — used purely to pick which stored row is
- * "Today" and to anchor the Today HR-trend window. Stored row keys are never rewritten (they stay
- * keyed on their own true calendar date), so the blast radius is deliberately tiny. An explicit
+ * The logical day rolls at [rolloverHour] (04:00 LOCAL) instead: it is the calendar date of `now`, or the date
+ * before while the local clock reads earlier than [rolloverHour], so the small hours after midnight still resolve
+ * to the PRIOR calendar date's row. The boundary is the wall clock, not elapsed time: `minusHours` counts real
+ * hours, which put 04:00-05:00 on a spring-forward day on the day before and 03:00-04:00 on a fall-back day on
+ * the new day. Twin of the core's `LogicalDay.date`. This is a PRESENTATION-layer remap only — used purely to
+ * pick which stored row is "Today" and to anchor the Today HR-trend window. Stored row keys are never rewritten
+ * (they stay keyed on their own true calendar date), so the blast radius is deliberately tiny. An explicit
  * date label stays visible under the header so the remap is always honest.
  *
  * Pure + injectable so [LogicalDayTest] can pin the boundaries:
@@ -29,7 +31,21 @@ import java.time.ZonedDateTime
 internal fun logicalDay(
     now: ZonedDateTime,
     rolloverHour: Int = LOGICAL_DAY_ROLLOVER_HOUR,
-): LocalDate = now.minusHours(rolloverHour.toLong()).toLocalDate()
+): LocalDate = if (now.hour < rolloverHour) now.toLocalDate().minusDays(1) else now.toLocalDate()
+
+/**
+ * ISO keys of the [days] logical days ending on [now]'s, oldest first. Calendar-day steps, so a 23- or 25-hour day
+ * neither repeats nor skips a date (the water history's 7 bars). Twin of the core's `LogicalDay.days(endingAt:)`.
+ */
+internal fun logicalDayKeysEndingAt(
+    now: ZonedDateTime,
+    days: Int,
+    rolloverHour: Int = LOGICAL_DAY_ROLLOVER_HOUR,
+): List<String> {
+    val n = days.coerceAtLeast(1)
+    val today = logicalDay(now, rolloverHour)
+    return (0 until n).map { i -> today.minusDays((n - 1 - i).toLong()).toString() }
+}
 
 /** Convenience overload for the live call sites: the logical day for the current instant in [zone]. */
 internal fun logicalDayNow(
@@ -37,11 +53,29 @@ internal fun logicalDayNow(
     rolloverHour: Int = LOGICAL_DAY_ROLLOVER_HOUR,
 ): LocalDate = logicalDay(ZonedDateTime.now(zone), rolloverHour)
 
+/**
+ * Whether a night that ended at [endTs] is "last night": it woke on today's logical day, the day its stored
+ * row is keyed by. The newest stored night is not last night while the strap has not synced the latest one,
+ * and calling it so contradicted Today's "no night measured" and the waiting banner above it (design critique
+ * 2026-11-28). Twin of iOS `Repository.isLastNight`.
+ */
+internal fun isLastNight(
+    endTs: Long,
+    now: ZonedDateTime = ZonedDateTime.now(),
+    rolloverHour: Int = LOGICAL_DAY_ROLLOVER_HOUR,
+): Boolean = java.time.Instant.ofEpochSecond(endTs).atZone(now.zone).toLocalDate() == logicalDay(now, rolloverHour)
+
 /** ISO `yyyy-MM-dd` key for the current logical day — matches how [DailyMetric.day] is stored. */
 internal fun logicalDayKeyNow(
     zone: ZoneId = ZoneId.systemDefault(),
     rolloverHour: Int = LOGICAL_DAY_ROLLOVER_HOUR,
 ): String = logicalDayNow(zone, rolloverHour).toString()
+
+/**
+ * Whether a running day total last stored for [day] is today's (iOS `Repository.isRunningDay`): a total still being
+ * counted has no older figure to stand in for it (DX23876/noop#63). Until the day rolls the evening before is today.
+ */
+internal fun isRunningDay(day: String?, today: String = logicalDayKeyNow()): Boolean = day != null && day >= today
 
 /**
  * Start-of-logical-day as an epoch second in [zone] — the anchor for the Today HR-trend window so it
@@ -71,24 +105,44 @@ internal fun resolveTodayRow(days: List<DailyMetric>, logicalKey: String, localK
 }
 
 /**
- * #911: the SINGLE anchor the home-screen widget push resolves the row it describes through, from BOTH
- * producers (the in-app republish in AppViewModel AND the background-service producer in
- * WhoopConnectionService), so the two can never drift apart. Pure + testable without a live clock.
+ * The two rows a widget snapshot must read, kept SEPARATE so one day's score can never masquerade as
+ * another day's activity:
  *
- * It is exactly what the dashboard does: resolve today's row ([resolveTodayRow], which carries the #304
- * pre-04:00 local-day carve-out and the #144 anti-blank guard), then use that row when it's scored, else
- * carry over the freshest STRICTLY-PRIOR scored day for the recovery-derived fields. Anchoring on today's
- * row (not "the newest row with any recovery score") is what fixes the rollover drift: the new logical
- * day exists but isn't scored yet, so a naive `days.lastOrNull { recovery != null }` kept pointing at
- * yesterday's scored row while Today had already moved on. The `it.day < anchorKey` bound ([anchorKey] =
- * today's own key) mirrors [lastScoredRecoveryDay] + its #547 future-day guard, so a stale or stray
- * future-dated scored row can never re-surface AS today. Mirrors Swift Repository.widgetAnchor.
+ * - [recoveryRow] is today's row when it's scored, else the freshest STRICTLY-PRIOR scored day. Only the
+ *   Charge (recovery) readout may use it, and Today labels that carry as "Last night".
+ * - [metricRow] is today's own row ([resolveTodayRow], with the #304 pre-04:00 carve-out), which is the
+ *   ONLY source for Rest (Schlaf) and Effort (Belastung). Those are today's accumulation: showing the
+ *   prior day's values for them is a false statement, not a harmless carry-over. When there is no row
+ *   for today at all, the prior scored row is reused to keep the widget from blanking (#144).
+ *
+ * Pure + testable without a live clock. Mirrors Swift `Repository.widgetRows`.
  */
-internal fun widgetAnchorRow(days: List<DailyMetric>, logicalKey: String, localKey: String): DailyMetric? {
+internal data class WidgetRows(val recoveryRow: DailyMetric?, val metricRow: DailyMetric?)
+
+/**
+ * #911: the single RECOVERY anchor both widget producers (the in-app republish in AppViewModel and the
+ * background-service producer in WhoopConnectionService) resolve Charge through, so the two can never
+ * drift apart. Use [widgetRows] when a producer also needs Rest/Effort — reading those off this row is
+ * the stale-widget bug this separation exists to prevent.
+ *
+ * Anchoring on today's row (not "the newest row with any recovery score") fixes the rollover drift: a
+ * new logical day exists but isn't scored yet, so a naive `days.lastOrNull { recovery != null }` kept
+ * pointing at yesterday while Today had moved on. The `it.day < anchorKey` bound mirrors
+ * [lastScoredRecoveryDay] + its #547 future-day guard. Mirrors Swift Repository.widgetAnchor.
+ */
+internal fun widgetAnchorRow(days: List<DailyMetric>, logicalKey: String, localKey: String): DailyMetric? =
+    widgetRows(days, logicalKey, localKey).recoveryRow
+
+/** Per-field row selection for a home-screen widget snapshot. See [WidgetRows]. */
+internal fun widgetRows(days: List<DailyMetric>, logicalKey: String, localKey: String): WidgetRows {
     val todayRow = resolveTodayRow(days, logicalKey, localKey)
-    if (todayRow?.recovery != null) return todayRow
-    val anchorKey = todayRow?.day ?: logicalKey
-    return days.lastOrNull { it.recovery != null && it.day < anchorKey }
+    val recoveryRow = if (todayRow?.recovery != null) {
+        todayRow
+    } else {
+        val anchorKey = todayRow?.day ?: logicalKey
+        days.lastOrNull { it.recovery != null && it.day < anchorKey }
+    }
+    return WidgetRows(recoveryRow = recoveryRow, metricRow = todayRow ?: recoveryRow)
 }
 
 /**
@@ -169,3 +223,7 @@ internal const val LOGICAL_DAY_ROLLOVER_HOUR: Int = 4
 
 /** Exposed for symmetry / call-site readability (start of the rollover window). */
 internal val LOGICAL_DAY_ROLLOVER_TIME: LocalTime = LocalTime.of(LOGICAL_DAY_ROLLOVER_HOUR, 0)
+
+/** Today's journal day: the logical day, so an entry after midnight before sleep still counts for the evening (iOS
+ *  `JournalBookModel.today`, `Repository.logicalDayKey`). */
+internal fun journalToday(): String = logicalDayKeyNow()

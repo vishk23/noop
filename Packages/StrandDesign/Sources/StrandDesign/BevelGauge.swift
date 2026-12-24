@@ -38,6 +38,14 @@ public struct BevelGauge: View {
     public var animatedFraction: Double
     /// Whether the bloom is at full (vs resting) intensity — caller drives the breathe pulse.
     public var bloomActive: Bool
+    /// Dash pattern for the full-span TRACK (not the progress arc). `nil` — the default — keeps the
+    /// solid "well" every existing caller renders today.
+    ///
+    /// It exists for one state: a gauge whose centre number is MODELLED rather than measured. The
+    /// Energy card shows an estimated basal rate on a day no device recorded, and a solid ring around
+    /// a modelled number reads as a measurement waiting to fill. A dashed track says "this is a frame,
+    /// not a reading" without a second component or a paragraph of explanation.
+    public var trackDash: [CGFloat]?
 
     public init(
         fraction: Double,
@@ -51,7 +59,8 @@ public struct BevelGauge: View {
         lineWidth: CGFloat = 16,
         showsLabel: Bool = true,
         animatedFraction: Double,
-        bloomActive: Bool = true
+        bloomActive: Bool = true,
+        trackDash: [CGFloat]? = nil
     ) {
         self.fraction = fraction
         self.stops = stops
@@ -65,6 +74,7 @@ public struct BevelGauge: View {
         self.showsLabel = showsLabel
         self.animatedFraction = animatedFraction
         self.bloomActive = bloomActive
+        self.trackDash = trackDash
     }
 
     private let arcSpanDegrees: Double = 240
@@ -95,10 +105,13 @@ public struct BevelGauge: View {
     private var staticBackdrop: some View {
         ZStack {
             innerDisc
-            // Faint full-span track — the inset "well" the score arc sits in.
+            // Faint full-span track — the inset "well" the score arc sits in. Dashed only when the
+            // caller asked for it (see `trackDash`); `dash: []` is StrokeStyle's own "solid", so the
+            // default path is byte-identical to before.
             arcShape(to: 1.0)
                 .stroke(StrandPalette.surfaceInset,
-                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                        style: StrokeStyle(lineWidth: lineWidth, lineCap: .round,
+                                           dash: trackDash ?? []))
         }
     }
 
@@ -153,16 +166,32 @@ public struct BevelGauge: View {
         }
     }
 
+    /// The widest the centre text may be: the ring's inner opening, less a hair so a glyph does not
+    /// touch the stroke. Everything in `centerLabel` is bounded by it.
+    private var centerWidth: CGFloat { max(24, diameter - lineWidth * 2 - 10) }
+
     private var centerLabel: some View {
         VStack(spacing: 2) {
+            // Bounded and shrink-to-fit. `0.30 · diameter` sizes a two- or three-character score, and
+            // every ring in the app carries one — except this one, which a weight detail hands
+            // "209.7 kg". With no width limit that wrapped ACROSS the arc: the number over the top of
+            // the ring, "kg" on a second line over the dial, and the caption and state word colliding
+            // under it. A shrink is the right answer rather than a shorter string, because the caller
+            // cannot know how wide its own number will be until someone steps on a scale.
             Text(numberText)
                 .font(StrandFont.rounded(diameter * 0.30, weight: .bold))
                 .foregroundStyle(StrandPalette.textPrimary)
                 .contentTransition(.numericText())
+                .lineLimit(1)
+                .minimumScaleFactor(0.45)
+                .frame(maxWidth: centerWidth)
             if let captionText {
                 Text(captionText)
                     .font(StrandFont.rounded(diameter * 0.085, weight: .medium))
                     .foregroundStyle(StrandPalette.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: centerWidth)
             }
             if let stateText {
                 // Scale the state word WITH the gauge, like the number (0.30·d) and caption (0.085·d).

@@ -1,6 +1,18 @@
 import Foundation
 import WhoopProtocol
 
+/// Canonical public endpoints for this fork. Keeping them together prevents the updater, About screen
+/// and future support links from silently drifting back to upstream independently.
+enum ProjectLinks {
+    static let repository = URL(string: "https://github.com/DX23876/noop_forge")!
+    static let latestReleaseAPI = URL(string: "https://api.github.com/repos/DX23876/noop_forge/releases/latest")!
+    static let issues = URL(string: "https://github.com/DX23876/noop_forge/issues")!
+    static let discussions = URL(string: "https://github.com/DX23876/noop_forge/discussions")!
+    static let altStoreSource = URL(string: "https://raw.githubusercontent.com/DX23876/noop_forge/main/altstore-source.json")!
+    /// The fork's optional donation page. Opened in the browser from About; the app never contacts it.
+    static let support = URL(string: "https://ko-fi.com/dx23876")!
+}
+
 /// "Check for updates": one call to the project's PUBLIC releases API (GitHub), reading the latest
 /// version number and comparing it to the installed one. Nothing about the user is sent, and it never
 /// installs anything — on iOS no API permits that for a sideloaded app.
@@ -28,8 +40,6 @@ final class UpdateChecker: ObservableObject {
 
     @Published var state: State = .idle
 
-    private static let endpoint = URL(string: "https://api.github.com/repos/ryanbr/noop/releases/latest")!
-
     /// One release read. Shared by the button and the automatic check (#1659) so there is exactly one
     /// copy of the endpoint, the headers and the parsing — a second copy is how the two would drift into
     /// disagreeing about what "latest" means.
@@ -37,11 +47,13 @@ final class UpdateChecker: ObservableObject {
         let version: String
         let url: URL
         let notes: String
+        /// GitHub's `published_at` (ISO 8601, UTC), which a testing build compares with its own day.
+        var publishedAt: String? = nil
     }
 
     static func fetchLatest() async -> Release? {
         do {
-            var req = URLRequest(url: Self.endpoint, timeoutInterval: 12)
+            var req = URLRequest(url: ProjectLinks.latestReleaseAPI, timeoutInterval: 12)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -49,8 +61,9 @@ final class UpdateChecker: ObservableObject {
                   let tag = json["tag_name"] as? String,
                   let urlString = json["html_url"] as? String,
                   let url = URL(string: urlString) else { return nil }
-            let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            return Release(version: latest, url: url, notes: cleanNotes(json["body"] as? String ?? ""))
+            let latest = VersionCheck.displayVersion(tag)
+            return Release(version: latest, url: url, notes: cleanNotes(json["body"] as? String ?? ""),
+                           publishedAt: json["published_at"] as? String)
         } catch {
             return nil
         }
@@ -64,10 +77,19 @@ final class UpdateChecker: ObservableObject {
                 state = .failed
                 return
             }
-            state = VersionCheck.isNewer(release.version, than: currentVersion)
+            state = Self.isNewer(release, than: currentVersion)
                 ? .available(version: release.version, url: release.url, notes: release.notes)
                 : .upToDate(version: release.version)
         }
+    }
+
+    /// Is [release] newer than what is installed? A testing build also counts a later release of its own
+    /// version (`BuildFreshness`): the testing build of 12 Dec and the release of 14 Dec both read 13.1.0.
+    /// One answer for the button and the automatic check.
+    nonisolated static func isNewer(_ release: Release, than currentVersion: String,
+                                    stamp: String? = LiveState.buildStamp) -> Bool {
+        BuildFreshness.releaseIsNewer(latestVersion: release.version, publishedAt: release.publishedAt,
+                                      currentVersion: currentVersion, stamp: BuildFreshness.parse(stamp))
     }
 
     /// Turn a GitHub release body into a short, readable "what's new" for an inline preview: drop the

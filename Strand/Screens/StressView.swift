@@ -3,6 +3,7 @@ import Foundation
 import StrandDesign
 import StrandAnalytics
 import WhoopStore
+import StrandCore
 
 /// The shared explanation for an activity-masked gap on the Stress screen and hosted Today cards.
 /// Whole-phrase singular/plural variants keep the sentence natural in every catalog locale.
@@ -28,16 +29,24 @@ func stressActivityMaskedHoursCaption(_ count: Int) -> String? {
 //
 //        zRHR = (todayRHR − meanRHR) / sdRHR        // positive when RHR is UP
 //        zHRV = (meanHRV − todayHRV) / sdHRV        // positive when HRV is DOWN
-//        raw  = zRHR + zHRV                          // combined autonomic load
+//        raw  = (zRHR + zHRV) / sqrt(2 + 2ρ)        // combined load; ρ = their window correlation
 //        stress = 3 / (1 + e^(−raw))                // 0 calm · 1.5 baseline · 3 high
+//      (`StressMath.level`, the one daily formula the stored series uses too)
 //
 // Bands:  0–1 LOW · 1–2 MEDIUM · 2–3 HIGH.
 //
 // Everything is computed live from `repo.days` (+ the stored series), so the math
 // is fully inspectable — see the "How this is computed" card at the bottom.
 
+/// A stress level on the 0 to 3 scale with the reader's decimal mark. `StressTrace.formatLevel` alone always writes a
+/// point, so a German page read "0.5" beside "0,5".
+private func stressLevelText(_ value: Double) -> String { UnitFormatter.localizedMark(StressTrace.formatLevel(value)) }
+
 struct StressView: View {
     @EnvironmentObject var repo: Repository
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
 
     /// The stored 0–3 stress series ("my-whoop"), oldest→newest. Empty → derive.
     @State private var storedSeries: [(day: String, value: Double)] = []
@@ -73,7 +82,7 @@ struct StressView: View {
     @State private var modelSignature: StressInputs?
 
     var body: some View {
-        ScreenScaffold(title: "Stress", subtitle: "Autonomic load across your waking day",
+        ScreenScaffold(title: "Stress", subtitle: classicOnlySubtitle("Autonomic load across your waking day"),
                        // PERF (scroll): lazy column — byte-identical layout (LazyVStack == eager VStack
                        // alignment/spacing/header). The content is one inner eager VStack, so the staggered
                        // section reveal is unchanged; this only defers building that stack until it scrolls in.
@@ -81,18 +90,63 @@ struct StressView: View {
                        // The day-of-sky liquid backdrop, matching Today / Health / Live / Sleep / Trends: a
                        // fixed, full-bleed time-of-day sky behind the scroll content (does not scroll), so the
                        // Stress screen sits in the same liquid atmosphere as every other tab.
-                       topBackground: liquidScaffoldSky()) {
+                       topBackground: liquidScaffoldSky(),
+                       // Card-AI (#P11): "Ask coach" in the header, fed this screen's own read (today's
+                       // 0–3 stress, RHR/HRV vs baseline, the intraday peak). Only shows once connected.
+                       trailing: {
+                           HStack(spacing: 4) {
+                               ExplainerInfoButton(
+                                   title: String(localized: "What stress means here"),
+                                   text: String(localized: "NOOP reads stress from your heart. A higher resting pulse and more even gaps between beats than you usually have push it up, the reverse brings it down. It shows the load on your body, not your mood.")) {
+                                       ExplainerStressHearts()
+                                   }
+                               if let ctx = coachCardContext { CoachCardButton(context: ctx) }
+                           }
+                       }) {
             if let model {
                 content(model)
             } else if !loaded {
-                ComingSoon(what: "Reading your heart-rate variability and resting heart rate…")
+                ComingSoon.loading("Reading your heart-rate variability and resting heart rate…", title: "Reading your heart data")
             } else {
                 emptyState
             }
         }
+        .pagePicture("leaf.fill", accent: "wind", tint: StrandPalette.metricCyan)
         .onAppear { rebuildModelIfNeeded() }
         .onChangeCompat(of: repo.days) { _ in rebuildModelIfNeeded() }
         .task(id: repo.refreshSeq) { await load() }
+    }
+
+    /// The card's own context for the coach (#P11): today's 0–3 stress and band, RHR/HRV against the
+    /// 30-day baseline, and — when the day has enough intraday HR — the hourly peak/sustained-high read.
+    /// Built from data this screen already loaded, in plain English (the coach's context is English, like
+    /// every other block it reads). Nil until the model exists, which also hides the button until then.
+    private var coachCardContext: CoachCardContext? {
+        guard let model else { return nil }
+        var lines = [String(format: "Today's stress: %.1f of 3 (%@).", model.score, model.band.title)]
+        if let rhr = model.rhrToday {
+            var l = "Resting HR \(rhr) bpm"
+            if let d = model.rhrDelta { l += String(format: " (%+.0f vs 30-day baseline)", d) }
+            lines.append(l + ".")
+        }
+        if let hrv = model.hrvToday {
+            var l = String(format: "HRV %.0f ms", hrv)
+            if let d = model.hrvDelta { l += String(format: " (%+.0f vs baseline)", d) }
+            lines.append(l + ".")
+        }
+        if let daytime, let dayLine = AICoachEngine.daytimeStressLine(daytime) {
+            lines.append(dayLine + ".")
+        }
+        return CoachCardContext(
+            title: "Stress",
+            summary: lines.joined(separator: " "),
+            suggestions: [
+                String(localized: "Why is my stress like this today?"),
+                String(localized: "What can I do to bring it down?"),
+                String(localized: "Should I train today?"),
+            ],
+            requiredPurposes: [.coreBiometrics, .stress]
+        )
     }
 
     private func load() async {
@@ -116,12 +170,15 @@ struct StressView: View {
         let tz = TimeZone.current.secondsFromGMT(for: Date())
 
         guard let hr = await StressLoadCancellation.read({
-            await repo.hrSamples(from: from, to: to, limit: 200_000)
+            await repo.hrSamples(from: from, to: to, limit: Int.max)
         }) else { return }
         // Too few HR samples: empty the timeline AND clear the advanced readouts in lockstep. Without this
         // reset a later refresh that hits this path would leave the Advanced HRV card showing stale values
         // next to an empty timeline (the readouts are only recomputed past this guard).
-        guard hr.count >= DaytimeStress.minHourHRSamples else {
+        guard let movement = await StressLoadCancellation.read({
+            await repo.stressMovement(from: from, to: to)
+        }) else { return }
+        guard DaytimeStress.hasEnoughForAnHour(hr, watchDay: movement != nil) else {
             daytime = .empty
             stressIndex = nil
             freqHRV = nil
@@ -129,6 +186,11 @@ struct StressView: View {
         }
         guard let rr = await StressLoadCancellation.read({
             await repo.rrIntervals(from: from, to: to, limit: 200_000)
+        }) else { return }
+        // #84: the timeline scores only WHOOP 4.0 HR seconds with beats behind them (`HRBeatSupport`).
+        // Gated per source, so imported HR without R-R is never judged by the strap's beats.
+        guard let hrScored = await StressLoadCancellation.read({
+            await repo.beatSupportedHRSamples(from: from, to: to, limit: 200_000)
         }) else { return }
         // Wrist accelerometer for the motion gate: an ambulatory hour is EXERTION, not stress, so it
         // is masked rather than scored (DaytimeStress). Same store read as R-R; empty on hardware or
@@ -170,8 +232,8 @@ struct StressView: View {
         // priority honest.
         guard let timeline = await StressLoadCancellation.read({
             await runUnescalated(priority: .userInitiated) {
-                DaytimeStress.analyze(hr: hr, rr: rr, gravity: gravity, tzOffsetSeconds: tz, mode: mode,
-                                      includeTimeline: true)
+                DaytimeStress.analyze(hr: hrScored, rr: rr, gravity: gravity, tzOffsetSeconds: tz, mode: mode,
+                                      includeTimeline: true, movement: movement)
             }
         }) else { return }
         daytime = timeline
@@ -208,7 +270,7 @@ struct StressView: View {
         let signature = StressInputs(days: repo.days, stored: storedSeries)
         guard signature != modelSignature else { return }
         modelSignature = signature
-        model = StressModel(days: repo.days, stored: storedSeries)
+        model = StressModel(days: repo.days, stored: storedSeries, cut: .current())
     }
 
     // MARK: Loaded content
@@ -216,6 +278,197 @@ struct StressView: View {
     @ViewBuilder
     private func content(_ model: StressModel) -> some View {
         VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
+            if NoopVisualStyle.skin == .forge {
+                forgeSections(model)
+            } else {
+                classicSections(model)
+            }
+        }
+        // The sustained-stress suggestion opens the existing Breathe trainer in a sheet —
+        // in-app and passive (no alert / notification), inheriting the app environment.
+        .sheet(isPresented: $showBreathe) {
+            NavigationStack {
+                BreathingView()
+                    .toolbar {
+                        ToolbarItem {
+                            Button("Done") { showBreathe = false }
+                        }
+                    }
+            }
+            #if os(macOS)
+            .frame(width: 520, height: 760)
+            #endif
+        }
+    }
+
+    /// The new design's order (prototype board "StressFull"): the number with the day under it, the markers
+    /// as one list against the 30 days, the trend, then the extra readings and how it is worked out.
+    @ViewBuilder private func forgeSections(_ model: StressModel) -> some View {
+        forgeHero(model)
+        if daytime == nil {
+            daytimeLoading()
+        } else if let daytime, !daytime.scored.isEmpty {
+            daytimeSection(daytime)
+        }
+        if repo.activeDeviceIsAppleWatch { watchHourlyNote() }
+        VStack(alignment: .leading, spacing: NoopMetrics.gap) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Markers").font(Font.title3.weight(.bold)).foregroundStyle(StrandPalette.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text("vs your 30 days").font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+            }
+            forgeMarkers(model)
+        }
+        trendSection(model)
+        if hasAdvancedReadouts, !repo.activeDeviceIsAppleWatch {
+            advancedReadoutsCard()
+        }
+        methodologyCard(model)
+    }
+
+    /// The page's one graphic: today's number glowing in its band colour, where it sits on the three bands,
+    /// and the last two weeks on the same bands, so the number is read against its own recent past.
+    /// `StressTrace.formatLevel` keeps its point for the widget and the other platforms; this page prints
+    /// the reader's decimal mark.
+    private static func forgeLevel(_ value: Double) -> String {
+        stressLevelText(value).replacingOccurrences(of: ".", with: AppLanguage.activeLocale.decimalSeparator ?? ".")
+    }
+
+    private func forgeHero(_ model: StressModel) -> some View {
+        let tint = StressRamp.color(model.score)
+        let word = model.band.title.lowercased(with: AppLanguage.activeLocale).capitalized(with: AppLanguage.activeLocale)
+        return NoopCard {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center, spacing: 14) {
+                    // A ring like the score rings on Today, filled to the day's share of 3 in its band colour and
+                    // drawn in on appear, instead of the soft glow that read as a loose orb on a card.
+                    GlowRing(fraction: min(max(model.score, 0), 3) / 3, value: model.score,
+                             format: { Self.forgeLevel($0) }, color: tint,
+                             diameter: 112, lineWidth: 10, caption: String(localized: "of 3"))
+                        .frame(width: 112, height: 112)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(word).font(Font.title2.weight(.bold)).foregroundStyle(tint)
+                        if let asOf = model.staleDateText {
+                            Text("Last reading \(asOf)").font(StrandFont.footnote.weight(.semibold))
+                                .foregroundStyle(StrandPalette.statusWarningForeground)
+                        }
+                        Text(model.explanation).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                forgeBands(score: model.score)
+                if model.sparkValues.count > 1 {
+                    forgeRecent(model.sparkValues)
+                }
+            }
+        }
+    }
+
+    /// The three bands as one segmented bar with today's marker on it.
+    private func forgeBands(score: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                ZStack(alignment: .leading) {
+                    HStack(spacing: 3) {
+                        Capsule().fill(StressRamp.calm.opacity(0.85))
+                        Capsule().fill(StressRamp.steady.opacity(0.85))
+                        Capsule().fill(StressRamp.tense.opacity(0.85))
+                    }
+                    .frame(height: 10)
+                    Circle().fill(StrandPalette.textPrimary)
+                        .overlay(Circle().strokeBorder(StrandPalette.surfaceRaised, lineWidth: 3))
+                        .shadow(color: StressRamp.color(score).opacity(0.8), radius: 6)
+                        .frame(width: 22, height: 22)
+                        .offset(x: max(0, min(w - 22, w * min(max(score, 0), 3) / 3 - 11)))
+                }
+                .frame(height: 22)
+            }
+            .frame(height: 22)
+            HStack {
+                Text("calm").frame(maxWidth: .infinity, alignment: .leading)
+                Text("some").frame(maxWidth: .infinity, alignment: .center)
+                Text("high").frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "Stress \(Self.forgeLevel(score)) of 3"))
+    }
+
+    /// The last two weeks as bars on the same three bands, today brightest.
+    private func forgeRecent(_ values: [Double]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 4) {
+                ForEach(Array(values.enumerated()), id: \.offset) { i, v in
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(StressRamp.color(v).opacity(i == values.count - 1 ? 1 : 0.55))
+                        .frame(height: max(4, 54 * CGFloat(min(max(v, 0), 3) / 3)))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .frame(height: 54, alignment: .bottom)
+            Text("The last \(values.count) days").font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("The last \(values.count) days"))
+        .accessibilityValue(Text(values.map { Self.forgeLevel($0) }.joined(separator: ", ")))
+    }
+
+    private func forgeMarkers(_ model: StressModel) -> some View {
+        NoopCard(padding: 0) {
+            VStack(spacing: 0) {
+                forgeMarkerRow(String(localized: "Resting heart rate"), detail: model.staleDateText ?? String(localized: "this morning"),
+                               value: model.rhrToday.map { "\($0)" } ?? "—", unit: "bpm",
+                               chip: Self.forgeDeltaChip(model.rhrDelta, higherIsStress: true))
+                Divider().overlay(StrandPalette.hairline).padding(.leading, 16)
+                forgeMarkerRow(String(localized: "HRV"), detail: model.staleDateText ?? String(localized: "last night"),
+                               value: model.hrvToday.map { "\(Int($0.rounded()))" } ?? "—", unit: "ms",
+                               chip: Self.forgeDeltaChip(model.hrvDelta, higherIsStress: false))
+                Divider().overlay(StrandPalette.hairline).padding(.leading, 16)
+                forgeMarkerRow(String(localized: "Calm time"), detail: model.calmTimeCaption,
+                               value: model.calmTimeValue, unit: nil, chip: nil)
+            }
+        }
+    }
+
+    /// The same rule as the classic tiles: no chip without a delta, "usual" inside half a unit, otherwise
+    /// the change tinted by whether it points toward stress.
+    private static func forgeDeltaChip(_ delta: Double?, higherIsStress: Bool) -> (String, Color)? {
+        guard let delta else { return nil }
+        guard abs(delta) >= 0.5 else { return (String(localized: "usual"), StrandPalette.textTertiary) }
+        let up = delta > 0
+        let text = String(localized: "\(up ? "+" : "−")\(Int(abs(delta).rounded())) vs usual")
+        return (text, up == higherIsStress ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+    }
+
+    private func forgeMarkerRow(_ title: String, detail: String?, value: String, unit: String?, chip: (String, Color)?) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(StrandFont.body.weight(.semibold)).foregroundStyle(StrandPalette.textPrimary)
+                if let detail { Text(detail).font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary) }
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(value).font(StrandFont.rounded(20, weight: .bold)).foregroundStyle(StrandPalette.textPrimary)
+                    if let unit { Text(unit).font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary) }
+                }
+                if let chip {
+                    Text(chip.0).font(StrandFont.caption.weight(.semibold)).foregroundStyle(chip.1)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(Capsule().fill(chip.1.opacity(0.14)))
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func classicSections(_ model: StressModel) -> some View {
 
             // 1. HERO — the liquid stress-level vessel + band + one plain-English line, all in one card.
             heroCard(model)
@@ -224,7 +477,7 @@ struct StressView: View {
             // 1b. ADVANCED HRV readouts (additive, on-demand). A separate, clearly-labelled card
             //     that appears only when at least one engine returned a value. It sits BELOW the
             //     hero and never alters the hero, the markers or the timeline.
-            if hasAdvancedReadouts {
+            if hasAdvancedReadouts, !repo.activeDeviceIsAppleWatch {
                 advancedReadoutsCard()
                     .staggeredAppear(index: 1)
             }
@@ -248,6 +501,10 @@ struct StressView: View {
                 daytimeSection(daytime)
                     .staggeredAppear(index: 2)
             }
+            if repo.activeDeviceIsAppleWatch {
+                watchHourlyNote()
+                    .staggeredAppear(index: 2)
+            }
 
             // 4. Trend over the chosen window.
             trendSection(model)
@@ -256,22 +513,6 @@ struct StressView: View {
             // 5. Transparency — how the number is built.
             methodologyCard(model)
                 .staggeredAppear(index: 4)
-        }
-        // The sustained-stress suggestion opens the existing Breathe trainer in a sheet —
-        // in-app and passive (no alert / notification), inheriting the app environment.
-        .sheet(isPresented: $showBreathe) {
-            NavigationStack {
-                BreathingView()
-                    .toolbar {
-                        ToolbarItem {
-                            Button("Done") { showBreathe = false }
-                        }
-                    }
-            }
-            #if os(macOS)
-            .frame(width: 520, height: 760)
-            #endif
-        }
     }
 
     // MARK: 3 · Daytime timeline (intraday, same 0–3 proxy)
@@ -315,7 +556,7 @@ struct StressView: View {
                         let drawnPeak = day.timeline.filter { $0.level != nil }
                             .max { ($0.level ?? 0) < ($1.level ?? 0) }
                         if let peak = drawnPeak, let lvl = peak.level {
-                            Text("peak \(StressTrace.formatLevel(lvl)) · \(hourLabel(peak.hour))")
+                            Text("peak \(stressLevelText(lvl)) · \(hourLabel(peak.hour))")
                                 .font(StrandFont.captionNumber)
                                 .foregroundStyle(StressRamp.color(lvl))
                         }
@@ -370,7 +611,7 @@ struct StressView: View {
     private func timelineTrailing(_ day: DaytimeStress.Result) -> String {
         let n = day.scored.count
         guard let mean = day.dayMean else { return String(localized: "\(n)h") }
-        return String(localized: "avg \(StressTrace.formatLevel(mean)) · \(n)h")
+        return String(localized: "avg \(stressLevelText(mean)) · \(n)h")
     }
 
     /// The timeline's explanatory line, honest about WHICH reference each hour was scored against —
@@ -432,6 +673,17 @@ struct StressView: View {
                     StatePill("\(model.band.title)", tone: model.band.tone, showsDot: true)
                 }
 
+                if NoopVisualStyle.skin == .forge {
+                    // The new design: the number on its scale across the card, the sentence under it. The
+                    // band word is the pill's alone, so it is not repeated beside the number.
+                    VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                        StressHeroGauge(score: model.score, tint: StressRamp.color(model.score))
+                        Text(model.explanation)
+                            .font(StrandFont.subhead)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
                 HStack(alignment: .center, spacing: NoopMetrics.space5) {
                     // The stress-level vessel: fills to score/3, tinted to the live band, the value
                     // counting up over it. Taps splash the gauge (the numeral is hit-transparent).
@@ -449,6 +701,7 @@ struct StressView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
+                }
                 }
             }
         }
@@ -476,7 +729,7 @@ struct StressView: View {
                 HStack {
                     Text("Advanced HRV").strandOverline()
                     Spacer()
-                    Text("on demand · today's R-R")
+                    Text("on demand · today's heartbeats")
                         .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textTertiary)
                 }
@@ -489,9 +742,9 @@ struct StressView: View {
                     // Baevsky Stress Index, a whole number; higher means a more rigid, stressed rhythm.
                     if let si = stressIndex {
                         StatTile(
-                            label: "Baevsky Stress Index",
+                            label: "Rhythm tension",
                             value: "\(Int(si.si.rounded()))",
-                            caption: String(localized: "Autonomic rigidity from your heart-rate rhythm. Higher means a more rigid, stressed rhythm."),
+                            caption: String(localized: "How rigid your heart rhythm is. Higher means a tenser, more stressed rhythm. Exact method: Baevsky stress index."),
                             accent: StressRamp.tense
                         )
                     }
@@ -501,23 +754,23 @@ struct StressView: View {
                     if let f = freqHRV {
                         if let ratio = f.lfhf {
                             StatTile(
-                                label: "Autonomic balance (LF/HF)",
+                                label: "Alert or at rest",
                                 value: StressTrace.formatRatio(ratio),
-                                caption: String(localized: "Sympathetic vs parasympathetic tone from frequency-domain HRV. Higher leans sympathetic (stress-ward)."),
+                                caption: String(localized: "Whether your body leans to alert or to rest, read from your heart rhythm. Higher leans to alert. Exact method: LF/HF ratio."),
                                 accent: StressRamp.steady
                             )
                         } else if f.hf > 0 {
                             StatTile(
-                                label: "HF power",
+                                label: "Rest signal",
                                 value: "\(Int(f.hf.rounded()))",
-                                caption: String(localized: "Parasympathetic (rest) band of your HRV."),
+                                caption: String(localized: "The part of your heart rhythm that grows when your body rests. Exact method: HF power."),
                                 accent: StressRamp.steady
                             )
                         }
                     }
                 }
 
-                Text("These are extra, on-demand HRV lenses computed from today's R-R intervals. They are informational and do not change the stress score above.")
+                Text("These extra readings come from the timing of today's heartbeats. They are for information and do not change the stress score above.")
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -536,7 +789,7 @@ struct StressView: View {
             // Today's stress value, with its band as the caption.
             StatTile(
                 label: "Stress",
-                value: StressTrace.formatLevel(model.score),
+                value: stressLevelText(model.score),
                 caption: String(localized: "of 3 · \(model.band.title)"),
                 accent: StressRamp.color(model.score),
                 sparkline: model.sparkValues.count > 1 ? model.sparkValues : nil,
@@ -618,7 +871,7 @@ struct StressView: View {
                 ChartCard(
                     title: "Stress · \(range.label)",
                     subtitle: String(localized: "Daily 0-3 proxy"),
-                    trailing: String(localized: "avg \(StressTrace.formatLevel(avg))"),
+                    trailing: String(localized: "avg \(stressLevelText(avg))"),
                     tint: StressRamp.calm
                 ) {
                     TrendChart(
@@ -627,20 +880,21 @@ struct StressView: View {
                         valueRange: 0...3,
                         showsArea: true,
                         height: NoopMetrics.chartHeight,
-                        valueFormat: { StressTrace.formatLevel($0) },
+                        valueFormat: { stressLevelText($0) },
                         accessibilityLabel: String(localized: "Stress trend"),
                         yDomain: 0...yTop
                     )
                 } footer: {
                     ChartFooter([
-                        ("Today", StressTrace.formatLevel(model.score)),
-                        ("Average", StressTrace.formatLevel(avg)),
+                        (model.staleDateText == nil ? "Today" : "Last", stressLevelText(model.score)),
+                        ("Average", stressLevelText(avg)),
                         ("Days", "\(points.count)"),
                     ])
                 }
-                // The one segmented control. Its eight options use the shared adaptive-width mode so
-                // the control stays inside the same page gutter as the chart on compact iPhones.
-                SegmentedPillControl(ExploreRange.allCases, selection: $range,
+                // The one segmented control. Uses the shared adaptive-width mode (upstream #743/#748) so
+                // it stays inside the same page gutter as the chart on compact iPhones, over the fork's
+                // curated `displayCases` set (not upstream's `allCases`).
+                SegmentedPillControl(ExploreRange.displayCases, selection: $range,
                                      adaptsToAvailableWidth: true) { $0.label }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
@@ -704,7 +958,26 @@ struct StressView: View {
     // MARK: Empty state
 
     private var emptyState: some View {
-        ComingSoon(what: "No stress history yet. Import your WHOOP export in Data Sources to see it.")
+        if repo.activeDeviceIsAppleWatch {
+            return AnyView(ComingSoon(what: "No stress history yet. The daily stress score appears after a few nights of heart rate from your wearable (\(HealthWearableSourceSettings.displayName())).",
+                                      symbol: "heart.text.square", action: nil))
+        }
+        return AnyView(ComingSoon(what: "No stress history yet. Import your WHOOP export in Data Sources to see it.",
+                   action: ("Open Data Sources", { router.openDataSources() })))
+    }
+
+    /// Under the hour-by-hour view while a wearable read through Apple Health is the active device: its hours are
+    /// estimated from a reading every few minutes (`DaytimeStress.minSparseHourReadings`), so the view says so.
+    private func watchHourlyNote() -> some View {
+        StrandCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Hour by hour, estimated").font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                Text("Your wearable (\(HealthWearableSourceSettings.displayName())) reads your pulse every few minutes. Each hour is estimated from those readings, and hours you walked are left out. An hour with too few readings stays empty.")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -721,6 +994,38 @@ private struct StressHeroGauge: View {
     private var frac: Double { max(0, min(1, score / 3.0)) }
 
     var body: some View {
+        if NoopVisualStyle.skin == .forge { scale } else { vessel }
+    }
+
+    /// The redesign's reading: the level as a large number on a 0 to 3 track in the stress ramp, with the
+    /// day's position marked. Same score, no dark vessel.
+    private var scale: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(stressLevelText(score))
+                    .font(StrandFont.rounded(34, weight: .bold))
+                    .foregroundStyle(StrandPalette.textPrimary)
+                Text("of 3").font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(LinearGradient(colors: [StressRamp.calm.opacity(0.35), StressRamp.color(1.5).opacity(0.35),
+                                                      StressRamp.color(3).opacity(0.35)], startPoint: .leading, endPoint: .trailing))
+                        .frame(height: 10)
+                    Circle().fill(tint)
+                        .overlay(Circle().strokeBorder(StrandPalette.surfaceRaised, lineWidth: 3))
+                        .frame(width: 20, height: 20)
+                        .offset(x: max(0, min(geo.size.width - 20, geo.size.width * frac - 10)))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "Stress \(stressLevelText(score)) of 3"))
+    }
+
+    private var vessel: some View {
         ZStack {
             LiquidVessel(value: frac, tint: tint, animated: true)
                 .frame(width: 104, height: 104)
@@ -729,7 +1034,7 @@ private struct StressHeroGauge: View {
                 // so the score is passed straight through — no external roll state needed.
                 CountUpText(
                     value: score,
-                    format: { StressTrace.formatLevel($0) },
+                    format: { stressLevelText($0) },
                     font: StrandFont.rounded(34, weight: .bold),
                     color: .white
                 )
@@ -741,7 +1046,7 @@ private struct StressHeroGauge: View {
             .allowsHitTesting(false)   // taps fall through to the vessel → splash
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "Stress \(StressTrace.formatLevel(score)) of 3"))
+        .accessibilityLabel(String(localized: "Stress \(stressLevelText(score)) of 3"))
     }
 }
 
@@ -787,19 +1092,21 @@ enum StressRamp {
     /// Band anchors, lifted from the shared palette (no hard-coded hex). These are the
     /// blue / green / amber the totals legend and band dots use, kept in lock-step with
     /// the gauge gradient below.
-    static let calm    = StrandPalette.accent         // #60A0E0 — calm WHOOP blue
-    static let steady  = StrandPalette.statusPositive // #03E095 — balanced WHOOP green
-    static let tense   = StrandPalette.statusWarning  // #F0A020 — high WHOOP amber
+    /// Under the new design the accent is the Forge rust, which reads as alarm, so the bands take the
+    /// app's own meaning colours instead: Charge green for calm, amber in between, red for high.
+    static var calm: Color { NoopVisualStyle.skin == .forge ? StrandPalette.chargeColor : StrandPalette.accent }      // #60A0E0 — calm WHOOP blue
+    static var steady: Color { NoopVisualStyle.skin == .forge ? StrandPalette.metricAmber : StrandPalette.statusPositive } // #03E095 — balanced WHOOP green
+    static var tense: Color { NoopVisualStyle.skin == .forge ? StrandPalette.statusCritical : StrandPalette.statusWarning }  // #F0A020 — high WHOOP amber
 
     /// The 3-stop gauge ramp, evenly spaced (blue → green → amber).
-    static let stops: [Gradient.Stop] = [
-        .init(color: calm,   location: 0.00),
-        .init(color: steady, location: 0.50),
-        .init(color: tense,  location: 1.00),
-    ]
+    static var stops: [Gradient.Stop] {
+        [.init(color: calm,   location: 0.00),
+         .init(color: steady, location: 0.50),
+         .init(color: tense,  location: 1.00)]
+    }
 
     /// The blue→green→amber gauge gradient, built from the WHOOP band anchors above.
-    static let gradient = Gradient(stops: stops)
+    static var gradient: Gradient { Gradient(stops: stops) }
 
     /// Sample the ramp at a 0–3 stress score.
     static func color(_ score: Double) -> Color {
@@ -842,11 +1149,22 @@ struct StressModel {
     let calmTimeValue: String    // e.g. "58%"
     let calmTimeCaption: String  // e.g. "of last 30 days"
     let usingStored: Bool        // true when today's value came from the stored series
-    /// The Buchheit autonomic quadrant behind today's derived score (nil for a stored/cold-start day).
+    /// The day the reading belongs to: the newest day with a resting HR, an HRV or a stored value.
+    let day: String
+
+    /// The reading's date when it is not today's, so an old reading is never shown as "this morning" (photo round
+    /// 2026-12-08: values from ten days back read as today's while Health said no measurements this week).
+    var staleDateText: String? {
+        guard day != Repository.localDayKey(Date()), let date = Self.dayParser.date(from: day) else { return nil }
+        var style = Date.FormatStyle(date: .abbreviated, time: .omitted)
+        style.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        return date.formatted(style)
+    }
+    /// The Buchheit autonomic quadrant for the scored day's resting HR and HRV (nil on a cold-start day).
     let quadrant: DailyStressEngine.Quadrant?
     /// The sustained baseline-shift readout — surfaced SEPARATELY from the score (a sustained supplement /
     /// training / illness load reads as a *shifted baseline*, not acute daily stress). Nil until there's
-    /// enough long history, or on a stored day.
+    /// enough long history.
     let chronicShift: DailyStressEngine.ChronicShift?
 
     /// Last up-to-14 trend values, for the hero tile sparkline.
@@ -862,109 +1180,78 @@ struct StressModel {
 
     /// Build from oldest→newest daily metrics plus any stored "stress" series.
     /// Returns nil only when there is no usable signal at all.
-    init?(days: [DailyMetric], stored: [(day: String, value: Double)]) {
-        // Stored values keyed by day, clamped to 0–3.
-        let storedByDay: [String: Double] = Dictionary(
-            stored.map { ($0.day, min(max($0.value, 0), 3)) },
-            uniquingKeysWith: { _, b in b }
-        )
+    init?(days: [DailyMetric], stored: [(day: String, value: Double)], cut: StressMath.Cut) {
+        // One resolver for both phones (`StressMath.daily`; Android reads it through `stress.daily`): the #543
+        // carry, stored values clamped to 0–3 first, else the daily formula against the scored day's window
+        // after the recalibration cut, and the comparable trend.
+        guard let reading = StressMath.daily(
+            days: days,
+            stored: Dictionary(stored.map { ($0.day, $0.value) }, uniquingKeysWith: { _, b in b }),
+            cut: cut
+        ) else { return nil }
 
-        // Carry (#543): today's own row is often vitals-less until the overnight is analyzed —
-        // especially right after an app update relaunches and re-runs the pass — so score the NEWEST
-        // day that actually carries usable signal (RHR/HRV, or a stored/imported stress value) instead of
-        // calibrating, the same last-night carry every other Today vital uses. The predicate mirrors the
-        // storedToday||derived gate below, so an imported stress-only latest day is still honored (not
-        // skipped). Falls back to the last row when no day has any signal (cold start).
-        guard let idx = days.lastIndex(where: {
-            $0.restingHr != nil || $0.avgHrv != nil || storedByDay[$0.day] != nil
-        }) ?? days.indices.last
-        else { return nil }   // no days at all
-        let today = days[idx]
-
-        // Baseline window: up to 30 days ending the day BEFORE the scored day, so it's measured
-        // against its own recent past rather than itself.
-        let baseline = idx > 0 ? Array(days[0..<idx].suffix(30)) : []
-
-        let rhrBase = baseline.compactMap { $0.restingHr }.map(Double.init)
-        let hrvBase = baseline.compactMap { $0.avgHrv }
-
-        let meanRHR = StressMath.mean(rhrBase)
-        let sdRHR   = StressMath.std(rhrBase, mean: meanRHR)
-        let meanHRV = StressMath.mean(hrvBase)
-        let sdHRV   = StressMath.std(hrvBase, mean: meanHRV)
-
-        let rhrT = today.restingHr.map(Double.init)
-        let hrvT = today.avgHrv
-
-        // Resolve today's score: prefer a stored (imported) value; else the DailyStressEngine
-        // (dual-baseline, coupled, log-domain); else the legacy StressMath path for a cold-start day the
-        // engine can't yet score (< its minimum baseline). The engine also yields today's autonomic
-        // quadrant + the separate chronic-shift readout.
-        // One batch pass scores every day against its OWN prior baseline (sorts once) — reused for both
-        // today's headline and the whole trend below.
+        // Fork: DailyStressEngine (dual-baseline, coupled, log-domain) scores every day against its OWN prior
+        // baseline in one batch pass. It wins over Forge's single-window `StressMath.level` for any day with no
+        // stored (imported) value; a day the engine cannot score yet (< its minimum baseline) keeps the
+        // StressMath reading. The engine also yields the autonomic quadrant and the separate chronic-shift
+        // readout. It has no per-metric recalibration cut, so it only sees nights from the later of the two
+        // cuts on: after a "Recalibrate baseline" it waits for a fresh baseline and the cut-aware StressMath
+        // reading carries the screen meanwhile.
+        let engineCutDay = [cut.hrvFirstNight, cut.rhrFirstNight].compactMap { $0 }.max()
+        let engineDays = engineCutDay.map { c in days.filter { $0.day >= c } } ?? days
         let engineByDay: [String: DailyStressEngine.DailyStress] = Dictionary(
-            DailyStressEngine.evaluateSeries(days: days).map { ($0.day, $0.stress) },
+            DailyStressEngine.evaluateSeries(days: engineDays).map { ($0.day, $0.stress) },
             uniquingKeysWith: { a, _ in a })
-        let engineToday = engineByDay[today.day]
-        let derivedAvailable = (rhrT != nil && meanRHR != nil) || (hrvT != nil && meanHRV != nil)
-        let storedToday = storedByDay[today.day]
-        guard storedToday != nil || engineToday != nil || derivedAvailable else { return nil }
+        let storedDays = Set(stored.map { $0.day })
+        let engineToday = engineByDay[reading.day]
 
-        let legacyDerived: Double? = derivedAvailable
-            ? StressMath.squash(StressMath.rawScore(
-                rhrToday: rhrT, meanRHR: meanRHR, sdRHR: sdRHR,
-                hrvToday: hrvT, meanHRV: meanHRV, sdHRV: sdHRV))
-            : nil
-        let derivedToday: Double? = engineToday?.score ?? legacyDerived
-
-        let s = storedToday ?? derivedToday ?? 1.5
-        self.usingStored = storedToday != nil
+        // Forge persists NOOP's own proxy rows into the same "my-whoop" stress series an import writes, so a
+        // stored value keeps the headline (it is what the chart and Android read) and the engine scores only
+        // days with nothing stored yet.
+        let s = reading.usingStored ? reading.score : (engineToday?.score ?? reading.score)
+        self.usingStored = reading.usingStored
+        self.day = reading.day
         self.score = s
         self.band = StressBand(score: s)
-        self.rhrToday = today.restingHr
-        self.hrvToday = hrvT
-        self.rhrDelta = (rhrT != nil && meanRHR != nil) ? (rhrT! - meanRHR!) : nil
-        self.hrvDelta = (hrvT != nil && meanHRV != nil) ? (hrvT! - meanHRV!) : nil
-        // Quadrant + chronic-shift apply only to an engine-derived score, not a stored/import day.
-        self.quadrant = storedToday == nil ? engineToday?.quadrant : nil
-        self.chronicShift = storedToday == nil ? engineToday?.chronicShift : nil
+        self.rhrToday = reading.rhrToday
+        self.hrvToday = reading.hrvToday
+        self.rhrDelta = reading.rhrDelta
+        self.hrvDelta = reading.hrvDelta
+        // Quadrant + chronic-shift are context read from the day's resting HR and HRV, so they are kept even when
+        // the headline number came from the stored series.
+        self.quadrant = engineToday?.quadrant
+        self.chronicShift = engineToday?.chronicShift
 
-        var explanationText = StressMath.explanation(
-            band: self.band,
-            rhrDelta: self.rhrDelta,
-            hrvDelta: self.hrvDelta,
-            usingStored: self.usingStored
-        )
+        // The verdicts speak about today ("a great day to push"); an older reading gets a sentence that says what it
+        // is instead, so a ten-day-old calm night never reads as advice for today (photo round 2026-12-08).
+        let isCurrentReading = reading.day == Repository.localDayKey(Date())
+        var explanationText = isCurrentReading
+            ? StressMath.explanation(
+                band: self.band,
+                rhrDelta: self.rhrDelta,
+                hrvDelta: self.hrvDelta,
+                usingStored: self.usingStored
+            )
+            : String(localized: "This is your last reading, not today's. Wear the strap tonight for a current one.")
         // Surface a SUSTAINED baseline shift as CONTEXT — never folded into the number. A low daily
         // score sitting on top of a suppressed baseline is a shifted "normal", not calm; and a real
         // sustained load stays visible instead of being defined away once the short baseline adapts.
-        if let cs = self.chronicShift, cs.isSustainedLoad {
+        if isCurrentReading, let cs = self.chronicShift, cs.isSustainedLoad {
             explanationText += " Your resting HRV has held about \(Int(cs.hrvPctBelowLongTerm.rounded()))% "
                 + "below your 60-day normal — a sustained autonomic shift (a supplement, a heavy training "
                 + "block, or getting run down can all do this), not just today."
         }
         self.explanation = explanationText
 
-        // Full daily history: a stored value if present, else the engine's score for THAT day — each day
-        // vs its OWN contemporaneous dual baseline (fixing the old line, which re-scored all history
-        // against today's single baseline), else the legacy proxy for an early day the engine can't score.
-        var pts: [TrendPoint] = []
-        for d in days {
-            guard let date = Self.dayParser.date(from: d.day) else { continue }
-            if let v = storedByDay[d.day] {
-                pts.append(TrendPoint(date: date, value: v)); continue
-            }
-            if let e = engineByDay[d.day] {
-                pts.append(TrendPoint(date: date, value: e.score)); continue
-            }
-            let dRHR = d.restingHr.map(Double.init)
-            let dHRV = d.avgHrv
-            guard (dRHR != nil && meanRHR != nil) || (dHRV != nil && meanHRV != nil) else { continue }
-            let r = StressMath.rawScore(
-                rhrToday: dRHR, meanRHR: meanRHR, sdRHR: sdRHR,
-                hrvToday: dHRV, meanHRV: meanHRV, sdHRV: sdHRV
-            )
-            pts.append(TrendPoint(date: date, value: StressMath.squash(r)))
+        // Full daily history: a stored value if present, else the engine's score for THAT day — each day vs its
+        // OWN contemporaneous dual baseline — else StressMath's point against the scored day's window.
+        let mathTrend = Dictionary(reading.trend.map { ($0.day, $0.value) }, uniquingKeysWith: { _, b in b })
+        let pts: [TrendPoint] = days.compactMap { d in
+            let value: Double?
+            if storedDays.contains(d.day) { value = mathTrend[d.day] }
+            else { value = engineByDay[d.day]?.score ?? mathTrend[d.day] }
+            guard let v = value, let date = Self.dayParser.date(from: d.day) else { return nil }
+            return TrendPoint(date: date, value: v)
         }
         self.fullTrend = pts
 
@@ -976,48 +1263,15 @@ struct StressModel {
         } else {
             let calm = recent.filter { $0.value < 1.0 }.count
             let pct = Int((Double(calm) / Double(recent.count) * 100).rounded())
-            self.calmTimeValue = "\(pct)%"
+            self.calmTimeValue = UnitFormatter.percentText("\(pct)")
             self.calmTimeCaption = String(localized: "low-stress days · \(recent.count)d")
         }
     }
 }
 
-// MARK: - Stress math (pure, testable helpers)
+// MARK: - Stress explanation (localised copy over the core `StressMath`)
 
-enum StressMath {
-    static func mean(_ xs: [Double]) -> Double? {
-        guard !xs.isEmpty else { return nil }
-        return xs.reduce(0, +) / Double(xs.count)
-    }
-
-    /// Population standard deviation; 0 when there's no spread.
-    static func std(_ xs: [Double], mean m: Double?) -> Double {
-        guard let m, xs.count > 1 else { return 0 }
-        let v = xs.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Double(xs.count)
-        return v.squareRoot()
-    }
-
-    /// Combined autonomic z-score. RHR-up and HRV-down both push it positive.
-    static func rawScore(
-        rhrToday: Double?, meanRHR: Double?, sdRHR: Double,
-        hrvToday: Double?, meanHRV: Double?, sdHRV: Double
-    ) -> Double {
-        var sum = 0.0
-        if let r = rhrToday, let m = meanRHR, sdRHR > 0.0001 {
-            sum += (r - m) / sdRHR            // up = stress
-        }
-        if let h = hrvToday, let m = meanHRV, sdHRV > 0.0001 {
-            sum += (m - h) / sdHRV            // down = stress
-        }
-        return sum
-    }
-
-    /// Logistic squash of the raw z-sum onto 0–3 (baseline 0 → 1.5).
-    static func squash(_ raw: Double) -> Double {
-        let s = 3.0 / (1.0 + exp(-raw))
-        return min(max(s, 0), 3)
-    }
-
+extension StressMath {
     static func explanation(band: StressBand, rhrDelta: Double?, hrvDelta: Double?, usingStored: Bool) -> String {
         let rhrUp = (rhrDelta ?? 0) > 1.0
         let rhrDn = (rhrDelta ?? 0) < -1.0
@@ -1195,7 +1449,7 @@ struct DaytimeLoadLine: View {
     private var accessibilitySummary: String {
         let scored = hours.compactMap { p in p.level.map { (p.hour, $0) } }
         guard !scored.isEmpty else { return String(localized: "No intraday stress data yet today.") }
-        let parts = scored.map { "\($0.0):00 \(StressTrace.formatLevel($0.1))" }
+        let parts = scored.map { "\($0.0):00 \(stressLevelText($0.1))" }
         return String(localized: "Autonomic load today: \(parts.joined(separator: ", "))")
     }
 }
@@ -1373,7 +1627,7 @@ private struct StressPreviewHarness: View {
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: NoopMetrics.gap)],
                           alignment: .leading, spacing: NoopMetrics.gap) {
-                    StatTile(label: "Stress", value: StressTrace.formatLevel(score),
+                    StatTile(label: "Stress", value: stressLevelText(score),
                              caption: "of 3 · \(band.title)", accent: StressRamp.color(score))
                     StatTile(label: "Resting HR", value: "54 bpm", accent: StrandPalette.metricRose,
                              delta: "+3 vs base", deltaColor: StrandPalette.statusWarning)
@@ -1386,11 +1640,11 @@ private struct StressPreviewHarness: View {
                 ChartCard(title: "Stress · M", subtitle: "Daily 0-3 proxy", trailing: "avg 1.5") {
                     TrendChart(points: sampleStressTrend(30), gradient: StressRamp.gradient,
                                valueRange: 0...3, showsArea: true, height: NoopMetrics.chartHeight,
-                               valueFormat: { StressTrace.formatLevel($0) })
+                               valueFormat: { stressLevelText($0) })
                 } footer: {
-                    ChartFooter([("Today", StressTrace.formatLevel(score)), ("Average", "1.5"), ("Days", "30")])
+                    ChartFooter([("Today", stressLevelText(score)), ("Average", "1.5"), ("Days", "30")])
                 }
-                SegmentedPillControl(ExploreRange.allCases, selection: $range,
+                SegmentedPillControl(ExploreRange.displayCases, selection: $range,
                                      adaptsToAvailableWidth: true) { $0.label }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }

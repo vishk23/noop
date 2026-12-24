@@ -2,6 +2,10 @@
 // Every test here drives the zlib-backed raw outbox (pruneRaw / RawBatchMeta), which exists only
 // where Compression does. Same treatment RawOutboxTests gets, for the same reason.
 import XCTest
+import GRDB
+#if canImport(SQLite3)
+import SQLite3
+#endif
 import WhoopProtocol
 @testable import WhoopStore
 
@@ -81,5 +85,28 @@ final class PruneTests: XCTestCase {
         XCTAssertEqual(pruned, 0)
     }
 
+    #if canImport(SQLite3)
+    /// The byte cap evicts in chunks: one SQL variable per evicted row failed once the backlog passed the
+    /// connection's variable limit (32,766 by default), and the outbox then never shrank again. The limit is
+    /// lowered here so the test stays small.
+    func testEvictionOfMoreRowsThanTheVariableLimit() async throws {
+        let store = try await WhoopStore.inMemory()
+        try await store.upsertDevice(id: "dev1", mac: nil, name: nil)
+        try await store.registryWriter.write { db in
+            sqlite3_limit(db.sqliteConnection, SQLITE_LIMIT_VARIABLE_NUMBER, 600)
+            for i in 0..<1301 {
+                try db.execute(sql: """
+                    INSERT INTO rawBatch (batchId, deviceId, capturedAt, deviceClockRef, wallClockRef, startTs, endTs,
+                                          frameCount, byteSize, framesBlob)
+                    VALUES (?, 'dev1', ?, 0, 0, 0, 0, 1, 10, x'00')
+                    """, arguments: ["b\(i)", i])
+            }
+        }
+        let pruned = try await store.pruneRaw(now: 1_000, keepWindowSeconds: 1_000_000, maxUnsyncedBytes: 10)
+        XCTAssertEqual(pruned, 1300)
+        let ids = try await store.allBatchIdsForTest()
+        XCTAssertEqual(ids, ["b1300"], "the newest batch fits the cap")
+    }
+    #endif
 }
 #endif

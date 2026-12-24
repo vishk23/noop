@@ -1,4 +1,42 @@
 import Foundation
+import StrandDesign
+
+/// Energy payload prepared by the app. Kept independent of StrandAnalytics so the widget extension
+/// remains a tiny App-Group reader and never opens the database or links the analytics package.
+public struct WidgetEnergySnapshot: Codable, Equatable {
+    public var day: String
+    public var totalKcal: Int?
+    public var activeKcal: Int?
+    public var basalKcal: Int?
+    /// Everyday burn (sitting, standing, small things above resting). Optional so older snapshots decode.
+    public var everydayKcal: Int?
+    public var projectedKcal: Int?
+    public var source: String
+    public var confidence: String
+    public var rawWhoopKcal: Int?
+    public var uncertaintyPercent: Int?
+    /// Multiplier ×1000, e.g. 1080 = ×1.080. Integer keeps rendered-content comparisons stable.
+    public var calibrationFactorPermille: Int?
+    public var asOf: Date
+
+    public init(day: String, totalKcal: Int?, activeKcal: Int?, basalKcal: Int?,
+                projectedKcal: Int?, source: String, confidence: String,
+                rawWhoopKcal: Int? = nil, uncertaintyPercent: Int? = nil,
+                calibrationFactorPermille: Int? = nil, asOf: Date, everydayKcal: Int? = nil) {
+        self.day = day
+        self.everydayKcal = everydayKcal
+        self.totalKcal = totalKcal
+        self.activeKcal = activeKcal
+        self.basalKcal = basalKcal
+        self.projectedKcal = projectedKcal
+        self.source = source
+        self.confidence = confidence
+        self.rawWhoopKcal = rawWhoopKcal
+        self.uncertaintyPercent = uncertaintyPercent
+        self.calibrationFactorPermille = calibrationFactorPermille
+        self.asOf = asOf
+    }
+}
 
 /// Small, Codable glance snapshot shared between the iOS app and its widget/Live-Activity extension
 /// via an App Group. The app writes it; the widget reads it. Keeping it tiny avoids any cross-process
@@ -21,6 +59,8 @@ public struct WidgetSnapshot: Codable, Equatable {
     public var effortDisplay: String?
     /// True when `effortDisplay` is on WHOOP's 0–21 axis; false/nil means 0–100. Accessibility only.
     public var effortWhoop: Bool?
+    /// Today's energy expenditure. Optional so every snapshot written by an older app still decodes.
+    public var energy: WidgetEnergySnapshot?
     /// The last `HrTrace.windowSec` of heart rate, one point per minute, for the trace widget (#1957).
     ///
     /// Folded in by `save()` rather than by the callers that build a snapshot, which is the twin of the
@@ -40,12 +80,28 @@ public struct WidgetSnapshot: Codable, Equatable {
     /// so the widget cannot show yesterday's afternoon under today's date while waiting for the first
     /// scorable hour after midnight.
     public var stressDay: Int?
+    /// The day the rings describe (`yyyy-MM-dd`), the one the watch labels its recency by (`scoreDay`). Optional so
+    /// an older snapshot still decodes; without it no widget claims an age.
+    public var scoreDay: String?
+    /// The night a carried Charge comes from, when Charge is not today's own (Today's "Last night").
+    public var chargeDay: String?
+    /// The day Rest is read from when today has no row yet.
+    public var restDay: String?
+    /// While Charge is still learning its baseline, the nights it needs before the first one, so a widget says when
+    /// instead of an empty ring. Nil in every other state and in a snapshot written by an older build.
+    public var chargeNightsLeft: Int?
 
     public init(recovery: Int?, bpm: Int?, batteryPct: Int?, bonded: Bool, updated: Date,
                 effort: Int? = nil, rest: Int? = nil, hrv: Int? = nil, restingHr: Int? = nil,
                 effortDisplay: String? = nil, effortWhoop: Bool? = nil,
+                energy: WidgetEnergySnapshot? = nil,
                 hrSeries: [HrPoint]? = nil, stressSeries: [StressPoint]? = nil,
-                stressDay: Int? = nil) {
+                stressDay: Int? = nil, scoreDay: String? = nil, chargeDay: String? = nil, restDay: String? = nil,
+                chargeNightsLeft: Int? = nil) {
+        self.chargeNightsLeft = chargeNightsLeft
+        self.scoreDay = scoreDay
+        self.chargeDay = chargeDay
+        self.restDay = restDay
         self.recovery = recovery
         self.bpm = bpm
         self.batteryPct = batteryPct
@@ -57,6 +113,7 @@ public struct WidgetSnapshot: Codable, Equatable {
         self.restingHr = restingHr
         self.effortDisplay = effortDisplay
         self.effortWhoop = effortWhoop
+        self.energy = energy
         self.hrSeries = hrSeries
         self.stressSeries = stressSeries
         self.stressDay = stressDay
@@ -88,49 +145,27 @@ public struct WidgetSnapshot: Codable, Equatable {
                                        to: calendar.startOfDay(for: date)).day ?? 0
     }
 
-    /// App Group suite the app and widget both use. Injected from the `APP_GROUP_ID` build setting
-    /// (see project.yml) via the `AppGroupIdentifier` Info.plist key, so the value lives in exactly
-    /// one place rather than being duplicated here. Must match the `com.apple.security.application-groups`
-    /// entitlement on both targets (which also reads `$(APP_GROUP_ID)`). If the entitlement is missing on
-    /// either side, `UserDefaults(suiteName:)` returns nil and every consumer (PendingIntents,
-    /// WidgetSnapshot.publish, Live Activity) silently no-ops — see `assertGroupProvisioned` for the
-    /// debug-time canary. The fallback is the canonical upstream group and only applies if the Info.plist
-    /// key is somehow absent (each process reads its OWN bundle, so the app and the widget extension
-    /// each carry the key in their generated Info.plist).
-    public static let suiteName: String = {
-        resolveSuiteName(infoDictionary: Bundle.main.infoDictionary ?? [:])
-    }()
+    /// App Group suite the app, the widgets and the Live Activity share. Resolved by
+    /// `AppGroupResolver.current` (StrandDesign), the same resolver `WatchScoreSnapshot.appGroupId`
+    /// uses, so every reader lands on the group the signature actually grants: the configured
+    /// `$(APP_GROUP_ID)` under Xcode, the team-suffixed `ALTAppGroups` entry under AltStore / SideStore,
+    /// or a group from the signing profile under a certificate signer. If none is granted,
+    /// `UserDefaults(suiteName:)` still returns a store but a private one, and every consumer
+    /// (PendingIntents, WidgetSnapshot.publish, Live Activity) writes where no other process reads.
+    public static let suiteName: String = AppGroupResolver.current
     public static let storageKey = "noop.widget.snapshot"
 
-    /// Resolve the App Group the current signature actually grants.
-    ///
-    /// AltStore / SideStore must make every App Group unique to the user's signing team. During
-    /// re-signing they append the team identifier to the group requested by the downloaded app and
-    /// publish the resulting, provisioned identifiers in `ALTAppGroups` in each bundle's Info.plist.
-    /// Reading only the build-time `AppGroupIdentifier` therefore points at an unprovisioned container
-    /// in a sideloaded build, even though the host app and widget extension were both signed correctly.
-    ///
-    /// Normal Xcode builds don't carry `ALTAppGroups`, so they keep using `AppGroupIdentifier`.
+    /// The build-time part of the resolution, over one Info.plist: kept for the tests that pin how an
+    /// AltStore / SideStore `ALTAppGroups` list is read.
     static func resolveSuiteName(infoDictionary: [String: Any]) -> String {
-        let configured = (infoDictionary["AppGroupIdentifier"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let altGroups = (infoDictionary["ALTAppGroups"] as? [String])?
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.hasPrefix("group.") && !$0.isEmpty } ?? []
+        AppGroupResolver.resolve(info: infoDictionary)
+    }
 
-        if let configured, !configured.isEmpty,
-           let provisioned = altGroups.first(where: {
-               $0 == configured || $0.hasPrefix(configured + ".")
-           }) {
-            return provisioned
-        }
-        if altGroups.count == 1, let provisioned = altGroups.first {
-            return provisioned
-        }
-        if let configured, !configured.isEmpty {
-            return configured
-        }
-        return "group.com.noopapp.noop"
+    /// Whether this process's signature actually grants the App Group. A signature without any App Group
+    /// (a plain wildcard profile, Sideloadly with a free Apple ID) leaves `UserDefaults(suiteName:)`
+    /// returning a private store, so this container lookup is the test that tells the two apart.
+    public static var groupContainerAvailable: Bool {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suiteName) != nil
     }
 
     /// Debug-only canary: trips on the first run after a misprovisioning so the silent no-op gets
@@ -146,7 +181,11 @@ public struct WidgetSnapshot: Codable, Equatable {
         // three-ring Home Screen layouts (and the large grid) preview with filled arcs, not dashes.
         WidgetSnapshot(recovery: 72, bpm: 58, batteryPct: 84, bonded: true, updated: Date(),
                        effort: 38, rest: 81, hrv: 64, restingHr: 52,
-                       effortDisplay: "38", effortWhoop: false)
+                       effortDisplay: "38", effortWhoop: false,
+                       energy: WidgetEnergySnapshot(day: Self.localDayKey(Date()), totalKcal: 1_420,
+                                                    activeKcal: 430, basalKcal: 990,
+                                                    projectedKcal: 2_380, source: "appleSplit",
+                                                    confidence: "solid", asOf: Date()))
     }
 
     /// Honest runtime state when the app has not published a readable snapshot yet. Unlike
@@ -161,6 +200,45 @@ public struct WidgetSnapshot: Codable, Equatable {
               let data = defaults.data(forKey: storageKey),
               let snap = try? JSONDecoder().decode(WidgetSnapshot.self, from: data) else { return nil }
         return snap
+    }
+
+    /// What a widget may DRAW now: Effort belongs to one day (it rolls at 04:00, as Today's does), so a snapshot
+    /// left from yesterday keeps its carried Charge and Rest but no longer states an Effort.
+    /// A snapshot older than the watch's staleness rule (`ScoreFreshness.isStale`, about a day and a half: the app has
+    /// not run) states no score at all; each widget names the age instead (`chargeAge`, `restAge`), as the watch does.
+    public func forDisplay(now: Date = Date(), calendar: Calendar = .current) -> WidgetSnapshot {
+        let stale = scoresStale(now: now)
+        guard stale || WidgetDay.key(updated, calendar: calendar) != WidgetDay.key(now, calendar: calendar) else { return self }
+        var copy = self
+        copy.effort = nil
+        copy.effortDisplay = nil
+        // Counted for the day the app last looked: a night may have passed since.
+        copy.chargeNightsLeft = nil
+        if stale {
+            copy.recovery = nil
+            copy.rest = nil
+            copy.hrv = nil
+            copy.restingHr = nil
+        }
+        return copy
+    }
+
+    /// When the scores were last brought up to date is older than the staleness rule.
+    public func scoresStale(now: Date = Date()) -> Bool { ScoreFreshness.isStale(asOf: updated, now: now) }
+
+    /// The age of the Charge shown, nil when it is today's: "Yesterday" for a carried night, a weekday or "5 days ago"
+    /// further back. The same words and the same rule as the watch (`ScoreFreshness`).
+    public func chargeAge(now: Date = Date()) -> String? { age(of: chargeDay ?? scoreDay, now: now) }
+
+    /// The age of the Rest shown, nil when it is today's.
+    public func restAge(now: Date = Date()) -> String? { age(of: restDay ?? scoreDay, now: now) }
+
+    /// The age of the rings together: the oldest of Charge and Rest that is not today's, nil when both are.
+    public func scoresAge(now: Date = Date()) -> String? { chargeAge(now: now) ?? restAge(now: now) }
+
+    /// One rule with Android's widgets (`widgets.scoreAge` reads the same `ScoreFreshness.ageKind`).
+    private func age(of day: String?, now: Date) -> String? {
+        ScoreFreshness.ageText(of: day, asOf: updated, now: now)
     }
 
     /// Persist this snapshot into the shared suite, folding the live bpm into the trace on the way.
@@ -212,15 +290,16 @@ public struct WidgetSnapshot: Codable, Equatable {
     /// battery, or connection signal does not rewrite App-Group defaults and ask WidgetKit to rebuild an
     /// identical timeline. nil means the app has never published, so the first snapshot always writes.
     static func renderedContentChanged(from previous: WidgetSnapshot?, to next: WidgetSnapshot) -> Bool {
+        glanceContentChanged(from: previous, to: next)
+            || energyContentChanged(from: previous, to: next)
+    }
+
+    static func glanceContentChanged(from previous: WidgetSnapshot?, to next: WidgetSnapshot) -> Bool {
         guard let previous else { return true }
-        return previous.recovery != next.recovery
-            || previous.bpm != next.bpm
-            || previous.batteryPct != next.batteryPct
-            || previous.bonded != next.bonded
-            || previous.effort != next.effort
-            || previous.rest != next.rest
-            || previous.hrv != next.hrv
-            || previous.restingHr != next.restingHr
+        return previous.recovery != next.recovery || previous.bpm != next.bpm
+            || previous.batteryPct != next.batteryPct || previous.bonded != next.bonded
+            || previous.effort != next.effort || previous.rest != next.rest
+            || previous.hrv != next.hrv || previous.restingHr != next.restingHr
             || previous.effortDisplay != next.effortDisplay
             || previous.effortWhoop != next.effortWhoop
             // The curve joins the comparison (#2040): a publish that scored a fresh hour and changed
@@ -229,9 +308,59 @@ public struct WidgetSnapshot: Codable, Equatable {
             // midnight still reaches WidgetKit even when the new day has no scored hour yet.
             || previous.stressSeries != next.stressSeries
             || previous.stressDay != next.stressDay
+            // The days the scores describe are rendered as their age, so a new day with the same figures publishes.
+            || previous.scoreDay != next.scoreDay || previous.chargeDay != next.chargeDay
+            || previous.restDay != next.restDay
+            || previous.chargeNightsLeft != next.chargeNightsLeft
     }
 
-    /// A live-only update may reuse score fields only within the same local calendar day. At rollover,
+    static func ringsContentChanged(from previous: WidgetSnapshot?, to next: WidgetSnapshot) -> Bool {
+        guard let previous else { return true }
+        return previous.recovery != next.recovery || previous.effort != next.effort
+            || previous.rest != next.rest || previous.effortDisplay != next.effortDisplay
+            || previous.effortWhoop != next.effortWhoop
+            || previous.chargeNightsLeft != next.chargeNightsLeft
+    }
+
+    static func energyContentChanged(from previous: WidgetSnapshot?, to next: WidgetSnapshot) -> Bool {
+        guard let previous else { return true }
+        switch (previous.energy, next.energy) {
+        case (nil, nil): return false
+        case (nil, _), (_, nil): return true
+        case let (a?, b?):
+            // `asOf` is freshness metadata, not a reason to rebuild an otherwise identical widget.
+            // It advances only when one of the values the Energy widget renders changes.
+            return a.day != b.day || a.totalKcal != b.totalKcal || a.activeKcal != b.activeKcal
+                || a.basalKcal != b.basalKcal || a.everydayKcal != b.everydayKcal
+                || a.projectedKcal != b.projectedKcal
+                || a.source != b.source || a.confidence != b.confidence
+                || a.rawWhoopKcal != b.rawWhoopKcal
+                || a.uncertaintyPercent != b.uncertaintyPercent
+                || a.calibrationFactorPermille != b.calibrationFactorPermille
+        }
+    }
+
+    /// Locale-safe yyyy-MM-dd key shared with the widget's midnight stale-data guard.
+    public static func localDayKey(_ date: Date, calendar: Calendar = .current) -> String {
+        let c = dayKeyCalendar(calendar).dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    /// `calendar` on the Gregorian calendar, in its time zone: the one every stored day key is written in. The
+    /// widget extension has no WhoopStore, so this is its copy of `Calendar.gregorianForDayKeys`; a Thai
+    /// iPhone's default Buddhist calendar would otherwise key today as 2569.
+    public static func dayKeyCalendar(_ calendar: Calendar) -> Calendar {
+        if calendar.identifier == .gregorian { return calendar }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        gregorian.locale = calendar.locale
+        gregorian.firstWeekday = calendar.firstWeekday
+        gregorian.minimumDaysInFirstWeek = calendar.minimumDaysInFirstWeek
+        return gregorian
+    }
+
+    /// A live-only update may reuse score fields only within the same local calendar day and the same app day, which
+    /// rolls at 04:00: a strap streaming all night otherwise kept yesterday's Effort past 04:00. At rollover,
     /// the full publisher must resolve `Repository.widgetAnchor` again so yesterday's Charge/Rest cannot
     /// be carried forward indefinitely by a stream of HR updates. Calendar is injectable for deterministic
     /// tests; production uses the user's current calendar and time zone.
@@ -239,5 +368,6 @@ public struct WidgetSnapshot: Codable, Equatable {
                                             calendar: Calendar = .current) -> Bool {
         guard let previous else { return true }
         return !calendar.isDate(previous.updated, inSameDayAs: now)
+            || WidgetDay.key(previous.updated, calendar: calendar) != WidgetDay.key(now, calendar: calendar)
     }
 }

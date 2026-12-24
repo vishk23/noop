@@ -18,7 +18,8 @@ class CoachStaleTranscriptSurfaceTest {
     private fun repoRoot(): File {
         val userDir = File(System.getProperty("user.dir") ?: ".")
         val candidates = listOf(userDir, File(userDir, ".."), File(userDir, "../.."))
-        return candidates.firstOrNull { File(it, "Strand/AI/AICoach.swift").isFile }
+        // Found from an Android path, so the Android checks run wherever the Swift side moves.
+        return candidates.firstOrNull { File(it, "android/app/src/main/java/com/noop/ui/CoachScreen.kt").isFile }
             ?: error("could not locate the repo root from ${userDir.absolutePath}")
     }
 
@@ -65,7 +66,7 @@ class CoachStaleTranscriptSurfaceTest {
      * NEXT day's brief is refused — the half of #2087 that reproduces without a typed turn.
      */
     @Test
-    fun `both scheduled-brief paths date the transcript they create`() {
+    fun `the android scheduled brief dates the transcript it creates`() {
         val vm = body(
             source("android/app/src/main/java/com/noop/ui/CoachViewModel.kt"),
             "fun consumeScheduledBriefIfAny(",
@@ -74,6 +75,11 @@ class CoachStaleTranscriptSurfaceTest {
             "consumeScheduledBriefIfAny must set conversationDay",
             vm.contains("conversationDay = LocalDate.now().toEpochDay()"),
         )
+    }
+
+    /** The Apple half of the check above; excluded with the retired parity checks (app/build.gradle.kts). */
+    @Test
+    fun `the ios scheduled brief dates the transcript it creates`() {
         val engine = body(
             source("Strand/AI/AICoach.swift"),
             "func surfaceScheduledBrief(",

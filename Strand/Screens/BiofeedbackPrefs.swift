@@ -88,13 +88,16 @@ enum BiofeedbackPrefs {
 
     /// Build the engine config from the persisted toggles, so the central L3 hook (Wave 3, in BLEManager's
     /// existing evaluateStress call-site) reads one consistent config.
+    /// The quiet times are the one night every reader resolves (`QuietHoursReader.times`: the sleep window's
+    /// unless the wearer set their own); this check-in's own switch only says whether it honours them.
     static func stressConfig() -> StressOnsetDetector.Config {
-        StressOnsetDetector.Config(
+        let night = QuietHoursReader.times()
+        return StressOnsetDetector.Config(
             enabled: checkInEnabled,
             autoNudge: autoNudge,
             quietHoursEnabled: quietHoursEnabled,
-            quietStartMinutes: quietStartMinutes,
-            quietEndMinutes: quietEndMinutes,
+            quietStartMinutes: night.start,
+            quietEndMinutes: night.end,
             buzzLoops: 1)
     }
 

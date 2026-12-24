@@ -139,8 +139,8 @@ final class SleepStageTotalsTests: XCTestCase {
         let edited = try XCTUnwrap(SleepStageTotals.dailyAggregate(
             [#"{"awake":0,"light":118,"deep":82,"rem":96}"#]))                // woke ~2h earlier
 
-        let before = try XCTUnwrap(AnalyticsEngine.Rest.composite(daily: daily(detected)))
-        let after = try XCTUnwrap(AnalyticsEngine.Rest.composite(daily: daily(edited)))
+        let before = try XCTUnwrap(AnalyticsEngine.Rest.composite(daily: daily(detected), inputs: .coldStart))
+        let after = try XCTUnwrap(AnalyticsEngine.Rest.composite(daily: daily(edited), inputs: .coldStart))
         XCTAssertLessThan(after, before, "trimming sleep must lower the Rest composite")
     }
 
@@ -1215,5 +1215,21 @@ final class SleepStageTotalsTests: XCTestCase {
             rr.append(RRInterval(ts: t, rrMs: toggle ? 1205 : 1195)); toggle.toggle()
         }
         return (start, end, hr, rr, grav)
+    }
+
+    /// Imported stage minutes that no night can hold (1e300, negative) and a segment whose length overflows
+    /// are dropped, so the callers that turn minutes into whole seconds with `Int(_:)` cannot trap on them.
+    func testAbsurdImportedStageValuesAreDropped() throws {
+        let m = try XCTUnwrap(SleepStageTotals.minutes(fromStagesJSON: #"{"light":1e300,"deep":60,"rem":-5}"#))
+        XCTAssertEqual(m.deep, 60)
+        XCTAssertEqual(m.light, 0)
+        XCTAssertEqual(m.rem, 0)
+        let overflow = #"[{"start":-9223372036854775000,"end":9223372036854775000,"stage":"light"},"#
+            + #"{"start":0,"end":600,"stage":"deep"}]"#
+        let s = try XCTUnwrap(SleepStageTotals.minutes(fromStagesJSON: overflow))
+        XCTAssertEqual(s.light, 0)
+        XCTAssertEqual(s.deep, 10)
+        XCTAssertNotNil(SleepStageTotals.mainNightGroupIndicesByStages(
+            [(startTs: 0, stagesJSON: #"{"light":1e300,"deep":60}"#)], onsetByStart: [:], offsetSec: 0))
     }
 }

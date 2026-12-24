@@ -83,7 +83,7 @@ final class OuraRawDump {
     /// Pruned oldest-first, so a pathological run of large sessions cannot fill the disk.
     static let maxRetainedBytes = 64 * 1024 * 1024
 
-    private static let iso: ISO8601DateFormatter = {
+    private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.timeZone = TimeZone(identifier: "UTC")
         return f
@@ -105,7 +105,7 @@ final class OuraRawDump {
         let now = Date()
         let line = OuraRawDumpLine.encode(
             deviceId: deviceId, utc: Int(now.timeIntervalSince1970),
-            iso: Self.iso.string(from: now), bytes: bytes)
+            iso: iso.string(from: now), bytes: bytes)
 
         guard let data = (line + "\n").data(using: .utf8) else { return }
 

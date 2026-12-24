@@ -52,6 +52,8 @@ data class PaletteTokens(
     val zone5: Color,
     val statusPositive: Color,
     val statusWarning: Color,
+    /** [statusWarning] for words: the bright fill colour is hard to read as text on a light page (as iOS). */
+    val statusWarningForeground: Color,
     val statusCritical: Color,
     val metricCyan: Color,
     val metricPurple: Color,
@@ -114,7 +116,7 @@ val DarkTokens = PaletteTokens(
     strain000 = Color(0xFF9C5A14), strain033 = Color(0xFFC2762A), strain066 = Color(0xFFD98A3D), strain100 = Color(0xFFF0A85A),
     sleepAwake = Color(0xFFC2CCDA), sleepLight = Color(0xFF4A90E2), sleepDeep = Color(0xFF2F6FCB), sleepREM = Color(0xFF6FA8E8),
     zone1 = Color(0xFF4A90E2), zone2 = Color(0xFF3FA9C9), zone3 = Color(0xFFE8B84B), zone4 = Color(0xFFD98A3D), zone5 = Color(0xFFE0662F),
-    statusPositive = Color(0xFF03E095), statusWarning = Color(0xFFF0A020), statusCritical = Color(0xFFE0662F),
+    statusPositive = Color(0xFF03E095), statusWarning = Color(0xFFF0A020), statusWarningForeground = Color(0xFFF0A020), statusCritical = Color(0xFFE0662F),
     metricCyan = Color(0xFF3FA9C9), metricPurple = Color(0xFF4A90E2), metricAmber = Color(0xFFD98A3D), metricRose = Color(0xFFE0662F),
     chargeColor = Color(0xFF03E095), chargeDeep = Color(0xFF0B9D62), chargeBright = Color(0xFF6BF0B4), chargeGlow = Color(0xFF03E095),
     effortColor = Color(0xFF4090E0), effortDeep = Color(0xFF2A6FB0), effortBright = Color(0xFF74B6F0), effortGlow = Color(0xFF4090E0),
@@ -143,7 +145,7 @@ val LightTokens = PaletteTokens(
     strain000 = Color(0xFF7E460E), strain033 = Color(0xFFA4621B), strain066 = Color(0xFFC2792E), strain100 = Color(0xFFD89240),
     sleepAwake = Color(0xFF97A2B2), sleepLight = Color(0xFF3A80D6), sleepDeep = Color(0xFF234F9E), sleepREM = Color(0xFF5790DA),
     zone1 = Color(0xFF3A80D6), zone2 = Color(0xFF2E92B4), zone3 = Color(0xFFC28E26), zone4 = Color(0xFFC2792E), zone5 = Color(0xFFC84E1E),
-    statusPositive = Color(0xFFB07D17), statusWarning = Color(0xFFC2792E), statusCritical = Color(0xFFC84E1E),
+    statusPositive = Color(0xFFB07D17), statusWarning = Color(0xFFC2792E), statusWarningForeground = Color(0xFF713B00), statusCritical = Color(0xFFC84E1E),
     metricCyan = Color(0xFF2E92B4), metricPurple = Color(0xFF3A80D6), metricAmber = Color(0xFFC2792E), metricRose = Color(0xFFC84E1E),
     chargeColor = Color(0xFFB88421), chargeDeep = Color(0xFF8F6212), chargeBright = Color(0xFFE0B44C), chargeGlow = Color(0xFFC8902F),
     effortColor = Color(0xFFB26A1C), effortDeep = Color(0xFF7E460E), effortBright = Color(0xFFD89240), effortGlow = Color(0xFFB26A1C),
@@ -162,12 +164,20 @@ val LightTokens = PaletteTokens(
 
 // MARK: - Chart style (data-viz colour mode) + the Classic throwback ramps
 
+/** iOS `ChartStyle`, the same seven styles under the same stored values; Apple Health is the shipped default on both
+ *  phones (2026-11-30, Android defaulted to Titanium before). Labels are localised at the call site. */
 enum class ChartStyle(val storageValue: String, val label: String) {
+    SIGNATURE("signature", "Signature"),
     TITANIUM("titanium", "Titanium"),
-    CLASSIC("classic", "Classic");
+    CLASSIC("classic", "Classic"),
+    HEALTH("health", "Apple Health"),
+    AURORA("aurora", "Aurora"),
+    SUNSET("sunset", "Sunset"),
+    FOREST("forest", "Forest");
 
     companion object {
-        fun fromStorage(raw: String?): ChartStyle = entries.firstOrNull { it.storageValue == raw } ?: TITANIUM
+        val DEFAULT = HEALTH
+        fun fromStorage(raw: String?): ChartStyle = entries.firstOrNull { it.storageValue == raw } ?: DEFAULT
     }
 }
 
@@ -196,11 +206,11 @@ object ChartStylePrefs {
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    var style by mutableStateOf(ChartStyle.TITANIUM)
+    var style by mutableStateOf(ChartStyle.DEFAULT)
         private set
 
     fun load(ctx: Context) {
-        style = ChartStyle.fromStorage(prefs(ctx).getString(KEY, ChartStyle.TITANIUM.storageValue))
+        style = ChartStyle.fromStorage(prefs(ctx).getString(KEY, null))
     }
 
     fun set(ctx: Context, value: ChartStyle) {
@@ -266,31 +276,11 @@ enum class AppearanceMode(val storageValue: String, val label: String) {
     }
 }
 
-/**
- * How heavy the numeral over a gauge is drawn (#2346).
- *
- * `BOLD` is the shipped look and stays the default, so nothing moves for anyone who does not ask. `SOFT`
- * drops to `NoopType.number`'s own default weight, which is what every other number in the app uses.
- *
- * Named for the effect rather than a font weight: the reporter asked for "softer", and the two platforms
- * reach it through different weight vocabularies. Twin of the Apple `GaugeNumeralStyle`.
- */
-enum class GaugeNumeralStyle(val storageValue: String) {
-    BOLD("bold"),
-    SOFT("soft");
-
-    companion object {
-        fun fromStorage(raw: String?): GaugeNumeralStyle =
-            entries.firstOrNull { it.storageValue == raw } ?: BOLD
-    }
-}
-
 /** Theme preference, persisted in `noop_prefs` and mirrored in snapshot state so the toggle is live.
  *  [load] is called once from MainActivity before first composition (no flash); [set] writes + flips. */
 object AppearancePrefs {
     private const val FILE = "noop_prefs"
     private const val KEY = "theme.appearance"
-    private const val GAUGE_KEY = "appearance.gaugeNumerals"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -299,24 +289,8 @@ object AppearancePrefs {
     var mode by mutableStateOf(AppearanceMode.SYSTEM)
         private set
 
-    /**
-     * Gauge numeral weight (#2346). Deliberately NOT in the `.noopbak` whitelist, matching [mode] beside
-     * it: that contract carries profile, units and anything that changes a NUMBER, while a display choice
-     * is device-local. Adding it would touch a byte-identical cross-platform contract for a preference
-     * that means nothing on another device.
-     */
-    var gaugeNumerals by mutableStateOf(GaugeNumeralStyle.BOLD)
-        private set
-
     fun load(ctx: Context) {
         mode = AppearanceMode.fromStorage(prefs(ctx).getString(KEY, AppearanceMode.SYSTEM.storageValue))
-        gaugeNumerals = GaugeNumeralStyle.fromStorage(
-            prefs(ctx).getString(GAUGE_KEY, GaugeNumeralStyle.BOLD.storageValue))
-    }
-
-    fun setGaugeNumerals(ctx: Context, value: GaugeNumeralStyle) {
-        gaugeNumerals = value
-        prefs(ctx).edit().putString(GAUGE_KEY, value.storageValue).apply()
     }
 
     fun set(ctx: Context, value: AppearanceMode) {

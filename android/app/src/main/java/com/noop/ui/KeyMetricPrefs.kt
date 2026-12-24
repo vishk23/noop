@@ -38,6 +38,21 @@ enum class KeyMetric(val raw: String, @StringRes val titleRes: Int) {
     // byte-identical to before; only opts in via the layout editor.
     SKIN_TEMP("skinTemp", R.string.today_card_skin_temp);
 
+    /**
+     * The measure tile this Key Metric becomes when an existing layout is carried into the new design's
+     * tiles (2026-11-18), or null where there is nothing to carry.
+     *
+     * Charge, Effort and Rest answer null deliberately. They DO exist as tiles, but only across the whole
+     * row with their thirty-day curve, because the three rings directly above already say today's number.
+     * Turning someone's small Key-Metrics tile into a full row unasked is exactly the rearrangement this
+     * migration promises not to do; whoever wants them picks them from the gallery.
+     *
+     * Android keys its measure tiles by [raw], iOS by the measure catalogue ("rhr", "spo2", "resp_rate"),
+     * so the two spellings differ. They never meet, `forge.today.widgets` is per device and is not in the
+     * `.noopbak` whitelist, but the lists they produce must stay the same metrics in the same order.
+     */
+    val measureKey: String? get() = if (this == CHARGE || this == EFFORT || this == REST) null else raw
+
     companion object {
         fun fromRaw(raw: String?): KeyMetric? = entries.firstOrNull { it.raw == raw }
 
@@ -80,6 +95,25 @@ object KeyMetricPrefs {
     fun setDetailWindowDays(context: Context, value: Int) {
         NoopPrefs.of(context).edit().putInt(KEY_WINDOW, value).apply()
     }
+
+    private const val KEY_COLUMNS = "today.keyMetricsColumns"
+
+    /** Tiles per row the grid can draw, narrowest first; also the editor's choices. Key shared with iOS. */
+    val columnChoices = listOf(2, 3)
+
+    /** A stored column count clamped to one the grid can draw; anything else reads as 3, as on iOS. */
+    fun columns(raw: Int): Int = if (raw in columnChoices) raw else 3
+
+    /** The stored column choice, null while unset (the Today style then picks its own). */
+    fun storedColumns(context: Context): Int? =
+        NoopPrefs.of(context).takeIf { it.contains(KEY_COLUMNS) }?.getInt(KEY_COLUMNS, 3)
+
+    fun setColumns(context: Context, value: Int) {
+        NoopPrefs.of(context).edit().putInt(KEY_COLUMNS, value).apply()
+    }
+
+    /** The stored tile list as written, null while unset. */
+    fun enabledRaw(context: Context): String? = NoopPrefs.of(context).getString(KEY_LAYOUT, null)
 
     /** The enabled tiles in display order. An empty/unset string yields the full default order. */
     fun enabled(context: Context): List<KeyMetric> =

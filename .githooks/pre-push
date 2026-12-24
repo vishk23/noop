@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# pre-push — a push to main needs (1) a passing Tools/local-tests.sh run for exactly the pushed tree, with
+# every leg that tree needs, and (2) CI that is actually green on the commit the push builds on.
+#
+# This fork pushes straight to main (no pull requests), so nothing forces anyone to look at CI after a
+# push. `Swift Packages CI` stayed red on main from 2026-09-22 for days while ten more commits landed on
+# top of it: the failure was in code that compiles with the Swift on a developer's Mac and not with the
+# older default toolchain of the `macos-15` runner, so every local run was green and nobody saw it.
+# The consequence was worse than one red badge — none of the package tests of those ten commits ran in
+# CI at all, because the test target no longer compiled.
+#
+# (1) Local tests. No CI runs StrandTests or the package tests on a push (decisions 2026-09-30 and
+#     2026-10-10), and a red Android CI on main lands on whoever pushes next (Android plan D-7). Which legs
+#     a push needs (packages and every package built on them, the Apple apps, Android) is decided by
+#     Tools/local_tests_select.py, the same resolver local-tests.sh runs, so the two cannot disagree; the
+#     stamp must name each of those legs for the pushed tree.
+#
+# (2) CI on main. Tools/pre_push_ci.py reads which workflows a push of the target commit starts (their own
+#     push triggers and path filters) and requires a run of each, every run completed with success, and
+#     the same runs on a second poll. "No runs", "still running", "action_required" and "could not ask
+#     GitHub" are findings, not passes: the old check refused only on a failure, the `failures == 0` poll
+#     AGENTS.md forbids (I18N_CI_PLAN T9).
+#
+# Deliberate exceptions leave a trace in history, as a trailer in one of the pushed commits (first
+# parent, so a merged contributor's commit cannot carry it in), with the reason in parentheses:
+#
+#   Local-tests: skipped (<why the local run is not needed or not possible>)
+#   Main-CI: overridden (<why this push goes onto main as it is, e.g. it is the fix>)
+#
+#   git commit --amend --trailer "Main-CI: overridden (fixes the red Android CI of abc1234)"
+#
+# The variables NOOP_SKIP_LOCAL_TESTS=1 and NOOP_ALLOW_RED_MAIN=1 used to do this silently; on their
+# own they now only explain how to leave the trace.
+#
+# Enable once per clone (hooks are not cloned by git):
+#   git config core.hooksPath .githooks
+set -uo pipefail
+
+REMOTE_NAME="${1:-origin}"
+REPO="DX23876/noop_forge"
+TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../Tools" && pwd)"
+ZERO=0000000000000000000000000000000000000000
+
+note() { echo "pre-push: $*" >&2; }
+
+# stdin: <local ref> <local sha> <remote ref> <remote sha> per pushed ref.
+TARGET_SHA=""
+LOCAL_SHA=""
+while read -r _local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    TARGET_SHA="$remote_sha"
+    LOCAL_SHA="$local_sha"
+  fi
+done
+
+# Not a push to main, main does not exist yet on the remote, or main is being deleted.
+[ -n "$TARGET_SHA" ] || exit 0
+[ "$TARGET_SHA" != "$ZERO" ] || exit 0
+case "$LOCAL_SHA" in ""|"$ZERO") exit 0 ;; esac
+
+if ! git cat-file -e "$TARGET_SHA^{commit}" 2>/dev/null; then
+  echo "" >&2
+  echo "  ✖ push rejected: $REMOTE_NAME/main is at ${TARGET_SHA:0:9}, which this clone does not have." >&2
+  echo "    Fetch and rebase first:  git fetch $REMOTE_NAME && git rebase $REMOTE_NAME/main" >&2
+  echo "" >&2
+  exit 1
+fi
+
+# The first trailer `<key>: <word> (<reason>)` in the pushed first-parent commits, if any.
+trailer() {
+  git log --first-parent --format=%B "$TARGET_SHA..$LOCAL_SHA" 2>/dev/null |
+    grep -E "^$1: $2 \(.*[^[:space:]].*\)[[:space:]]*$" | head -n 1
+}
+
+# --- (1) local test stamp -----------------------------------------------------------------------------
+LEGS="$(python3 "$TOOLS/local_tests_select.py" --base "$TARGET_SHA" --head "$LOCAL_SHA" --format legs)"
+if [ $? -ne 0 ]; then
+  echo "  ✖ push rejected: could not work out which local test legs this push needs (above)." >&2
+  exit 1
+fi
+
+if [ -n "$LEGS" ]; then
+  SKIPPED="$(trailer Local-tests skipped)"
+  if [ -n "$SKIPPED" ]; then
+    note "local tests not run, as the pushed commits say: $SKIPPED"
+  else
+    TREE="$(git rev-parse "$LOCAL_SHA^{tree}")"
+    STAMPS="$(git rev-parse --git-common-dir)/noop-local-tests"
+    STAMPED=" "
+    [ -f "$STAMPS" ] && STAMPED=" $(grep "^$TREE " "$STAMPS" | cut -d' ' -f3- | tr '\n' ' ') "
+    MISSING=""
+    for leg in $LEGS; do
+      case "$STAMPED" in *" $leg "*) ;; *) MISSING="$MISSING $leg" ;; esac
+    done
+    if [ -n "$MISSING" ]; then
+      echo "" >&2
+      echo "  ✖ push rejected: Tools/local-tests.sh has not passed on this tree with every leg it needs." >&2
+      echo "" >&2
+      echo "    Not run for tree ${TREE:0:9}:$MISSING" >&2
+      echo "    Why:  python3 Tools/local_tests_select.py --base $TARGET_SHA --head $LOCAL_SHA" >&2
+      echo "" >&2
+      echo "    Run it:  Tools/local-tests.sh $TARGET_SHA" >&2
+      echo "    Skip deliberately, with the reason in the pushed commit:" >&2
+      echo "      git commit --amend --trailer \"Local-tests: skipped (<reason>)\"" >&2
+      if [ "${NOOP_SKIP_LOCAL_TESTS:-}" = "1" ]; then
+        echo "    (NOOP_SKIP_LOCAL_TESTS=1 alone no longer skips: a skip has to leave its reason in history.)" >&2
+      fi
+      echo "" >&2
+      exit 1
+    fi
+  fi
+fi
+
+# --- (2) CI on main -----------------------------------------------------------------------------------
+python3 "$TOOLS/pre_push_ci.py" --repo "$REPO" --sha "$TARGET_SHA"
+[ $? -eq 0 ] && exit 0
+
+OVERRIDE="$(trailer Main-CI overridden)"
+if [ -n "$OVERRIDE" ]; then
+  note "pushing onto main as it is, as the pushed commits say: $OVERRIDE"
+  exit 0
+fi
+echo "" >&2
+echo "  ✖ push rejected: CI on $REMOTE_NAME/main (${TARGET_SHA:0:9}) is not known to be green (above)." >&2
+echo "" >&2
+echo "    Wait for it, or fix it. If this push is the fix, or goes on top deliberately, say so:" >&2
+echo "      git commit --amend --trailer \"Main-CI: overridden (<reason>)\"" >&2
+if [ "${NOOP_ALLOW_RED_MAIN:-}" = "1" ]; then
+  echo "    (NOOP_ALLOW_RED_MAIN=1 alone no longer lets a push through: it left no trace.)" >&2
+fi
+echo "" >&2
+exit 1

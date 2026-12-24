@@ -1,4 +1,5 @@
 import XCTest
+import StrandCore
 @testable import Strand
 
 /// #1538: the bookkeeping that makes a deferred re-score actually happen.
@@ -336,7 +337,6 @@ final class RescoreBackgroundSchedulerTests: XCTestCase {
         let latest = RescoreBackgroundScheduler.markRescoreOwed()
         XCTAssertTrue(RescoreBackgroundScheduler.markRescoreCompleted(seconds: 1, owedToken: latest))
     }
-
     func testThePassCostLineSeparatesASuspendedPassFromABusyOne() {
         // The field shape: 2 h 27 min of uptime for a pass that is ~2 min of CPU when run in the foreground.
         XCTAssertEqual(RescoreBackgroundScheduler.passCostLogLine(cpuSeconds: 150, elapsedSeconds: 8_813.2,

@@ -35,6 +35,14 @@ public struct VariantSpec: Equatable {
     public let ppgSamples: Int?
     public let configFrom: Int?
     public let configTo: Int?
+    // optical slot layout (WHOOP 4.0 R11, #87): `slots` slots of `slotStride` bytes from `slotFrom`, each a
+    // `slotDescLen`-byte descriptor followed by one lane of `ppgSamples` samples at each of `laneOffs`.
+    public let slotFrom: Int?
+    public let slotStride: Int?
+    public let slots: Int?
+    public let slotDescLen: Int?
+    public let laneOffs: [Int]
+    public let trailerFrom: Int?
 }
 
 /// One type-47 HISTORICAL_DATA version layout (keyed by the version byte = seq).
@@ -143,6 +151,12 @@ private struct RawVariant: Decodable {
     let ppg_rate_hz: Int?
     let config_from: Int?
     let config_to: Int?
+    let slot_from: Int?
+    let slot_stride: Int?
+    let slots: Int?
+    let slot_desc_len: Int?
+    let lane_offs: [Int]?
+    let trailer_from: Int?
     let accel_scale: Double?
     let accel_unit: String?
     let gyro_scale: Double?
@@ -172,9 +186,22 @@ private struct RawSchema: Decodable {
 }
 
 private var _cachedSchema: Schema?
+private let schemaLoadLock = NSLock()
+
+/// Installs the packaged schema before decoding starts on hosts such as Android, where SwiftPM's resource
+/// bundle is not beside the executable. A missing or invalid file throws before replacing a loaded schema.
+public func installSchema(from url: URL) throws {
+    let schema = try decodeSchema(Data(contentsOf: url))
+    schemaLoadLock.lock(); defer { schemaLoadLock.unlock() }
+    if _cachedSchema == nil { registerPostHooks() }
+    _cachedSchema = schema
+}
 
 public func loadSchema() -> Schema {
+    schemaLoadLock.lock(); defer { schemaLoadLock.unlock() }
     if let cached = _cachedSchema { return cached }
+    // SwiftPM executables and tests keep their ordinary bundle lookup on every platform. The Android app
+    // installs its validated asset before starting a session and therefore reaches the cache above instead.
     guard let url = Bundle.module.url(forResource: "whoop_protocol", withExtension: "json") else {
         fatalError("whoop_protocol.json missing from Bundle.module resources")
     }
@@ -184,12 +211,19 @@ public func loadSchema() -> Schema {
     } catch {
         fatalError("failed to read whoop_protocol.json: \(error)")
     }
-    let raw: RawSchema
+    let schema: Schema
     do {
-        raw = try JSONDecoder().decode(RawSchema.self, from: data)
+        schema = try decodeSchema(data)
     } catch {
         fatalError("failed to decode whoop_protocol.json: \(error)")
     }
+    registerPostHooks()
+    _cachedSchema = schema
+    return schema
+}
+
+private func decodeSchema(_ data: Data) throws -> Schema {
+    let raw = try JSONDecoder().decode(RawSchema.self, from: data)
     var packets: [String: PacketSpec] = [:]
     for (name, rp) in raw.packets {
         var variants: [String: VariantSpec] = [:]
@@ -207,7 +241,13 @@ public func loadSchema() -> Schema {
                 ppgStride: rv.ppg_stride,
                 ppgSamples: rv.ppg_samples,
                 configFrom: rv.config_from,
-                configTo: rv.config_to)
+                configTo: rv.config_to,
+                slotFrom: rv.slot_from,
+                slotStride: rv.slot_stride,
+                slots: rv.slots,
+                slotDescLen: rv.slot_desc_len,
+                laneOffs: rv.lane_offs ?? [],
+                trailerFrom: rv.trailer_from)
         }
         var versions: [String: VersionSpec] = [:]
         for (key, rvr) in rp.versions ?? [:] {
@@ -226,8 +266,5 @@ public func loadSchema() -> Schema {
             variants: variants,
             versions: versions)
     }
-    let schema = Schema(enums: raw.enums, envelope: raw.envelope, packets: packets)
-    registerPostHooks()
-    _cachedSchema = schema
-    return schema
+    return Schema(enums: raw.enums, envelope: raw.envelope, packets: packets)
 }

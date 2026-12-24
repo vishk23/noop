@@ -12,7 +12,9 @@ enum HomeScreenQuickAction: String, CaseIterable {
     case liveHeartRate = "com.noop.quick-action.live-heart-rate"
     case startWorkout = "com.noop.quick-action.start-workout"
     case logJournal = "com.noop.quick-action.log-journal"
-    case breathe = "com.noop.quick-action.breathe"
+    /// The goals overview (goals plan Q10). iOS shows at most four app actions, so it took Breathe's
+    /// place; Breathe stays one tap away in Today's quick-action menu and in More.
+    case goals = "com.noop.quick-action.goals"
 
     init?(shortcutItem: UIApplicationShortcutItem) {
         self.init(rawValue: shortcutItem.type)
@@ -23,7 +25,7 @@ enum HomeScreenQuickAction: String, CaseIterable {
         case .liveHeartRate: String(localized: "Live HR")
         case .startWorkout: String(localized: "Start workout")
         case .logJournal: String(localized: "Log journal")
-        case .breathe: String(localized: "Breathe")
+        case .goals: String(localized: "Goals")
         }
     }
 
@@ -32,7 +34,7 @@ enum HomeScreenQuickAction: String, CaseIterable {
         case .liveHeartRate: "waveform.path.ecg"
         case .startWorkout: "figure.run"
         case .logJournal: "square.and.pencil"
-        case .breathe: "wind"
+        case .goals: "target"
         }
     }
 
@@ -60,7 +62,23 @@ final class HomeScreenQuickActionAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         HomeScreenQuickAction.install(in: application)
+        // Reconnects the media download session, so a pack that finished in the background installs.
+        _ = ExerciseMediaStore.shared
         return true
+    }
+
+    /// The system relaunched the app because a background transfer finished. The handler must be
+    /// called once the session has delivered its events, or iOS records the app as unresponsive.
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        ExerciseMediaDownloader.backgroundCompletionHandler = { @Sendable in
+            DispatchQueue.main.async { completionHandler() }
+        }
+        // The session has to exist again for iOS to deliver the finished transfer to it.
+        _ = ExerciseMediaStore.shared
     }
 
     func application(

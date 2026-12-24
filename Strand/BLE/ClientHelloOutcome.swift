@@ -174,4 +174,3 @@ enum ClientHelloOutcome {
             + " The handshake proceeds because there is no alternative source of truth on Apple."
     }
 }
-

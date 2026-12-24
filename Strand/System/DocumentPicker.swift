@@ -30,6 +30,38 @@ enum DocumentPicker {
         }
     }
 
+    /// Present the picker to import several files of `types` at once (the Training tab's workout import). Local
+    /// copies as with `importFile`; an empty list when cancelled or when UIKit declined to show the picker.
+    @MainActor
+    static func importFiles(_ types: [UTType]) async -> [URL] {
+        guard let root = topViewController() else { return [] }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<[URL], Never>) in
+            let coordinator = MultiCoordinator(continuation: continuation)
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+            picker.allowsMultipleSelection = true
+            picker.delegate = coordinator
+            objc_setAssociatedObject(picker, &MultiCoordinator.assocKey, coordinator, .OBJC_ASSOCIATION_RETAIN)
+            root.present(picker, animated: true) {
+                if picker.view.window == nil && picker.presentingViewController == nil { coordinator.finish([]) }
+            }
+        }
+    }
+
+    /// Resumes `importFiles` exactly once with every picked URL.
+    private final class MultiCoordinator: NSObject, UIDocumentPickerDelegate {
+        static var assocKey = 0
+        private let continuation: CheckedContinuation<[URL], Never>
+        private var resumed = false
+        init(continuation: CheckedContinuation<[URL], Never>) { self.continuation = continuation }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish(urls) }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish([]) }
+        func finish(_ urls: [URL]) {
+            guard !resumed else { return }
+            resumed = true
+            continuation.resume(returning: urls)
+        }
+    }
+
     /// Present a folder picker (Backup & Sync). Returns the chosen folder, or nil.
     ///
     /// To let the user actually SELECT a directory (not just dive into it), the picker must be built for
@@ -41,21 +73,19 @@ enum DocumentPicker {
     /// security-scoped; the caller bookmarks it (see `FolderBackup.saveFolder`, which brackets the scoped
     /// access while minting the bookmark) so the chosen folder survives relaunch.
     ///
-    /// `startingAt` (#1000a): an explicit starting directory — the caller's last-used folder when there
-    /// is one, else our own Documents. Some iOS builds reportedly keep the Open/Select button disabled
-    /// when the picker opens on its default "Recents"-style root; giving it a concrete `directoryURL`
-    /// lands it on a real, selectable directory. HONESTY NOTE: we could not reproduce the dead button
-    /// in-house and Apple documents `directoryURL` only as a hint, so on the affected iOS build this
-    /// may or may not be the whole fix — which is why `BackupSyncView` now also surfaces a visible
-    /// message when the picker comes back empty instead of failing silently.
+    /// `startingAt` is only the caller's last successfully resolved folder. When there is no prior
+    /// grant, leave `directoryURL` unset and let Files choose its normal starting location. #1000a
+    /// used our own Documents directory as a fallback here, but that unverified workaround made the
+    /// re-signed app container part of every first pick. #2356 reports the system sheet refusing every
+    /// external folder only in such a re-signed build, so the fallback is deliberately removed while
+    /// preserving a real previous grant as a useful hint.
     @MainActor
     static func pickFolder(startingAt root: URL? = nil) async -> URL? {
         await present { coordinator in
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
             picker.delegate = coordinator
             picker.allowsMultipleSelection = false
-            picker.directoryURL = root
-                ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            if let root { picker.directoryURL = root }
             return picker
         }
     }
@@ -70,17 +100,17 @@ enum DocumentPicker {
             let picker = make(coordinator)
             // Keep the coordinator alive for the lifetime of the picker.
             objc_setAssociatedObject(picker, &Coordinator.assocKey, coordinator, .OBJC_ASSOCIATION_RETAIN)
-            // The continuation is resumed ONLY by a delegate callback. UIKit can decline a presentation
-            // SILENTLY — no throw, no delegate — when the target is already presenting or mid-transition
-            // (`topViewController`'s walk down the presentedViewController chain is momentarily inconsistent
-            // during an animation). The caller would then await a value that never arrives, hanging forever
-            // and leaving `BackupSyncView.busy` stuck true — every control there is `.disabled(busy)`, so a
-            // pick that never appeared wedged the entire screen with no message. In the presentation
-            // completion, detect a picker that never reached a window and resume with nil. `finish` is
-            // resume-once, so a picker that DID open cannot be double-resumed.
+            // The continuation is otherwise resumed ONLY by a delegate callback, so a presentation that
+            // never happens hangs the caller forever — UIKit declines silently (no throw, no delegate)
+            // when the target is already presenting or is mid-transition, and `topViewController`'s walk
+            // down the presentedViewController chain is momentarily inconsistent during an animation.
+            // The caller then awaits a value that can never arrive; BackupSyncView's `busy` stayed true
+            // and disabled every control on the screen, including the fallback the failure alert points
+            // at. Verify the picker actually reached a window and resume with nil if it did not.
+            // `Coordinator.finish` is resume-once, so this cannot double-resume a picker that did open.
             root.present(picker, animated: true) {
                 if picker.view.window == nil && picker.presentingViewController == nil {
-                    DocumentPicker.recordEvent("not-presented", url: nil)
+                    recordEvent("not-presented", url: nil)
                     coordinator.finish(nil)
                 }
             }
@@ -134,7 +164,7 @@ enum DocumentPicker {
         }
 
         /// Resume the awaiting caller exactly once. Not private: `present` calls it when UIKit declined
-        /// to show the picker at all — the one outcome no delegate callback covers.
+        /// to show the picker at all, which is the one path no delegate callback covers.
         func finish(_ url: URL?) {
             guard !resumed else { return }
             resumed = true
@@ -173,10 +203,12 @@ import Foundation
 
 /// Which KIND of directory the backup folder picker opened on, with no name attached.
 ///
-/// #1000a made the starting directory a variable (the last-used folder when there is one, else our own
-/// Documents), so which of those it landed on is worth knowing when a pick fails. The NAME is not, and
-/// must not travel: this string is printed into the debug export people attach to public issues, and a
-/// folder someone chose carries a person's name as easily as a strap does (#2337).
+/// The starting directory is either the last-used folder or the system picker's default, so which one
+/// it used is worth knowing when a pick fails. The NAME is not, and must not travel: this string is
+/// printed into the debug export people attach to public issues, and a folder someone chose carries a
+/// person's name as easily as a strap does (#2337). "NOOP's own folder" remains a valid category for
+/// old diagnostics and for a URL returned by UIKit, but NOOP no longer supplies it as the first-pick
+/// fallback (#2356).
 ///
 /// Deliberately OUTSIDE the `#if os(iOS)` above, even though only the iOS picker calls it. It is pure
 /// (a URL and `FileManager`, no UIKit), and behind the platform gate the macOS test bundle could only

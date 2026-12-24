@@ -2,6 +2,8 @@ import SwiftUI
 import StrandDesign
 import WhoopStore
 import Foundation
+import StrandImport
+import StrandCore
 
 // MARK: - Apple Health (per-source page) — locked component system
 //
@@ -40,18 +42,66 @@ struct AppleHealthLoadKey: Equatable {
 
 struct AppleHealthView: View {
     @EnvironmentObject var repo: Repository
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
 
     // iOS-only: the live two-way HealthKit bridge, injected at StrandiOSApp. macOS has no HealthKit
     // (HealthKitBridge is `#if os(iOS)` in its own file and isn't in the macOS environment), so this
     // property and every `health.*` use below MUST stay inside `#if os(iOS)`.
     #if os(iOS)
     @EnvironmentObject private var health: HealthKitBridge
-    @EnvironmentObject private var model: AppModel
+    @UnobservedAppModel private var model: AppModel
     #endif
 
     // Imperial/Metric display preference (D#103). Weight and lean mass (stored kg) re-label to lb here;
     // every other Apple Health metric is unit-agnostic. Display-only.
     @AppStorage(UnitPrefs.systemKey) private var unitSystemRaw = UnitSystem.metric.rawValue
+    /// The wearer's chosen import depth, in months (`ImportDepth`). Stored, so the choice survives the
+    /// screen. The key is spelled as the Android preference is for the sake of anyone reading both
+    /// platforms' settings side by side; nothing reads it across the boundary.
+    @AppStorage("noop.importMonths") private var importMonths = ImportDepth.default.months
+
+    /// The label of one depth step. A function rather than a property on `ImportDepth`, which is pure and
+    /// in a package that holds no user-facing copy.
+    /// The end of a history import in one sentence: the days in the chosen time that now hold Apple Health data,
+    /// and on a stop that those stay and a new start reads only the rest (day-keyed writes, nothing twice).
+    private func importSummary(days: Int, stopped: Bool, now: Date = Date()) async -> String {
+        let from = Repository.localDayKey(now.addingTimeInterval(-Double(days) * 86_400))
+        let to = Repository.localDayKey(now)
+        var count: Int?
+        if let store = await repo.storeHandle(),
+           let rows = try? await store.appleDaily(deviceId: Repository.appleHealthSource, from: from, to: to) {
+            count = Set(rows.map(\.day)).count
+        }
+        switch (stopped, count) {
+        case (false, let n?):
+            return String(localized: "Import done. NOOP now has Apple Health data for \(n) days of that time.")
+        case (true, let n?):
+            return String(localized: "Import stopped. The days read until then are kept: NOOP has Apple Health data for \(n) days of that time. Start it again to read the rest; nothing is read twice.")
+        case (false, nil):
+            return String(localized: "Import done.")
+        case (true, nil):
+            return String(localized: "Import stopped. The days read until then are kept. Start it again to read the rest; nothing is read twice.")
+        }
+    }
+
+    private static func depthLabel(_ depth: ImportDepth) -> String {
+        switch depth {
+        case .oneMonth: return String(localized: "1 month")
+        case .oneYear: return String(localized: "1 year")
+        case .threeYears: return String(localized: "3 years")
+        case .tenYears: return String(localized: "10 years")
+        }
+    }
+    /// The night values' switch: while it is off, nothing rebuilds their history in Apple Health either.
+    @State private var confirmDisconnect = false
+    /// How the last history import ended, said under its button (package E): how many days NOOP now has from
+    /// Apple Health in the chosen time, and on a stop that the days read until then are kept.
+    @State private var importOutcome: String?
+    @State private var importStopped = false
+    @AppStorage(HealthWriteKind.vitals.storageKey) private var writeVitals = HealthWriteKind.vitals.isOnByDefault
+    @AppStorage(HealthWriteKind.heartRate.storageKey) private var writeHeartRate = HealthWriteKind.heartRate.isOnByDefault
     private var unitSystem: UnitSystem { UnitSystem(rawValue: unitSystemRaw) ?? .metric }
     /// kg value → the active mass unit, full string with label (e.g. "74.5 kg" / "164.2 lb").
     private func massLabel(_ kg: Double) -> String { UnitFormatter.massFromKilograms(kg, system: unitSystem) }
@@ -104,7 +154,7 @@ struct AppleHealthView: View {
     ]
 
     // yyyy-MM-dd → Date (en_US_POSIX / UTC), per the project's date contract.
-    private static let dayParser: DateFormatter = {
+    static let dayParser: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
@@ -112,18 +162,28 @@ struct AppleHealthView: View {
         return f
     }()
 
-    private static let spanFormatter: DateFormatter = {
+    /// UTC, the zone `dayParser` reads the key in: midnight UTC is still the day before in every zone west of it.
+    static let spanFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "d MMM yyyy"
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.setLocalizedDateFormatFromTemplate("dMMMyyyy")
         return f
     }()
 
-    private static let asOfFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "d MMM"
-        return f
+    /// "5 Dec", or "5 Dec 2025" for a reading from another year, in the app's language. A day-and-month alone made
+    /// a weigh-in from last year read as recent.
+    static func asOfText(_ day: String, now: Date = Date()) -> String? {
+        guard let date = dayParser.date(from: day) else { return nil }
+        let isThisYear = day.prefix(4) == Repository.localDayKey(now).prefix(4)
+        let style = isThisYear ? asOfStyle : asOfStyle.year()
+        return date.formatted(style.locale(AppLanguage.activeLocale))
+    }
+
+    /// UTC for the same reason as `spanFormatter`.
+    static let asOfStyle: Date.FormatStyle = {
+        var style = Date.FormatStyle.dateTime.day().month(.abbreviated)
+        style.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        return style
     }()
 
     /// Thousands-grouped integer formatter (steps / calories). Static so it isn't reallocated
@@ -214,10 +274,12 @@ struct AppleHealthView: View {
                     // instead of telling the user to tap a control that isn't shown.
                     ComingSoon(what: health.auth == .entitlementMissing
                                ? "Nothing here yet. This sideloaded install can't read Apple Health directly. Import a Health export .zip in Data Sources, or turn on Shortcuts Export to bring your strap data into Health."
-                               : "Nothing here yet. Tap Enable Apple Health above to read your data live, or import a Health export .zip in Data Sources.")
+                               : "Nothing here yet. Tap Enable Apple Health above to read your data live, or import a Health export .zip in Data Sources.",
+                               action: ("Open Data Sources", { router.openDataSources() }))
                 }
                 #else
-                ComingSoon(what: "Nothing imported yet. On an iPhone: Health app, tap your photo, Export All Health Data, then import the .zip here in Data Sources.")
+                ComingSoon(what: "Nothing imported yet. On an iPhone: Health app, tap your photo, Export All Health Data, then import the .zip here in Data Sources.",
+                           action: ("Open Data Sources", { router.openDataSources() }))
                 #endif
             } else if !loaded {
                 loadingState
@@ -226,15 +288,32 @@ struct AppleHealthView: View {
                     #if os(iOS)
                     liveSyncCard
                     #endif
-                    rangeControl
-                    tileGrid
-                    heartSection
-                    activitySection
-                    bodySection
-                    sleepSection
+                    if NoopVisualStyle.skin == .forge {
+                        forgeReadings
+                        DisclosureGroup("Charts") {
+                            VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+                                rangeControl
+                                heartSection
+                                activitySection
+                                bodySection
+                                sleepSection
+                            }
+                            .padding(.top, NoopMetrics.space2)
+                        }
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.textPrimary)
+                    } else {
+                        rangeControl
+                        tileGrid
+                        heartSection
+                        activitySection
+                        bodySection
+                        sleepSection
+                    }
                 }
             }
         }
+        .pagePicture("heart.fill", accent: "arrow.triangle.2.circlepath", tint: .red)
         .task(id: AppleHealthLoadKey(seq: repo.refreshSeq, dayKey: Repository.localDayKey(Date()))) { await load(allowCache: true) }
         .onChangeCompat(of: range) { _ in rebuildWindowCache() }
     }
@@ -370,6 +449,33 @@ struct AppleHealthView: View {
     #if os(iOS)
     @ViewBuilder
     private var liveSyncCard: some View {
+        if NoopVisualStyle.skin == .forge {
+            // The new design's settings group: the name above the card (the connection state at its end),
+            // the controls on the card, and the plain explanation as the footer under it.
+            VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                HStack(alignment: .firstTextBaseline, spacing: NoopMetrics.space2) {
+                    Text("Apple Health (Live)")
+                        .font(StrandFont.footnote.weight(.semibold))
+                        .textCase(.uppercase)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: NoopMetrics.space2)
+                    if health.auth == .authorized {
+                        StatePill(health.syncing ? "Syncing" : "Connected",
+                                  tone: .positive, pulsing: health.syncing)
+                    }
+                }
+                .padding(.horizontal, NoopMetrics.space4)
+                NoopCard {
+                    VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                        liveSyncContent
+                    }
+                    .font(SettingsRowFont.value)
+                }
+                liveSyncFooter
+                    .padding(.horizontal, NoopMetrics.space4)
+            }
+        } else {
         StrandCard(padding: 20, tint: StrandPalette.metricCyan) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
@@ -388,7 +494,31 @@ struct AppleHealthView: View {
                                   tone: .positive, pulsing: health.syncing)
                     }
                 }
+                liveSyncContent
+            }
+        }
+        }
+    }
 
+    /// The plain explanation under the new design's Apple Health card; the shipped design keeps it inside.
+    @ViewBuilder
+    private var liveSyncFooter: some View {
+        switch health.auth {
+        case .unknown, .denied:
+            Text("Read your heart rate, HRV, blood oxygen, respiratory rate, sleep, steps and energy straight from Apple Health, and write NOOP's strap data back: sleep with full stages, continuous heart rate, workouts, nightly vitals, and your profile weight. Everything stays on \(Platform.deviceNounPhrase).")
+                .settingsCaption()
+        case .authorized:
+            Text("Import all Apple Health history once to make older values available to the Coach. Later syncs only refresh recent changes. Missing a metric like weight? Tap Refresh permissions to grant data types added in a later update. To fully disconnect, use Settings › Health › Data Access & Devices › NOOP.")
+                .settingsCaption()
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var liveSyncContent: some View {
+        let forge = NoopVisualStyle.skin == .forge
+        Group {
                 switch health.auth {
                 case .unavailable:
                     Text("Apple Health isn't available on \(Platform.deviceNounPhrase).")
@@ -402,20 +532,36 @@ struct AppleHealthView: View {
                     // can never work and the app can never appear under Settings › Health › Data Access
                     // & Devices. Give the honest path instead of impossible Settings instructions: bring
                     // data in via a file import or the HealthKit-free Shortcuts export.
-                    Text("This install can't connect to Apple Health directly. It was signed with a profile that doesn't include Apple's Health permission, so there's nothing to enable, and NOOP won't appear under Settings › Health.")
-                        .font(StrandFont.subhead)
+                    // One plain sentence first, then what works instead; the signing details that explain
+                    // it wait behind "Why?" for whoever wants them.
+                    Text("This install can't connect to Apple Health directly.")
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Your Health data can still come in: import a Health export .zip in Data Sources, or turn on Shortcuts Export to send your strap data to Health.")
+                        .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("To get your Apple Health data in anyway: import a Health export .zip in Data Sources, or turn on Shortcuts Export to feed your strap data into Health without the entitlement. (A build installed from the App Store or signed with a paid Apple Developer account connects directly.)")
-                        .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    DisclosureGroup {
+                        Text("It was signed with a profile that doesn't include Apple's Health permission, so there's nothing to enable, and NOOP won't appear under Settings › Health. A build installed from the App Store or signed with a paid Apple Developer account connects directly.")
+                            .font(StrandFont.footnote)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, NoopMetrics.space1)
+                    } label: {
+                        Text("Why?")
+                            .font(StrandFont.footnote.weight(.semibold))
+                            .foregroundStyle(StrandPalette.textPrimary)
+                    }
+                    .tint(StrandPalette.textSecondary)
 
                 case .unknown, .denied:
-                    Text("Read your heart rate, HRV, blood oxygen, respiratory rate, sleep, steps and energy straight from Apple Health, and write NOOP's strap data back: sleep with full stages, continuous heart rate, workouts, and nightly vitals. Everything stays on \(Platform.deviceNounPhrase).")
+                    if !forge {
+                    Text("Read your heart rate, HRV, blood oxygen, respiratory rate, sleep, steps and energy straight from Apple Health, and write NOOP's strap data back: sleep with full stages, continuous heart rate, workouts, nightly vitals, and your profile weight. Everything stays on \(Platform.deviceNounPhrase).")
                         .font(StrandFont.caption)
                         .foregroundStyle(StrandPalette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button {
                         Task {
                             await health.requestAuthorization()
@@ -431,7 +577,7 @@ struct AppleHealthView: View {
                     } label: {
                         Label("Enable Apple Health", systemImage: "heart.fill")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.noopProminent)
                     .tint(StrandPalette.metricCyan)
                     if health.auth == .denied {
                         Text("If you don't see the prompt, enable NOOP under Settings › Health › Data Access & Devices.")
@@ -467,6 +613,198 @@ struct AppleHealthView: View {
                     .buttonStyle(.bordered)
                     .tint(StrandPalette.metricCyan)
                     .disabled(health.syncing)
+
+                    if health.fullHistoryImporting {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: health.fullHistoryProgress ?? 0)
+                                .tint(StrandPalette.metricCyan)
+                            Text("Importing Apple Health history \(Int(((health.fullHistoryProgress ?? 0) * 100).rounded()))%")
+                                .font(StrandFont.footnote)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                            Button("Stop import") {
+                                importStopped = true
+                                health.cancelFullHistoryImport()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(StrandPalette.metricCyan)
+                        }
+                    } else {
+                        // How far back to read, beside the button that starts it. The label no longer
+                        // says "all", because with a choice of a month that would be untrue; the chooser
+                        // is what names the amount. Twin of the Android `ImportDepthChooser`.
+                        Picker(String(localized: "How much history to import"), selection: $importMonths) {
+                            ForEach(ImportDepth.allCases, id: \.self) { step in
+                                Text(Self.depthLabel(step)).tag(step.months)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Button {
+                            let days = ImportDepth.ofMonths(importMonths).days
+                            importOutcome = nil
+                            importStopped = false
+                            health.startFullHistoryImport(days: days)
+                            Task {
+                                while health.fullHistoryImporting {
+                                    try? await Task.sleep(for: .milliseconds(250))
+                                }
+                                await repo.refresh()
+                                await load()
+                                importOutcome = await importSummary(days: days, stopped: importStopped)
+                            }
+                        } label: {
+                            Label("Import Apple Health history", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(StrandPalette.metricCyan)
+                        .disabled(health.syncing)
+                        if let importOutcome {
+                            Text(importOutcome)
+                                .font(StrandFont.footnote)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    // HRV repair (#hrv-sdnn-truncation). An explicit action, because it rewrites years of
+                    // samples in a store shared with every other health app — never a launch side effect.
+                    if health.hrvRepairRunning {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: health.hrvRepairProgress ?? 0)
+                                .tint(StrandPalette.metricCyan)
+                            Text("Rebuilding HRV history \(Int(((health.hrvRepairProgress ?? 0) * 100).rounded()))%")
+                                .font(StrandFont.footnote)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                            Button("Stop rebuild") {
+                                health.cancelHrvSdnnRepair()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(StrandPalette.metricCyan)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            // Say WHY before offering the button: this install's series was cut to the
+                            // regular 14-day write-back window by the 10.0.0 migration.
+                            if health.hrvHistoryWasTruncated, !health.hrvRepairCompleted {
+                                Text("An earlier update replaced NOOP's HRV values in Apple Health and only rewrote the last 14 days. Rebuilding restores every night NOOP still holds beat data for.")
+                                    .font(StrandFont.footnote)
+                                    .foregroundStyle(StrandPalette.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Button {
+                                health.startHrvSdnnRepair()
+                            } label: {
+                                Label("Rebuild HRV history in Apple Health",
+                                      systemImage: "waveform.path.ecg")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(StrandPalette.metricCyan)
+                            .disabled(health.syncing || health.fullHistoryImporting || !writeVitals)
+                        }
+                    }
+
+                    // Re-request permission so newly-added data types (e.g. weight and body composition,
+                    // which older grants never included) surface their Health prompt. HealthKit only shows
+                    // types you haven't decided yet, so this is a no-op once everything is granted.
+                    Button {
+                        Task {
+                            await health.requestAuthorization()
+                            await health.sync()
+                            await load()
+                        }
+                    } label: {
+                        Label("Refresh permissions", systemImage: "checkmark.shield")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(StrandPalette.metricCyan)
+                    .disabled(health.syncing)
+                    if !forge {
+                    Text("Import all Apple Health history once to make older values available to the Coach. Later syncs only refresh recent changes. Missing a metric like weight? Tap Refresh permissions to grant data types added in a later update. To fully disconnect, use Settings › Health › Data Access & Devices › NOOP.")
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider().overlay(StrandPalette.hairline)
+                    AppleHealthWriteSwitches()
+
+                    Button(role: .destructive) { confirmDisconnect = true } label: {
+                        Label("Disconnect Apple Health", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(StrandPalette.statusCritical)
+                    .alert("Disconnect Apple Health?", isPresented: $confirmDisconnect) {
+                        Button("Disconnect", role: .destructive) { health.disconnect() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("NOOP stops reading and writing at once. What is already in Apple Health and in NOOP stays. You can connect again any time. To take back the permission itself, use Settings › Health › Data Access & Devices › NOOP.")
+                    }
+
+                    Divider().overlay(StrandPalette.hairline)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Diagnostics", systemImage: "waveform.path.ecg.rectangle")
+                            .font(forge ? SettingsRowFont.value.weight(.semibold) : StrandFont.headline)
+                            .foregroundStyle(StrandPalette.textPrimary)
+
+                        if let report = health.lastWritebackReport {
+                            Text(verbatim: report.completedAt.formatted(date: .abbreviated, time: .shortened))
+                                .font(StrandFont.footnote)
+                                .foregroundStyle(StrandPalette.textTertiary)
+                            ForEach(report.entries) { entry in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(LocalizedStringKey(entry.id))
+                                    Spacer()
+                                    Text(verbatim: entry.summary)
+                                        .foregroundStyle(StrandPalette.textTertiary)
+                                }
+                                .font(StrandFont.footnote)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                            }
+                        }
+
+                        if let experiment = health.heartRateExperiment {
+                            Text("Heart rate")
+                                .font(StrandFont.subhead)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                            diagnosticWindowRow("Intervals", experiment.intervalWindow,
+                                                overlap: experiment.intervalExternalOverlap)
+                            diagnosticWindowRow("Points", experiment.pointWindow,
+                                                overlap: experiment.pointExternalOverlap)
+                            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                                Button("Intervals") {
+                                    Task { await health.finishHeartRateGraphExperiment(result: .intervalVisible) }
+                                }
+                                Button("Points") {
+                                    Task { await health.finishHeartRateGraphExperiment(result: .pointVisible) }
+                                }
+                                Button("Both") {
+                                    Task { await health.finishHeartRateGraphExperiment(result: .bothVisible) }
+                                }
+                                Button("Nothing") {
+                                    Task { await health.finishHeartRateGraphExperiment(result: .neitherVisible) }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(StrandPalette.metricCyan)
+                            .disabled(health.syncing)
+                        } else {
+                            HStack {
+                                Text("Heart rate")
+                                    .font(StrandFont.subhead)
+                                Spacer()
+                                Text(health.heartRateEncoding == .pointAtBucketMidpoint ? "Points" : "Intervals")
+                                    .font(StrandFont.footnote)
+                                    .foregroundStyle(StrandPalette.textTertiary)
+                            }
+                            Button {
+                                Task { await health.startHeartRateGraphExperiment() }
+                            } label: {
+                                Label("Start experiment", systemImage: "abacus")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(StrandPalette.metricCyan)
+                            .disabled(health.syncing || !writeHeartRate)
+                        }
+                    }
                 }
 
                 if let err = health.lastError {
@@ -475,12 +813,89 @@ struct AppleHealthView: View {
                         .foregroundStyle(StrandPalette.statusCritical)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-            }
         }
+    }
+
+    private func diagnosticWindowRow(_ label: LocalizedStringKey,
+                                     _ window: HealthWriteback.HeartRateExperimentWindow,
+                                     overlap: Int) -> some View {
+        let from = Date(timeIntervalSince1970: TimeInterval(window.startTs))
+        let to = Date(timeIntervalSince1970: TimeInterval(window.endTs))
+        let range = from.formatted(date: .abbreviated, time: .shortened)
+        let end = to.formatted(date: .omitted, time: .shortened)
+        let summary = [range + "–" + end, "↔︎ " + String(overlap)].joined(separator: " · ")
+        return HStack(alignment: .firstTextBaseline) {
+            Text(label)
+            Spacer()
+            Text(verbatim: summary)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(StrandFont.footnote)
+        .foregroundStyle(StrandPalette.textTertiary)
     }
     #endif
 
     // MARK: - Metric tiles (uniform 104pt StatTiles in an adaptive grid)
+
+    /// The new design's readings: the latest of each, grouped by what it is about.
+    private var forgeReadings: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+            forgeGroup("Heart and vitals", [
+                forgeTile("resting_hr", "Resting HR", unit: "bpm", { "\(Int($0.rounded()))" }),
+                forgeTile("hrv", "HRV", unit: "ms", { "\(Int($0.rounded()))" }),
+                forgeTile("spo2", "Blood oxygen", unit: "%", { UnitFormatter.localizedMark(String(format: "%.1f", $0)) }),
+                forgeTile("vo2max", "VO₂ Max", unit: "ml/kg", { UnitFormatter.localizedMark(String(format: "%.1f", $0)) }),
+            ])
+            forgeGroup("Activity and energy", [
+                forgeTile("steps", "Steps", { intString($0) }),
+                forgeTile("active_kcal", "Active energy", unit: "kcal", { "\(Int($0.rounded()))" }),
+                ForgeReading(label: "Workouts", value: "\(workoutCount)", unit: nil,
+                             note: workoutCount > 0 ? String(localized: "Apple-logged") : nil),
+            ])
+            forgeGroup("Body", [
+                forgeTile("weight", "Weight", { massLabel($0) }),
+                forgeTile("body_fat", "Body Fat", unit: "%", { UnitFormatter.localizedMark(String(format: "%.1f", $0)) }),
+                forgeTile("lean_mass", "Lean Mass", { massLabel($0) }),
+            ])
+            forgeGroup("Sleep", [
+                forgeTile("asleep_min", "Asleep avg", { durationString($0) }, mean: true),
+                forgeTile("resp_rate", "Respiratory rate", unit: "/min", { UnitFormatter.localizedMark(String(format: "%.1f", $0)) }),
+            ])
+        }
+    }
+
+    private struct ForgeReading: Identifiable {
+        let label: LocalizedStringKey
+        let value: String
+        let unit: String?
+        let note: String?
+        var id: String { "\(label)\(value)" }
+    }
+
+    private func forgeTile(_ key: String, _ label: LocalizedStringKey, unit: String? = nil,
+                           _ format: (Double) -> String, mean meanValue: Bool = false) -> ForgeReading {
+        let rows = resolvedWindow(key)
+        let values = rows.map(\.value)
+        guard let last = values.last else { return ForgeReading(label: label, value: "—", unit: nil, note: nil) }
+        if meanValue {
+            return ForgeReading(label: label, value: format(mean(values) ?? last), unit: unit,
+                                note: String(localized: "avg · \(values.count)d"))
+        }
+        let note = rows.last.flatMap { Self.asOfText($0.day) }
+        return ForgeReading(label: label, value: format(last), unit: unit, note: note)
+    }
+
+    private func forgeGroup(_ title: LocalizedStringKey, _ readings: [ForgeReading]) -> some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            ForgeSectionHeading(title)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: NoopMetrics.space2), GridItem(.flexible())],
+                      alignment: .leading, spacing: NoopMetrics.space2) {
+                ForEach(readings) { reading in
+                    ForgeValueTile(label: reading.label, value: reading.value, unit: reading.unit, note: reading.note)
+                }
+            }
+        }
+    }
 
     private var tileGrid: some View {
         LazyVGrid(
@@ -498,13 +913,13 @@ struct AppleHealthView: View {
                      fmt: { "\(Int($0.rounded()))" })
             statTile(key: "vo2max", label: "VO₂ Max",
                      accent: StrandPalette.accent, unit: "ml/kg",
-                     fmt: { String(format: "%.1f", $0) })
+                     fmt: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) })
             statTile(key: "weight", label: "Weight",
                      accent: StrandPalette.accent,
                      fmt: { massLabel($0) })
             statTile(key: "body_fat", label: "Body Fat",
                      accent: StrandPalette.metricAmber, unit: "%",
-                     fmt: { String(format: "%.1f", $0) })
+                     fmt: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) })
             statTile(key: "lean_mass", label: "Lean Mass",
                      accent: StrandPalette.accent,
                      fmt: { massLabel($0) })
@@ -537,7 +952,7 @@ struct AppleHealthView: View {
             case .latest:
                 let v = values.last ?? 0
                 value = unit.isEmpty ? fmt(v) : "\(fmt(v)) \(unit)"
-                caption = rows.last.flatMap { date($0.day) }.map { String(localized: "as of \(Self.asOfFormatter.string(from: $0))") }
+                caption = rows.last.flatMap { Self.asOfText($0.day) }.map { String(localized: "as of \($0)") }
             case .mean:
                 let m = mean(values) ?? 0
                 value = unit.isEmpty ? fmt(m) : "\(fmt(m)) \(unit)"
@@ -578,7 +993,7 @@ struct AppleHealthView: View {
                       fmt: { "\(Int($0.rounded())) ms" })
             chartCard(title: "Blood oxygen", key: "spo2",
                       gradient: cyanGradient, fallback: 90...100,
-                      fmt: { String(format: "%.1f%%", $0) })
+                      fmt: { UnitFormatter.percentText(UnitFormatter.localizedMark(String(format: "%.1f", $0))) })
             chartCard(title: "Respiratory rate", key: "resp_rate",
                       gradient: accentGradient, fallback: 10...22,
                       fmt: { String(format: "%.1f rpm", $0) })
@@ -607,13 +1022,13 @@ struct AppleHealthView: View {
                       fmt: { massLabel($0) })
             chartCard(title: "Body fat", key: "body_fat",
                       gradient: amberGradient, fallback: 8...35,
-                      fmt: { String(format: "%.1f%%", $0) })
+                      fmt: { UnitFormatter.percentText(UnitFormatter.localizedMark(String(format: "%.1f", $0))) })
             chartCard(title: "Lean body mass", key: "lean_mass",
                       gradient: accentGradient, fallback: 40...80,
                       fmt: { massLabel($0) })
             chartCard(title: "BMI", key: "bmi",
                       gradient: purpleGradient, fallback: 16...35,
-                      fmt: { String(format: "%.1f", $0) })
+                      fmt: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) })
         }
     }
 
@@ -630,7 +1045,11 @@ struct AppleHealthView: View {
     /// One uniform ChartCard for a metric series: header + TrendChart body (same
     /// height) + avg/min/max ChartFooter. Sparse-safe via resolvedWindow.
     @ViewBuilder
-    private func chartCard(title: LocalizedStringKey, key: String, gradient: Gradient,
+    /// `title` is a `LocalizedStringResource`, not a `LocalizedStringKey`, so it can do both jobs: the
+    /// compiler still extracts each literal into the string catalog, and `String(localized:)` can
+    /// resolve it for the chart's accessibility label. A `LocalizedStringKey` is opaque, which is why
+    /// all eleven of these charts announced themselves to VoiceOver as the generic "Trend".
+    private func chartCard(title: LocalizedStringResource, key: String, gradient: Gradient,
                            fallback: ClosedRange<Double>,
                            fmt: @escaping (Double) -> String) -> some View {
         let rows = resolvedWindow(key)
@@ -646,7 +1065,9 @@ struct AppleHealthView: View {
             return [("Avg", fmt(avg)), ("Min", fmt(lo)), ("Max", fmt(hi)), ("Points", "\(vals.count)")]
         }()
         ChartCard(
-            title: title,
+            // Already-resolved text wrapped in an interpolation (renders verbatim), since ChartCard
+            // takes a LocalizedStringKey and the title is now a resource.
+            title: "\(String(localized: title))",
             subtitle: rangeNote(forKey: key),
             trailing: trailing,
             chart: {
@@ -657,7 +1078,8 @@ struct AppleHealthView: View {
                         valueRange: valueRange(pts, fallback: fallback),
                         showsArea: true,
                         height: NoopMetrics.chartHeight,
-                        valueFormat: fmt
+                        valueFormat: fmt,
+                        accessibilityLabel: String(localized: "\(String(localized: title)) trend")
                     )
                 } else if let only = vals.last {
                     // A single point is not a line — present the lone reading,
@@ -708,7 +1130,14 @@ struct AppleHealthView: View {
     // MARK: - Series helpers (sparse-data fallback to ALL)
 
     /// All-history rows for a key (ascending by day).
-    private func raw(_ key: String) -> [(day: String, value: Double)] { series[key] ?? [] }
+    /// A body-composition reading of zero is never a measurement (a scale that wrote an empty lean mass, a body fat
+    /// it could not read), so it would show as "Lean Mass 0.0 kg"; those keys drop it, the others keep their zeros.
+    private static let positiveOnlyKeys: Set<String> = ["weight", "body_fat", "lean_mass", "bmi"]
+
+    private func raw(_ key: String) -> [(day: String, value: Double)] {
+        let rows = series[key] ?? []
+        return Self.positiveOnlyKeys.contains(key) ? rows.filter { $0.value > 0 } : rows
+    }
 
     /// The latest recorded day for a key (anchors its windows).
     private func latestDate(_ key: String) -> Date? {

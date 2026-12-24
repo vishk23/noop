@@ -52,7 +52,7 @@ enum TrendChartStyle: String, CaseIterable, Identifiable {
     case bar
     var id: String { rawValue }
     /// Segmented-control label.
-    var label: String { self == .bar ? "Bars" : "Line" }
+    var label: String { self == .bar ? String(localized: "Bars") : String(localized: "Line") }
 }
 
 /// Which sleep window the nightly HRV is measured over (#141). NOOP historically averages RMSSD across the
@@ -86,6 +86,12 @@ enum UnitPrefs {
     static let systemKey = "units.system"
     /// Exercise distance + pace. Empty/unset follows `systemKey`, preserving the pre-#1913 behaviour.
     static let distanceSystemKey = "units.distance"
+
+    /// The body-measurement system as stored, for code that is not a view observing `systemKey` (formatters,
+    /// static text). Metric when unset, as everywhere else.
+    static var bodySystem: UnitSystem {
+        UnitSystem(rawValue: UserDefaults.standard.string(forKey: systemKey) ?? "") ?? .metric
+    }
     /// Temperature override. Empty string = "follow body measurements" (the default).
     static let temperatureKey = "units.temperature"
 
@@ -115,6 +121,20 @@ enum UnitPrefs {
         return raw == EffortScale.whoop.rawValue ? 0.21 : 1.0
     }
 
+    /// The body-measure units, read straight from defaults, for text built outside a view. A view holds its own
+    /// `@AppStorage(systemKey)` so a change redraws it.
+    static func currentSystem() -> UnitSystem {
+        UnitSystem(rawValue: UserDefaults.standard.string(forKey: systemKey) ?? "") ?? .metric
+    }
+
+    /// The chosen Effort scale, read straight from defaults — for the user-facing surfaces that are NOT
+    /// SwiftUI views and so cannot hold an `@AppStorage`: notification bodies, the updates inbox, any
+    /// string built outside a view's lifetime. A view must keep using `@AppStorage(effortScaleKey)` so
+    /// flipping the setting redraws it; this accessor cannot observe a change.
+    static func currentEffortScale() -> EffortScale {
+        resolveEffortScale(UserDefaults.standard.string(forKey: effortScaleKey) ?? "")
+    }
+
     /// Whether the live-HR Live Activity (Lock Screen + Dynamic Island) may show, iOS only (#336).
     /// Defaults to ON. The user can turn it off in Settings → Live notifications without digging into iOS
     /// Settings — `liveActivityEnabled()` reads it default-true so an unset key keeps the old behaviour.
@@ -124,6 +144,16 @@ enum UnitPrefs {
             ? true : UserDefaults.standard.bool(forKey: liveActivityKey)
     }
 
+    /// Whether a running workout may show on the Lock Screen and in the Dynamic Island, iOS only. Its own switch:
+    /// it used to ride on the live-HR one, whose label only speaks of the connected strap, so turning off the
+    /// everyday heart-rate banner silently took the workout banner with it. Unset, it follows the live-HR switch,
+    /// so nobody who had turned that off gets a banner back unasked; set, it stands on its own.
+    static let workoutLiveActivityKey = "liveActivity.workout.enabled"
+    static func workoutLiveActivityEnabled() -> Bool {
+        UserDefaults.standard.object(forKey: workoutLiveActivityKey) == nil
+            ? liveActivityEnabled() : UserDefaults.standard.bool(forKey: workoutLiveActivityKey)
+    }
+
     /// Whether the strap-sync Live Activity may show, iOS only. Its own switch, deliberately separate from
     /// the live-HR one above: wanting a sync readout says nothing about wanting a heart rate on the Lock
     /// Screen, and the reverse. Defaults to ON, read default-true like its sibling.
@@ -131,15 +161,6 @@ enum UnitPrefs {
     static func syncLiveActivityEnabled() -> Bool {
         UserDefaults.standard.object(forKey: syncLiveActivityKey) == nil
             ? true : UserDefaults.standard.bool(forKey: syncLiveActivityKey)
-    }
-
-    /// Whether the Lift Log session's Live Activity may show, iOS only. Its own switch: it used to follow the
-    /// live-HR one, so turning off the everyday heart-rate banner also took away the gym banner and the Lock
-    /// Screen light-up a strap step sends through it. Defaults to ON, read default-true like its siblings.
-    static let liftLiveActivityKey = "liveActivity.lift.enabled"
-    static func liftLiveActivityEnabled() -> Bool {
-        UserDefaults.standard.object(forKey: liftLiveActivityKey) == nil
-            ? true : UserDefaults.standard.bool(forKey: liftLiveActivityKey)
     }
 
     /// Resolve temperature, following body measurements when no explicit override is set.
@@ -222,6 +243,20 @@ enum UnitFormatter {
         }
     }
 
+    /// 1 metre = 3.28084 feet.
+    static let feetPerMeter = 3.28084
+
+    /// A height or a climb given in METRES, whole units. Metric: "412 m". Imperial: "1352 ft".
+    static func elevationFromMeters(_ meters: Double, system: UnitSystem) -> String {
+        system == .imperial ? "\(Int((meters * feetPerMeter).rounded())) ft" : "\(Int(meters.rounded())) m"
+    }
+
+    /// A grade given as a fraction, whole percent: "6 %", "−3 %".
+    static func gradePercent(_ fraction: Double) -> String {
+        let percent = Int((fraction * 100).rounded())
+        return percent < 0 ? "−\(-percent) %" : "\(percent) %"
+    }
+
     /// Unit label only, for sites that format the number separately. "km" / "mi".
     static func distanceUnit(_ system: UnitSystem) -> String {
         system == .imperial ? "mi" : "km"
@@ -252,6 +287,58 @@ enum UnitFormatter {
     /// Mass unit label only. "kg" / "lb".
     static func massUnit(_ system: UnitSystem) -> String {
         system == .imperial ? "lb" : "kg"
+    }
+
+    /// A weekly weight rate (stored kg) in the wearer's unit and the app's number format: "0.50 kg", "−2.2 lb".
+    static func weeklyRate(_ kg: Double, decimals: Int, signed: Bool = false) -> String {
+        let system = UnitPrefs.currentSystem()
+        let shown = system == .imperial ? kgToPounds(kg) : kg
+        let text = abs(shown).formatted(.number.precision(.fractionLength(decimals)).locale(AppLanguage.activeLocale))
+        let sign = shown < 0 ? "−" : (signed ? "+" : "")
+        return "\(sign)\(text) \(massUnit(system))"
+    }
+
+    /// A mass given in KILOGRAMS as a number in the wearer's unit: pounds under Imperial, else unchanged.
+    /// For charts, sliders and text fields that hold the shown number rather than the stored one.
+    static func massValue(_ kg: Double, system: UnitSystem) -> Double {
+        system == .imperial ? kgToPounds(kg) : kg
+    }
+
+    /// The inverse of `massValue`: a number typed or picked in the wearer's unit, back to kilograms for storage.
+    static func kilograms(fromMass value: Double, system: UnitSystem) -> Double {
+        system == .imperial ? value / poundsPerKilogram : value
+    }
+
+    /// A mass given in KILOGRAMS as text in the wearer's unit with at most `maxDigits` decimals: "80.5 kg",
+    /// "177.5 lb". The one place a body weight sentence gets its number and unit from, so a sentence never
+    /// carries a hard-coded "kg" beside a number that may be in pounds.
+    static func massText(_ kg: Double, system: UnitSystem, maxDigits: Int = 1) -> String {
+        massValue(kg, system: system).formatted(.number.precision(.fractionLength(0...maxDigits)))
+            + " " + massUnit(system)
+    }
+
+    // MARK: Length (stored cm): body circumferences
+
+    /// A length given in CENTIMETRES as a number in the wearer's unit: inches under Imperial, else unchanged.
+    static func lengthValue(_ cm: Double, system: UnitSystem) -> Double {
+        system == .imperial ? cmToInches(cm) : cm
+    }
+
+    /// The inverse of `lengthValue`: a number typed or picked in the wearer's unit, back to centimetres.
+    static func centimeters(fromLength value: Double, system: UnitSystem) -> Double {
+        system == .imperial ? value * centimetersPerInch : value
+    }
+
+    /// Length unit label only, for body circumferences. "cm" / "in".
+    static func lengthUnit(_ system: UnitSystem) -> String {
+        system == .imperial ? "in" : "cm"
+    }
+
+    /// A length given in CENTIMETRES as text in the wearer's unit with at most `maxDigits` decimals: "84 cm",
+    /// "33.1 in". The circumference twin of `massText`.
+    static func lengthText(_ cm: Double, system: UnitSystem, maxDigits: Int = 1) -> String {
+        lengthValue(cm, system: system).formatted(.number.precision(.fractionLength(0...maxDigits)))
+            + " " + lengthUnit(system)
     }
 
     // MARK: Height (stored cm)
@@ -357,17 +444,76 @@ enum UnitFormatter {
         oneDecimal(effortValue(value, scale: scale))
     }
 
+    /// An Effort figure WITH the axis it is on, e.g. "63/100" or "13.2/21" — for prose and one-line
+    /// summaries, where a bare number cannot be read off a surrounding ring or "of N" caption and so is
+    /// ambiguous between the two scales. A coached session that says "target effort 63" to someone whose
+    /// app is set to the WHOOP axis is not merely unconverted, it is unreadable: 63 does not exist there.
+    ///
+    /// Decimals follow the app-wide convention (`TodayView.effortRing`): a whole number on the 0–100 axis
+    /// so it matches Charge and Rest, one decimal on the compressed 0–21 axis where the tenth carries
+    /// real information.
+    static func effortWithScale(_ value: Double, scale: EffortScale) -> String {
+        let shown = effortValue(value, scale: scale)
+        let number = scale == .whoop ? String(format: "%.1f", locale: AppLanguage.activeLocale, shown)
+                                     : "\(Int(shown.rounded()))"
+        return "\(number)/\(effortScaleMax(scale))"
+    }
+
     /// The "out of" denominator label for the selected Effort scale — "100" or "21". Used by the tile
     /// caption ("of 100"/"of 21"), the chart unit ("/ 100"/"/ 21") and the model-breakdown axis label.
     static func effortScaleMax(_ scale: EffortScale) -> String {
         scale == .whoop ? "21" : "100"
     }
 
+    // MARK: Statistical notation
+    //
+    // Symbols and a number with nothing in them to translate, so screens show these verbatim rather
+    // than routing them through the catalog. Same "." decimal as every other figure here.
+
+    /// Cohen's d, e.g. "d = 0.52".
+    static func effectSize(_ d: Double) -> String { String(format: "d = %.2f", d) }
+
+    /// A correlation coefficient with its sign, e.g. "r = +0.31".
+    static func correlation(_ r: Double) -> String { String(format: "r = %+.2f", r) }
+
+    /// A signed whole percentage, e.g. "+12%".
+    static func signedPercent(_ percent: Double) -> String { percentText(String(format: "%+.0f", percent)) }
+
+    // MARK: Percent
+
+    /// A whole percentage as the app language writes it: "30%" in English, "30 %" in German, French,
+    /// Spanish or Russian. `percent` is on the 0-100 axis, not a fraction.
+    static func percent(_ percent: Double) -> String {
+        percent.isFinite ? percentText("\(Int(percent.rounded()))") : "—"
+    }
+
+    /// The app language's percent sign on a number that is already rounded and carries its own sign.
+    static func percentText(_ number: String) -> String { number + percentSuffix }
+
+    /// What follows the number, for sites that pass the unit separately.
+    static var percentSuffix: String {
+        percentSuffix(language: AppLanguage.activeLocale.language.languageCode?.identifier ?? "en")
+    }
+
+    /// Asked with the language alone: the spacing is a rule of the language, and `activeLocale` also carries
+    /// the device's region ("en_DE"), which must not space an English figure the German way.
+    static func percentSuffix(language: String) -> String {
+        let sample = 0.01.formatted(.percent.precision(.fractionLength(0)).locale(Locale(identifier: language)))
+        return sample.hasPrefix("1") ? String(sample.dropFirst()) : "%"
+    }
+
     // MARK: Helpers
 
-    private static func oneDecimal(_ v: Double) -> String { String(format: "%.1f", v) }
+    private static func oneDecimal(_ v: Double) -> String { localizedMark(String(format: "%.1f", v)) }
+
+    /// The reader's decimal mark on an already rounded number. A locale passed to `String(format:)` itself
+    /// would round exact halves differently, and a language must never move a value.
+    static func localizedMark(_ number: String) -> String {
+        let mark = AppLanguage.activeLocale.decimalSeparator ?? "."
+        return mark == "." ? number : number.replacingOccurrences(of: ".", with: mark)
+    }
 
     private static func decimalString(_ v: Double, _ decimals: Int) -> String {
-        decimals == 0 ? "\(Int(v.rounded()))" : String(format: "%.\(decimals)f", v)
+        decimals == 0 ? "\(Int(v.rounded()))" : localizedMark(String(format: "%.\(decimals)f", v))
     }
 }

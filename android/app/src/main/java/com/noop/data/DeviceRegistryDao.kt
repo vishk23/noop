@@ -1,8 +1,5 @@
 package com.noop.data
 
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
-import androidx.room.Query
 
 /**
  * The device-registry slice of the DAO (pairedDevice / dayOwnership, schema v8) — the Android port of
@@ -17,8 +14,20 @@ interface DeviceRegistryDao {
     @Query("SELECT * FROM pairedDevice ORDER BY addedAt ASC")
     suspend fun pairedDevices(): List<PairedDeviceRow>
 
-    /** The single `active` device id, or null if none (e.g. after archiving the only device). */
-    @Query("SELECT id FROM pairedDevice WHERE status = 'active' LIMIT 1")
+    /**
+     * The single `active` device id, or null if none (e.g. after archiving the only device).
+     *
+     * The ORDER BY is the one the core's repair keeps a row by (`DeviceRegistryStore.keepOneActive`),
+     * so a store that holds two active rows hands every reader the SAME strap, and the same one the
+     * repair would leave standing: a real pairing before the seeded `my-whoop` alias, one that has
+     * adopted a strap before one that has not, then the one seen last. Without it the pick was
+     * arbitrary, and the row a reader happened to get held no days at all (#53, finding 3).
+     */
+    @Query(
+        "SELECT id FROM pairedDevice WHERE status = 'active' " +
+            "ORDER BY (id = 'my-whoop'), (COALESCE(peripheralId, '') = ''), lastSeenAt DESC, addedAt DESC, id " +
+            "LIMIT 1",
+    )
     suspend fun activeDeviceId(): String?
 
     /** Insert-or-replace a device by its id PK (Swift `add`'s ON CONFLICT(id) DO UPDATE upsert). */
@@ -87,11 +96,6 @@ interface DeviceRegistryDao {
     @Query("DELETE FROM ppgWaveformSample WHERE deviceId = :deviceId") suspend fun deletePpgWaveformFor(deviceId: String)
     @Query("DELETE FROM ecgWaveformSample WHERE deviceId = :deviceId") suspend fun deleteEcgWaveformFor(deviceId: String)
     @Query("DELETE FROM v18AuxSample WHERE deviceId = :deviceId") suspend fun deleteV18AuxFor(deviceId: String)
-    // v34/MIGRATION_33_34: the durable `@82` SpO2 percentages OUTLIVE the aux table they are forked from
-    // (never pruned), which makes covering them here MORE important, not less — a wipe that cleared
-    // `v18AuxSample` but left this behind would leave years of blood-oxygen readings on the device after
-    // the user asked for them to be gone. Twin of the Swift `DeviceRegistryStore.deviceScopedTables` entry.
-    @Query("DELETE FROM spo2PctSample WHERE deviceId = :deviceId") suspend fun deleteSpo2PctFor(deviceId: String)
     @Query("DELETE FROM event WHERE deviceId = :deviceId") suspend fun deleteEventsFor(deviceId: String)
     @Query("DELETE FROM battery WHERE deviceId = :deviceId") suspend fun deleteBatteryFor(deviceId: String)
     @Query("DELETE FROM dailyMetric WHERE deviceId = :deviceId") suspend fun deleteDailyMetricsFor(deviceId: String)
@@ -151,7 +155,6 @@ interface DeviceRegistryDao {
     @Query("UPDATE OR IGNORE ppgWaveformSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyPpgWaveform(from: String, to: String)
     @Query("UPDATE OR IGNORE ecgWaveformSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyEcgWaveform(from: String, to: String)
     @Query("UPDATE OR IGNORE v18AuxSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyV18Aux(from: String, to: String)
-    @Query("UPDATE OR IGNORE spo2PctSample SET deviceId = :to WHERE deviceId = :from") suspend fun reKeySpo2Pct(from: String, to: String)
     @Query("UPDATE OR IGNORE event SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyEvents(from: String, to: String)
     @Query("UPDATE OR IGNORE battery SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyBattery(from: String, to: String)
     @Query("UPDATE OR IGNORE dailyMetric SET deviceId = :to WHERE deviceId = :from") suspend fun reKeyDailyMetrics(from: String, to: String)

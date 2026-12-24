@@ -107,7 +107,8 @@ fun GroundTruthCollectorScreen(vm: AppViewModel) {
                     color = Palette.textSecondary,
                 )
                 Text(
-                    stringResource(R.string.ground_truth_realtime_imu, imuStatus.note, imuStatus.packets, imuStatus.bytes,
+                    stringResource(R.string.ground_truth_realtime_imu,
+                        TestCentreText.imuNote(imuStatus.note)?.let { w -> w.arg?.let { uiString(w.res, it) } ?: uiString(w.res) } ?: imuStatus.note, imuStatus.packets, imuStatus.bytes,
                         imuStatus.lastPacketAtMs?.let { stringResource(R.string.ground_truth_realtime_last, diagnosticAge(it)) }.orEmpty()),
                     style = NoopType.body,
                     color = if (imuStatus.packets > 0) Palette.statusPositive else Palette.textSecondary,
@@ -293,7 +294,8 @@ fun GroundTruthCollectorScreen(vm: AppViewModel) {
                         }
                     }
                     OutlinedTextField(editor.text, { markerEditor = editor.copy(text = it.take(500)) },
-                        label = { Text(stringResource(R.string.ground_truth_marker_note)) }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+                        label = { Text(stringResource(R.string.ground_truth_marker_note)) }, modifier = Modifier.fillMaxWidth(), minLines = 2,
+                        colors = noopFieldColors())
                 }
             },
             dismissButton = {
@@ -375,6 +377,7 @@ private fun SessionCard(
                 }
             }
             OutlinedTextField(
+                colors = noopFieldColors(),
                 value = session.comment,
                 onValueChange = onComment,
                 label = { Text(stringResource(R.string.ground_truth_comment)) },
@@ -431,7 +434,9 @@ private fun pickDateTime(
             }.timeInMillis.coerceIn(minimumMs, maximumMs)
             onPicked(picked)
         }, initial.get(java.util.Calendar.HOUR_OF_DAY), initial.get(java.util.Calendar.MINUTE),
-            android.text.format.DateFormat.is24HourFormat(context)).show()
+            // The wearer's own setting, which defaults to the device's switch; the one resolver, as
+            // everywhere else that prints a time (`ClockPrefs`).
+            com.noop.ui.ClockPrefs.uses24Hour(context)).show()
     }, initial.get(java.util.Calendar.YEAR), initial.get(java.util.Calendar.MONTH),
         initial.get(java.util.Calendar.DAY_OF_MONTH))
     dateDialog.datePicker.minDate = minimumMs

@@ -6,22 +6,22 @@ final class StepsDetailDensityTests: XCTestCase {
     private let projector: ([StepsDetailReading], StepsDetailRange, String?) -> [StepsDetailBucket] =
         StepsDetailDensity.project
 
+    /// The committed oracle, beside this file. Upstream keeps it under `android/app/src/test/resources/`
+    /// for the Kotlin twin; this fork has no Android tree (`docs/FORK_GUIDE.md`), so it lives in `Oracles/`
+    /// like `local_day_windows_oracle.json`. Fails rather than skips when absent.
     private func loadOracle() throws -> [[String: Any]] {
-        let relative = "android/app/src/test/resources/steps_detail_density_oracle.json"
-        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = directory.appendingPathComponent(relative)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                let object = try JSONSerialization.jsonObject(with: Data(contentsOf: candidate))
-                let root = try XCTUnwrap(object as? [String: Any])
-                XCTAssertEqual(root["schemaVersion"] as? Int, 1)
-                XCTAssertFalse(try XCTUnwrap(root["note"] as? String).isEmpty)
-                return try XCTUnwrap(root["cases"] as? [[String: Any]])
-            }
-            directory = directory.deletingLastPathComponent()
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Oracles/steps_detail_density_oracle.json")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("committed oracle \(url.path) not found — this test must not pass by default")
+            throw CocoaError(.fileNoSuchFile)
         }
-        XCTFail("committed oracle \(relative) not found above \(#filePath)")
-        throw CocoaError(.fileNoSuchFile)
+        let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
+        let root = try XCTUnwrap(object as? [String: Any])
+        XCTAssertEqual(root["schemaVersion"] as? Int, 1)
+        XCTAssertFalse(try XCTUnwrap(root["note"] as? String).isEmpty)
+        return try XCTUnwrap(root["cases"] as? [[String: Any]])
     }
 
     func testSwiftProjectorAssertsTheSharedAndroidFixture() throws {

@@ -442,7 +442,7 @@ final class CloudSyncModel: ObservableObject {
         guard force || summary.touchedSleep || summary.touchedWorkouts || summary.touchedHr else { return "" }
         do {
             let bridge = HealthKitBridge(repo: repo, appleDeviceId: "apple-health", noopDeviceId: "my-whoop")
-            bridge.refreshAuthIfPreviouslyGranted()
+            await bridge.refreshAuthIfPreviouslyGranted()
             try await bridge.rerunWriteBack(whoopStore: store, days: 30)
             return ""
         } catch {

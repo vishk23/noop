@@ -1,28 +1,35 @@
 import Foundation
 import WhoopStore
 import StrandAnalytics
+import StrandCore
 
 // MARK: - Hydration tracker (MVP) — opt-in, local-only water logging
 //
 // The user logs water with three quick taps (Sip 30 ml / Cup 237 ml / Bottle 500 ml). The day TOTAL is
 // banked in the generic metric-series tall table under a dedicated source/key — the SAME `metricSeries`
 // table + `upsertMetricSeries` path every other generic daily series uses (no schema change). Because the
-// table holds one row per (deviceId, day, key), a tap reads the day's running total and re-upserts
-// total + amount, so the stored value IS "the sum of today's hydration logged for this local day".
+// table holds one row per (deviceId, day, key), a tap adds its amount to the day's row in one statement
+// (`WhoopStore.addToMetricSeries`), so the stored value IS "the sum of today's hydration logged for this local day".
 //
 // This is the BYTE-PARITY twin of the Android `com.noop.analytics.HydrationStore`: identical source id
 // ("hydration"), identical key ("hydration"), identical additive-accumulation logic, identical 7-day
 // history projection (one row per local calendar day, 0 for empty days, oldest first). Per-tap timestamps
 // are intentionally NOT persisted on either platform — the day total is the source of truth and the MVP
 // detail shows the honest day figure. Everything stays on-device; nothing is synced.
+//
+// Which day a drink counts to (2026-12-18): its LOGICAL day (`HydrationRead.day`, the 04:00 boundary Today uses),
+// so a drink at 01:30 is written to, and shown on, the evening before. The day key is fixed when the drink is
+// stored and rows are never re-keyed: drinks logged before this rule after midnight stay on the calendar day they
+// were stored under. Each drink is still counted exactly once, on one day, so none is lost or doubled. Water
+// imported from Apple Health keeps Health's calendar-day buckets (the import replaces its window on every sync).
 
 enum HydrationStore {
     /// Source/device id the hydration total is written under — its own local-only source so it is never
     /// confused with strap-imported or computed metrics. MUST match the Android `SOURCE_ID`.
-    static let sourceId = "hydration"
+    static let sourceId = HydrationRead.sourceId
 
     /// metricSeries key for the daily total (ml). MUST match the Android `KEY`.
-    static let key = "hydration"
+    static let key = HydrationRead.manualKey
 
     /// Settings opt-in key (default OFF). The dashboard card + detail are hidden while this is false.
     /// MUST match the Android `NoopPrefs.KEY_HYDRATION_TRACKING` so the toggle reads the same on both.
@@ -35,8 +42,13 @@ enum HydrationStore {
     /// sync so deleting/editing an entry re-derives and re-banks the total.
     static let entriesKeyPrefix = "noop.hydrationEntries."
 
-    /// AppStorage key for the user's custom container size (ml) (#798). Default `cupML` until set.
+    /// AppStorage key for the user's custom container size (ml) (#798). Default `localCupML` until set.
     static let customSizeKey = "noop.hydrationCustomSizeML"
+
+    /// The cup for the phone's region (`HydrationGoal.cupML(regionCode:)`): 250 ml where drinks are metric,
+    /// 8 fl oz in the US. The Cup button's amount and the custom size until the wearer sets one; a size the
+    /// wearer set is stored under `customSizeKey` and wins.
+    static var localCupML: Int { HydrationGoal.cupML(regionCode: Locale.current.region?.identifier) }
 
     /// metricSeries key for water IMPORTED from the platform health store — Apple Health on iOS,
     /// Health Connect on Android (#949). MUST match the Android `KEY_IMPORTED`.
@@ -51,7 +63,7 @@ enum HydrationStore {
     ///
     /// The user's own taps are never touched by a sync, and imported water is never editable here — it
     /// is owned by the app that logged it.
-    static let importedKey = "hydrationImported"
+    static let importedKey = HydrationRead.importedKey
 
     static func entriesKey(forDay dayKey: String) -> String { entriesKeyPrefix + dayKey }
 }
@@ -79,9 +91,12 @@ struct HydrationEntry: Identifiable, Equatable, Codable {
 enum HydrationEntries {
     /// Append a new entry. A non-positive amount is rejected (returns the list unchanged) so a stray 0/negative
     /// can never enter the list, matching `logHydration`'s no-op-on-non-positive contract.
-    static func adding(_ entries: [HydrationEntry], amountMl: Int, at date: Date = Date()) -> [HydrationEntry] {
-        guard amountMl > 0 else { return entries }
-        return entries + [HydrationEntry(amountMl: amountMl, loggedAt: date)]
+    /// `id` is the entry's own id when it has one (a drink from the watch carries its write id); an id
+    /// already in the list adds nothing, so one drink never shows as two rows.
+    static func adding(_ entries: [HydrationEntry], amountMl: Int, at date: Date = Date(),
+                       id: UUID = UUID()) -> [HydrationEntry] {
+        guard amountMl > 0, !entries.contains(where: { $0.id == id }) else { return entries }
+        return entries + [HydrationEntry(id: id, amountMl: amountMl, loggedAt: date)]
     }
 
     /// Remove the entry with `id` (a no-op if absent).
@@ -118,10 +133,9 @@ extension Repository {
 
     /// Only what the user logged by hand — the row `logHydration` accumulates into.
     ///
-    /// The write path MUST read this and not `hydrationTotal`: a quick-add stores `current + amount`, so
-    /// reading the combined figure would fold every imported millilitre into the manual row, and the next
-    /// sync would then add the imported water on top of the copy it had just made. One tap after an
-    /// import would silently double the day, and it would compound on every tap after that.
+    /// A read for display only. A failed read shows as 0 here, so no write may be derived from it: the
+    /// quick-add adds in the store (`storeHydration`), and adding the combined figure instead would fold
+    /// every imported millilitre into the manual row (#949).
     func hydrationManualTotal(day: String) async -> Double {
         await metricSeriesValue(key: HydrationStore.key, day: day)
     }
@@ -194,37 +208,67 @@ extension Repository {
         noteHydrationChanged()
     }
 
-    /// Log `amountMl` of fluid for `day` (defaults to today's local day). Reads the day's current total
-    /// and upserts total + amount, so repeated taps accumulate. A non-positive amount is a no-op. Returns
+    /// Log `amountMl` of fluid for `day` (defaults to the day `loggedAt` belongs to: its LOGICAL day, so a drink
+    /// at 01:30 counts to the evening before, the day Today and the hydration page still show; `HydrationRead.day`).
+    /// The store adds the amount to the day's manual total, so repeated taps accumulate. A non-positive amount is a no-op. Returns
     /// the new day total (ml). Additive by design — each tap is a quick-add, like the WHOOP buttons.
     /// Mirrors Android `HydrationStore.log`.
     @discardableResult
-    func logHydration(amountMl: Int, day: String? = nil) async -> Double {
-        let dayKey = day ?? Repository.localDayKey(Date())
-        guard amountMl > 0, let store = await storeHandle() else { return await hydrationTotal(day: dayKey) }
-        // MANUAL total, never the combined one (#949) — see `hydrationManualTotal`.
-        let current = await hydrationManualTotal(day: dayKey)
-        let next = current + Double(amountMl)
-        _ = try? await store.upsertMetricSeries(
-            [MetricPoint(day: dayKey, key: HydrationStore.key, value: next)],
-            deviceId: HydrationStore.sourceId)
+    func logHydration(amountMl: Int, day: String? = nil, at loggedAt: Date = Date()) async -> Double {
+        let dayKey = day ?? HydrationRead.day(of: loggedAt)
+        await storeHydration(amountMl: amountMl, day: dayKey, at: loggedAt)
+        // The combined figure (#949), read back from the store: every in-tree caller discards it and
+        // re-reads, but a caller that trusted it sees what is stored, imported water included.
+        return await hydrationTotal(day: dayKey)
+    }
+
+    /// The write behind `logHydration`. True only when the day's manual total reached the store; the
+    /// per-entry row is written only then, so a caller that retries a failed write (an entry from the
+    /// watch) does not leave a second row for one drink. A non-positive amount stores nothing.
+    ///
+    /// The store adds the amount in one statement (`addToMetricSeries`) instead of this method reading the
+    /// day and writing it back: the watch delivers each drink on its own task, and two of them used to read
+    /// the same old total across the awaits, so one drink was lost while both were acknowledged. Nothing is
+    /// read here any more, so a failed read can no longer stand in for an empty day either. The MANUAL row
+    /// only (#949), never the imported one; see `hydrationManualTotal`.
+    ///
+    /// `entryId` (a watch write's id) makes the write idempotent: the store records the id in the same
+    /// transaction as the add and adds nothing for an id it has seen, and the per-entry row takes that id.
+    /// A drink stored once and sent again, because the phone was killed before it acknowledged, still
+    /// counts once; the second delivery reports true, since the drink is in the store.
+    @discardableResult
+    func storeHydration(amountMl: Int, day dayKey: String, at loggedAt: Date, entryId: UUID? = nil) async -> Bool {
+        guard amountMl > 0, let store = await storeHandle() else { return false }
+        let added: Bool
+        do {
+            added = try await store.addToMetricSeries(Double(amountMl), day: dayKey, key: HydrationStore.key,
+                                                      deviceId: HydrationStore.sourceId,
+                                                      onceFor: entryId?.uuidString)
+        } catch {
+            return false
+        }
+        // Already counted. Its row is written right after the first delivery's add, so it is there unless the
+        // wearer deleted the drink since (or the phone died in the moment between the two). Not added again
+        // here: a row brought back without its water would return a deleted drink on the next edit's re-bank.
+        // Writing the row first would close that moment but open a worse one, an edit's re-bank counting the
+        // row while the add is still in flight, so the narrow kill window is the accepted trade.
+        guard added else { return true }
         // #798 - also record the per-entry row so the detail can show, edit and delete this exact drink.
-        let entries = HydrationEntries.adding(Self.hydrationEntries(day: dayKey), amountMl: amountMl)
+        let entries = HydrationEntries.adding(Self.hydrationEntries(day: dayKey), amountMl: amountMl, at: loggedAt,
+                                              id: entryId ?? UUID())
         Self.writeHydrationEntries(entries, day: dayKey)
         // #989: hydration writes never bump refreshSeq, so tell the Today card directly.
         noteHydrationChanged()
-        // `next` is the manual row; callers of this return value display it, so hand back the combined
-        // figure (#949). Every in-tree caller discards it and re-reads, but a caller that trusted it
-        // would otherwise show a total that drops the imported water.
-        return next + (await hydrationImportedTotal(day: dayKey))
+        return true
     }
 
     // MARK: - Per-entry edit/delete (#798)
 
     /// Today (or `day`)'s individual logged drinks, oldest first, as persisted in UserDefaults. Empty when
-    /// nothing has been logged that day. Local-only; never synced.
+    /// nothing has been logged that day. Today is the LOGICAL day, the one `logHydration` writes to. Local-only;
+    /// never synced.
     func hydrationEntries(day: String? = nil) -> [HydrationEntry] {
-        Self.hydrationEntries(day: day ?? Repository.localDayKey(Date()))
+        Self.hydrationEntries(day: day ?? Repository.logicalDayKey(Date()))
     }
 
     /// Delete one logged entry by id, then re-derive the day total from the surviving entries and re-bank it
@@ -232,7 +276,7 @@ extension Repository {
     /// new day total (ml).
     @discardableResult
     func deleteHydrationEntry(id: UUID, day: String? = nil) async -> Double {
-        let dayKey = day ?? Repository.localDayKey(Date())
+        let dayKey = day ?? Repository.logicalDayKey(Date())
         let next = HydrationEntries.removing(Self.hydrationEntries(day: dayKey), id: id)
         Self.writeHydrationEntries(next, day: dayKey)
         return await rebankHydrationTotal(entries: next, day: dayKey)
@@ -242,7 +286,7 @@ extension Repository {
     /// total. Returns the new day total (ml). Backs the "edit a logged drink / set a custom size" flow.
     @discardableResult
     func updateHydrationEntry(id: UUID, amountMl: Int, day: String? = nil) async -> Double {
-        let dayKey = day ?? Repository.localDayKey(Date())
+        let dayKey = day ?? Repository.logicalDayKey(Date())
         let next = HydrationEntries.updating(Self.hydrationEntries(day: dayKey), id: id, amountMl: amountMl)
         Self.writeHydrationEntries(next, day: dayKey)
         return await rebankHydrationTotal(entries: next, day: dayKey)
@@ -282,31 +326,12 @@ extension Repository {
         }
     }
 
-    /// The last `days` local-day totals up to and including today, OLDEST first, as (day, ml) pairs — one
-    /// entry per calendar day with 0 for days that have no log. Backs the 7-day mini bar history. `days`
+    /// The last `days` day totals up to and including today (the logical day), OLDEST first, as (day, ml) pairs —
+    /// one entry per day with 0 for days that have no log. Backs the 7-day mini bar history. `days`
     /// is clamped ≥ 1. Mirrors Android `HydrationStore.history` (a single ranged read projected onto the
     /// full day grid so empty days read as 0 rather than vanishing).
     func hydrationHistory(days: Int = 7, now: Date = Date()) async -> [(day: String, value: Double)] {
-        let n = max(1, days)
-        let from = now.addingTimeInterval(-Double(n - 1) * 86_400)
-        let fromKey = Repository.localDayKey(from)
-        let toKey = Repository.localDayKey(now)
-        var byDay: [String: Double] = [:]
-        if let store = await storeHandle() {
-            // Both rows, summed per day (#949) — the bars have to agree with the Today card and the
-            // ring, and those read the combined `hydrationTotal`. Reading only the manual key here is
-            // what would make an imported day render short.
-            for key in [HydrationStore.key, HydrationStore.importedKey] {
-                let pts = (try? await store.metricSeries(deviceId: HydrationStore.sourceId,
-                                                         key: key,
-                                                         from: fromKey, to: toKey)) ?? []
-                for p in pts { byDay[p.day, default: 0] += p.value }
-            }
-        }
-        return (0..<n).map { i in
-            let key = Repository.localDayKey(now.addingTimeInterval(-Double(n - 1 - i) * 86_400))
-            return (key, byDay[key] ?? 0)
-        }
+        await HydrationRead.history(store: await storeHandle(), days: days, now: now)
     }
 
     /// Today's hydration goal (ml) from the profile sex + today's Effort score. Pure math in

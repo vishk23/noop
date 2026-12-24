@@ -18,35 +18,26 @@ import Foundation
 
 public enum UniversalTrace {
 
-    /// The R-R transport line: what a device has banked versus what its unit policy can actually score.
+    /// The R-R transport line: when a WHOOP 5 banked its first beat at all, and its first beat on a
+    /// channel that labels its unit.
     ///
-    /// #2117: a WHOOP 5 window is pinned to one transport, and a window holding no beat on a scorable
-    /// channel reads back EMPTY rather than falling back. Everything derived from beats then goes blank
-    /// (HRV, respiratory rate) while heart-rate-derived values carry on, which is what a wearer reports
-    /// as "HRV stopped working". The analyzer cannot explain it: handed nothing, it honestly says
-    /// nInput=0 and has no way to know whether the strap banked nothing or banked beats the policy
-    /// refused.
+    /// #2117 context: upstream pinned a WHOOP 5 window to one labelled transport, so history banked before
+    /// labelling read back EMPTY and HRV / Charge went blank. This fork scores every beat, choosing per beat
+    /// by precedence (`RRTransportReconciler`), so the line asserts nothing about what can be scored. It
+    /// states the two facts a report needs to tell apart "the strap banked nothing" from "the history
+    /// predates labelling": the dates, and how many days of beats carry no unit label.
     ///
-    /// These two facts separate those cases, and the store already computes both. Rides every export for
-    /// the same reason the clock-drift line does: the wearer who needs it is the one who did not know to
-    /// turn a mode on. Returns nil for a device the policy does not apply to, so a WHOOP 4 export is
-    /// unchanged.
-    ///
-    /// Twin of Kotlin `ConnectionTrace.rrTransportLine`.
+    /// Returns nil for a device that is not a WHOOP 5, so a WHOOP 4 export is unchanged.
     public static func rrTransportLine(strictWhoop5: Bool,
                                        firstRecordedUnix: Int?,
-                                       firstScorableUnix: Int?) -> String? {
+                                       firstLabelledUnix: Int?) -> String? {
         guard strictWhoop5 else { return nil }
-        guard let firstRecordedUnix else { return "rrTransport recorded=none scorable=none" }
+        guard let firstRecordedUnix else { return "rrTransport recorded=none labelled=none" }
         let recorded = "recorded=\(ConnectionTrace.isoDate(firstRecordedUnix))"
-        guard let firstScorableUnix else {
-            // Beats on disk, none the policy will score: the whole history predates transport labelling
-            // or sits on an excluded channel. This is the state that blanks every night at once.
-            return "rrTransport \(recorded) scorable=none unscorableHistory=yes"
-        }
-        let gapDays = max(0, Int((Double(firstScorableUnix - firstRecordedUnix) / 86_400).rounded()))
-        return "rrTransport \(recorded) scorable=\(ConnectionTrace.isoDate(firstScorableUnix)) "
-            + "unscorableHistory=\(gapDays > 0 ? "yes" : "no") gapDays=\(gapDays)"
+        guard let firstLabelledUnix else { return "rrTransport \(recorded) labelled=none" }
+        let unlabelledDays = max(0, Int((Double(firstLabelledUnix - firstRecordedUnix) / 86_400).rounded()))
+        return "rrTransport \(recorded) labelled=\(ConnectionTrace.isoDate(firstLabelledUnix)) "
+            + "unlabelledDays=\(unlabelledDays)"
     }
 
     /// The universal strap-clock line: the strap's newest banked-record timestamp vs wall clock, with a

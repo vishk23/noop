@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -45,12 +46,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noop.BuildConfig
 import com.noop.analytics.Baselines
 import com.noop.analytics.BatteryEstimator
-import com.noop.analytics.HRVReadiness
-import com.noop.analytics.ReadinessTier
 import com.noop.ble.LiveState
 import com.noop.ble.PuffinExperiment
 import com.noop.ble.WhoopBleClient
 import com.noop.ble.WhoopModel
+import com.noop.core.CoreHrvWeek
 import com.noop.data.DailyMetric
 import com.noop.data.GravitySample
 import com.noop.data.HrSample
@@ -66,11 +66,19 @@ import com.noop.testcentre.TestDomain
 import com.noop.testcentre.TestMode
 import com.noop.testcentre.TestModeRegistry
 import com.noop.testcentre.TestReportFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+
+/**
+ * The cards of [TestCentreScreen] one at a time, for the Forge Test Centre page (`ForgeSettingsTestCentre.kt`), which
+ * opens each behind its own row. A null section is the whole classic screen.
+ */
+enum class TestCentreSection { Modes, Protocol, Diagnostics, Export, Experimental }
 
 /**
  * Settings -> Test Centre (spec section 7), the Android twin of TestCentreView. Four sections: domain
@@ -80,7 +88,7 @@ import kotlin.math.roundToInt
  * scheduled-export / experimental controls on the same bindings the Settings cards use. No em-dash.
  */
 @Composable
-fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = {}) {
+fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = {}, section: TestCentreSection? = null) {
     val context = LocalContext.current
     val testCentre = remember { TestCentre.from(context) }
     // CAPTURE-D: a UI scope to emit the data-volume line off the toggle-on path (a store read, so it can't
@@ -96,12 +104,16 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
     }
     // Match the Settings `showFiveMGControls` gate exactly: pref OR a live-detected 5/MG this session, so a
     // 5/MG connected before its pref is written still sees the experimental block. (SettingsScreen.kt:346.)
-    val is5MG = selectedModelName == WhoopModel.WHOOP5_MG.name || live.whoop5Detected
+    // With a Health Connect watch as the active device the strap probes (connection, battery, the raw-data collector,
+    // the 5/MG diagnostics) have nothing to talk to, so they stay out of the page, as on iOS.
+    val watch = vm.watchActive()
+    val is5MG = (selectedModelName == WhoopModel.WHOOP5_MG.name || live.whoop5Detected) && !watch
     val puffinExperiment = remember { PuffinExperiment.from(context) }
     var protocolProbes by remember { mutableStateOf(puffinExperiment.isEnabled) }
     var passiveRawCapture by remember { mutableStateOf(puffinExperiment.isCaptureEnabled) }
     var deepData by remember { mutableStateOf(puffinExperiment.isDeepDataEnabled) }
     var broadcastHr by remember { mutableStateOf(puffinExperiment.broadcastHr) }
+    var standardHrService by remember { mutableStateOf(puffinExperiment.standardHrService) }
     var explicitBond by remember { mutableStateOf(puffinExperiment.explicitBond) }
     var unbondedOffload by remember { mutableStateOf(puffinExperiment.unbondedOffload) }
     var clearStaleBond by remember { mutableStateOf(puffinExperiment.clearStaleBond) }
@@ -121,6 +133,8 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
     // A report awaiting the mandatory review-before-share gate (spec section 12). Non-null shows the
     // review dialog; confirming runs TestReportFlow.run.
     var pendingReport by remember { mutableStateOf<PendingReport?>(null) }
+    val reportScope = rememberCoroutineScope()
+    val reportBuilder = remember { LogBuilder(reportScope) }
 
     // #646/#651: TestReportFlow.run now awaits LogExport.exportBundle's off-main zip build instead of
     // blocking the caller, so a re-entrancy guard is needed on the dialog's Share button — without it a
@@ -132,8 +146,9 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
     // survives a navigation away. The mode flag stays on (the user's test is still active); the monitor
     // resumes next time this screen is shown. This keeps the perpetual-callback contract: a callback
     // exists only while the Test Centre is on screen with the Display mode on.
+    val showModes = section == null || section == TestCentreSection.Modes
     DisposableEffect(Unit) {
-        if (testCentre.active(TestDomain.DISPLAY)) {
+        if (showModes && testCentre.active(TestDomain.DISPLAY)) {
             // CAPTURE-D (#797): wire the data-volume provider so the monitor can emit ONE `dataVolume` line
             // read STRAIGHT from the store (not the reactive caches), against the registry's active strap id.
             DisplayPerformanceMonitor.dataVolumeProvider = { vm.repo.dataVolumeSnapshot(vm.activeStrapId) }
@@ -146,21 +161,24 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
     // CAPTURE-D: emit the data-volume line once when the Display mode is active on entry. Kept off the
     // (non-suspend) DisposableEffect: the read hits the store, so it runs from a coroutine.
     LaunchedEffect(Unit) {
-        if (testCentre.active(TestDomain.DISPLAY)) DisplayPerformanceMonitor.emitDataVolume()
+        if (showModes && testCentre.active(TestDomain.DISPLAY)) DisplayPerformanceMonitor.emitDataVolume()
     }
 
     ScreenScaffold(
         title = uiString(R.string.l10n_test_centre_screen_test_centre_37b36828),
-        subtitle = "Turn on a test for the thing that's wrong, wear the strap, then tap Report. Everything stays on this phone.",
+        subtitle = if (section == null) {
+            "Turn on a test for the thing that's wrong, wear the strap, then tap Share. Everything stays on this phone."
+        } else null,
     ) {
         // --- Section 1: Domain test modes ---
-        SettingsSectionTC(
+        if (showModes) SettingsSectionTC(
             icon = Icons.Filled.BugReport,
             title = uiString(R.string.l10n_test_centre_screen_test_modes_e21f1d3c),
             blurb = "Each test logs extra detail for one part of the app while you wear the strap, then bundles it for a bug report.",
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val modes = TestCentreLayout.visibleModes(is5MG)
+                    .filter { !watch || (it.domain != TestDomain.CONNECTION && it.domain != TestDomain.BATTERY) }
                 // Resolve each mode's active flag ONCE. `active()` is a pref read, and for UNIVERSAL it
                 // falls through to anyActive(), which sweeps every domain doing one each. The row below
                 // needs the same answer, so asking twice per recomposition would spend on this screen
@@ -216,22 +234,28 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
                             }
                         },
                         onReport = {
-                            // Launched (#1002): buildPending is now suspend (storage probe reads the store).
-                            scope.launch { pendingReport = buildPending(context, mode, vm.ble.exportLogText(), vm) }
+                            reportBuilder.buildReport(context, mode, { vm.ble.exportLogText() }) { pendingReport = it }
                         },
                     )
                 }
+                LogBuildStatus(reportBuilder)
             }
         }
 
         // --- Section 2: Diagnostic tools ---
-        DiagnosticToolsCard(vm)
+        if (section == null || section == TestCentreSection.Diagnostics) DiagnosticToolsCard(vm)
 
-        SettingsSectionTC(
+        if (section == null && !watch) SettingsSectionTC(
             icon = Icons.AutoMirrored.Filled.DirectionsWalk,
             title = stringResource(R.string.ground_truth_title),
             blurb = stringResource(R.string.ground_truth_test_centre_desc),
         ) {
+            // The 4.0's raw-data variant is decoded but has never been seen on real 4.0 hardware. The
+            // iOS card says the same since 2026-11-15; a tester's first capture is what confirms it.
+            if (!is5MG) {
+                Text(stringResource(R.string.ground_truth_40_unconfirmed),
+                     style = NoopType.caption, color = Palette.statusWarningForeground)
+            }
             NoopButton(
                 text = stringResource(R.string.ground_truth_open),
                 kind = NoopButtonKind.Secondary,
@@ -240,7 +264,7 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
             )
         }
 
-        if (is5MG) {
+        if (is5MG && (section == null || section == TestCentreSection.Protocol)) {
             SettingsSectionTC(
                 icon = Icons.Filled.Science,
                 title = stringResource(R.string.raw_diag_title),
@@ -264,6 +288,20 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
                             broadcastHr = it
                             puffinExperiment.broadcastHr = it
                             vm.ble.setBroadcastHr(it)
+                        },
+                    )
+                    DeveloperToggleRow(
+                        title = stringResource(R.string.raw_diag_hr_service),
+                        detail = "The strap's own switch for the channel a connected device reads (0x180D). " +
+                            "NOOP's live heart rate, its R-R intervals and its link watchdog all ride it, so " +
+                            "switching it off takes those away. It is here because the sharing switch above no " +
+                            "longer turns it off for you, and what this app can switch on it must be able to " +
+                            "switch back.",
+                        checked = standardHrService,
+                        onCheckedChange = {
+                            standardHrService = it
+                            puffinExperiment.standardHrService = it
+                            vm.ble.setStandardHrService(it)
                         },
                     )
                     DeveloperToggleRow(
@@ -450,16 +488,16 @@ fun TestCentreScreen(vm: AppViewModel, onOpenGroundTruthCollector: () -> Unit = 
         }
 
         // --- Section 3: Export and auto-export ---
-        ExportCard(
+        if (section == null || section == TestCentreSection.Export) ExportCard(
             vm = vm,
+            reportBuilder = reportBuilder,
             onReport = {
-                // Launched (#1002): buildPending is now suspend (storage probe reads the store).
-                scope.launch { pendingReport = buildPending(context, MASTER_REPORT_MODE, vm.ble.exportLogText(), vm) }
+                reportBuilder.buildReport(context, MASTER_REPORT_MODE, { vm.ble.exportLogText() }) { pendingReport = it }
             },
         )
 
         // --- Section 4: Experimental algorithms ---
-        ExperimentalAlgorithmsCard(vm)
+        if (section == null || section == TestCentreSection.Experimental) ExperimentalAlgorithmsCard(vm)
     }
 
     pendingReport?.let { p ->
@@ -522,7 +560,7 @@ private fun DeveloperToggleRow(
  *  hand TestReportFlow.run the same list it reviews. [modeInactive] (#1002): the selected profile's test
  *  mode is not on at report time, so the bundle carries no capture for the very thing being reported -
  *  the review dialog warns off it (the #812 capture_check only grades ACTIVE modes, so it can't). */
-private class PendingReport(
+internal class PendingReport(
     val profile: TestDomain,
     val title: String,
     val entries: List<Pair<String, ByteArray>>,
@@ -532,67 +570,12 @@ private class PendingReport(
 
 /** The "whole app" report profile for the section-3 manual Report button. MASTER is not a registry mode
  *  (it has no wear-and-capture flow), so the deep-link self-applies the test:all label via this. */
-private val MASTER_REPORT_MODE = TestMode(
+internal val MASTER_REPORT_MODE = TestMode(
     domain = TestDomain.MASTER, title = uiString(R.string.l10n_test_centre_screen_bug_report_5a7ee5ac), blurb = "", icon = "ic_bug",
     priority = com.noop.testcentre.TestPriority.HIGH, captures = emptyList(),
     questionnaire = emptyList(), liveReadout = emptyList(),
     capture = com.noop.testcentre.CaptureKind.Toggle, includesScreenshot = false, requires5MG = false,
 )
-
-/** Assemble the redacted, capped bundle for a profile and wrap it in the review gate. Suspend (#1002):
- *  the storage probe reads the store, so the callers launch it on the UI scope; the dialog presents off
- *  the same `pendingReport` state a beat after the tap. */
-private suspend fun buildPending(
-    context: android.content.Context,
-    mode: TestMode,
-    // Stays a STRING: TestBundleAssembler renders a report file, the one consumer that genuinely wants the
-    // joined text. Its two callers are user taps, not the 250 ms refresh.
-    logText: String,
-    vm: AppViewModel,
-): PendingReport {
-    // #1002 REAL storage probe, replacing the Phase-1 zeros in meta.json:
-    //  - db_bytes: the Room store's on-disk footprint (noop_whoop.db + its -wal/-shm sidecars);
-    //  - rows: per-table row counts via the store (WhoopRepository.storageRowCounts);
-    //  - raw_capture_bytes: the 5/MG frame-recorder JSONL on disk (both rotation generations).
-    // Everything read, never guessed; when nothing was readable the probe stays null and meta keeps the
-    // honest zeroed block. Mirrors the Swift TestCentreReport.storageProbe.
-    val dbPath = context.getDatabasePath(com.noop.data.WhoopDatabase.DB_NAME)
-    var dbBytes = 0L
-    for (suffix in listOf("", "-wal", "-shm")) {
-        val f = java.io.File(dbPath.path + suffix)
-        if (f.exists()) dbBytes += f.length()
-    }
-    val rows = vm.repo.storageRowCounts()
-    // #1911: bytes beside the counts, reusing the counts just read rather than a second COUNT(*) pass over
-    // thirteen tables - each is a full scan on the large stores this report is pulled from.
-    val rowBytes = com.noop.data.StorageFootprint(
-        com.noop.data.WhoopDatabase.get(context)).byteEstimates(rows)
-    var rawBytes = 0L
-    for (name in listOf(
-        com.noop.ble.WhoopBleClient.WHOOP5_CAPTURE_FILE,
-        com.noop.ble.WhoopBleClient.WHOOP5_CAPTURE_FILE + ".1",
-    )) {
-        val f = java.io.File(context.filesDir, name)
-        if (f.exists()) rawBytes += f.length()
-    }
-    val storage = if (dbBytes > 0L || rows.isNotEmpty() || rawBytes > 0L) {
-        com.noop.testcentre.TestBundleMeta.Storage(
-            dbBytes = dbBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            rows = rows,
-            rawCaptureBytes = rawBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-            rowBytes = rowBytes,
-        )
-    } else {
-        null
-    }
-    // #1002: the connected model - the scan/connect path persists the DETECTED family to this pref, so
-    // it reflects the strap that actually linked; the display name matches the Swift wire value.
-    val strapModel = NoopPrefs.of(context).getString("noop.selectedWhoopModel", null)
-        ?.let { name -> runCatching { WhoopModel.valueOf(name).displayName }.getOrNull() }
-    val entries = TestBundleAssembler.assemble(context, mode.domain, logText, storage, strapModel)
-    val modeInactive = mode.domain != TestDomain.MASTER && !TestCentre.from(context).active(mode.domain)
-    return PendingReport(mode.domain, mode.title, entries, ReportReviewGate(entries), modeInactive)
-}
 
 @Composable
 private fun TestModeRow(
@@ -636,9 +619,16 @@ private fun TestModeRow(
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(mode.title, style = NoopType.body, color = Palette.textPrimary)
+                Text(TestCentreText.titles[mode.domain]?.let { uiString(it) } ?: mode.title, style = NoopType.body, color = Palette.textPrimary)
                 Text(
-                    TestCentreLayout.statusText(mode, on, elapsed, capturedUnits),
+                    TestCentreLayout.statusText(mode, on, elapsed, capturedUnits).let { text ->
+                        val words = TestCentreText.status(text)
+                        when {
+                            words == null -> text
+                            words.second == null -> uiString(words.first)
+                            else -> uiString(words.first, words.second!!, words.third!!)
+                        }
+                    },
                     style = NoopType.footnote,
                     color = Palette.textSecondary,
                 )
@@ -649,7 +639,7 @@ private fun TestModeRow(
                 colors = settingsSwitchColors(),
             )
         }
-        Text(mode.blurb, style = NoopType.footnote, color = Palette.textTertiary)
+        Text(TestCentreText.blurbs[mode.domain]?.let { uiString(it) } ?: mode.blurb, style = NoopType.footnote, color = Palette.textTertiary)
         if (on) {
             TestCentreLiveReadoutPanel(
                 mode = mode,
@@ -757,9 +747,9 @@ private fun TestCentreLiveReadoutPanel(
     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 2.dp)) {
         rows.forEach { row ->
             Row(Modifier.fillMaxWidth()) {
-                Text(row.label, style = NoopType.footnote, color = Palette.textTertiary)
+                Text(TestCentreText.labels[row.id]?.let { uiString(it) } ?: row.label, style = NoopType.footnote, color = Palette.textTertiary)
                 Spacer(Modifier.weight(1f))
-                Text(row.value, style = NoopType.mono, color = Palette.textSecondary)
+                Text(TestCentreText.placeholders[row.value]?.let { uiString(it) } ?: row.value, style = NoopType.mono, color = Palette.textSecondary)
             }
         }
     }
@@ -809,6 +799,8 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showRecalibrate by remember { mutableStateOf(false) }
+    var skinBackfillStatus by remember { mutableStateOf<String?>(null) }
+    var skinBackfillRunning by remember { mutableStateOf(false) }
     // "Debug logging" moved here from Settings: dev-only, mirrors the strap log to logcat over adb.
     var debugLogging by remember { mutableStateOf(NoopPrefs.debugLogging(context)) }
     // #polar-debug: the model NOOP auto-detects for a PAIRED Polar strap, from its stored advertised name
@@ -827,11 +819,6 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
     }
     var detailedCapture by remember { mutableStateOf(NoopPrefs.detailedCapture(context)) }
     var captureShareBusy by remember { mutableStateOf(false) }
-    // #646/#651: LogExport.shareStrapLog's file write now runs on Dispatchers.IO instead of blocking the
-    // caller, so nothing else stops a second tap mid-share. Same disable-while-busy + spinner shape as
-    // Settings' backupBusy pattern — this screen has its own local flag, this button being a separate
-    // instance from the Settings "Share strap log" button.
-    var strapLogBusy by remember { mutableStateOf(false) }
     SettingsSectionTC(
         icon = Icons.Filled.Info,
         title = uiString(R.string.l10n_test_centre_screen_diagnostic_tools_04ba4d3f),
@@ -844,22 +831,10 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
                 leadingIcon = Icons.Filled.Upload,
                 kind = NoopButtonKind.Secondary,
                 fullWidth = true,
-                enabled = !strapLogBusy,
-                onClick = {
-                    strapLogBusy = true
-                    scope.launch {
-                        // try/finally: the flag must clear on any exit, not just the happy path (#961 follow-up).
-                        try {
-                            LogExport.shareStrapLog(context, vm.ble.exportLogText())
-                        } finally {
-                            strapLogBusy = false
-                        }
-                    }
-                },
+                enabled = !vm.strapLog.isBuilding,
+                onClick = { vm.shareStrapLog(context) },
             )
-            if (strapLogBusy) {
-                NoopBusyRow()
-            }
+            LogBuildStatus(vm.strapLog)
             // Recalibrate Charge baseline, the same Baselines.recalibrateRecoveryBaselines call.
             NoopButton(
                 text = uiString(R.string.l10n_test_centre_screen_recalibrate_charge_baseline_52a05a26),
@@ -868,6 +843,34 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
                 fullWidth = true,
                 onClick = { showRecalibrate = true },
             )
+            // #1853, parity plan 1.2: the skin-temp absolute backfill Apple's Test Centre runs, on the shared core's
+            // walker. Fill-only: it can only fill a NULL, never overwrite a measured value or touch the deviation.
+            if (com.noop.core.SwiftCore.available) {
+                NoopButton(
+                    text = stringResource(R.string.forge_tc_skin_backfill),
+                    leadingIcon = Icons.Filled.Thermostat,
+                    kind = NoopButtonKind.Secondary,
+                    fullWidth = true,
+                    enabled = !skinBackfillRunning,
+                    onClick = {
+                        skinBackfillRunning = true
+                        skinBackfillStatus = context.getString(R.string.forge_tc_skin_backfilling)
+                        scope.launch {
+                            val line = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.noop.core.CoreRead.open(context)
+                                com.noop.core.SwiftCore.call("diagnostics.skinTempBackfill", "{}")
+                                    ?.let { runCatching { org.json.JSONObject(it).getString("line") }.getOrNull() }
+                            }
+                            if (line != null) vm.ble.externalLog(line)
+                            skinBackfillStatus = line
+                            skinBackfillRunning = false
+                        }
+                    },
+                )
+                Text(stringResource(R.string.forge_tc_skin_backfill_detail), style = NoopType.caption,
+                     color = Palette.textTertiary)
+                skinBackfillStatus?.let { Text(it, style = NoopType.caption, color = Palette.textSecondary) }
+            }
             // Debug logging (moved here from Settings): mirror the strap log to logcat for adb
             // development. Dev-only, off by default; the in-app log and "Share strap log" above work either way.
             Row(
@@ -894,7 +897,7 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
             // each connect. Off by default. Diagnostic-only — nothing gates behaviour on it.
             polarIdentity?.let { identity ->
                 ToggleRowTC(
-                    title = "Polar debug logging",
+                    title = uiString(R.string.cx_polar_debug_logging),
                     description = "$identity.\nLogs this identification to the strap log on each connect, " +
                         "so a Polar bug report shows the model NOOP resolved your strap to.",
                     checked = polarDebugLogging,
@@ -904,7 +907,7 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
             // #1284 residual 3: experimental Oura 0x49-onset keying, only when an Oura ring is paired.
             if (ouraPaired) {
                 ToggleRowTC(
-                    title = "Oura onset keying (experimental)",
+                    title = uiString(R.string.cx_oura_onset_keying_experimental),
                     description = "Keys each Oura sleep night on its stable 0x49 onset and suppresses " +
                         "duplicate re-serves at the source, instead of the shipped end-anchored persist " +
                         "(#1284). Off by default — a hardware-validation toggle. Watch the strap log for " +
@@ -993,7 +996,7 @@ private fun DiagnosticToolsCard(vm: AppViewModel) {
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
-private fun ExportCard(vm: AppViewModel, onReport: () -> Unit) {
+private fun ExportCard(vm: AppViewModel, reportBuilder: LogBuilder, onReport: () -> Unit) {
     val context = LocalContext.current
     val settings = remember { DebugExportSettings.from(context) }
     var enabled by remember { mutableStateOf(settings.enabled) }
@@ -1014,8 +1017,10 @@ private fun ExportCard(vm: AppViewModel, onReport: () -> Unit) {
                 leadingIcon = Icons.Filled.BugReport,
                 kind = NoopButtonKind.Primary,
                 fullWidth = true,
+                enabled = !reportBuilder.isBuilding,
                 onClick = onReport,
             )
+            LogBuildStatus(reportBuilder)
             // Daily auto-export, the same DebugExportSettings writes the Settings card uses.
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -1149,7 +1154,7 @@ private fun ExperimentalAlgorithmsCard(vm: AppViewModel) {
     var ppgHrSubLag by remember { mutableStateOf(puffin.ppgHrSubLagInterp) }
     var hrvReadiness by remember { mutableStateOf(puffin.hrvReadiness) }
     // The SAME nightly HRV series the recovery UI reads (repo-merged DailyMetric.avgHrv, oldest-first), fed
-    // into the pure HRVReadiness engine ONLY to render the toggle's own reading inline below — the default
+    // into the core's weekly reading ONLY to render the toggle's own reading inline below — the default
     // Charge ring / analyzeDay path is never touched, and this feeds no downstream gate.
     val recentDays by vm.recentDays.collectAsStateWithLifecycle()
     SettingsSectionTC(
@@ -1184,43 +1189,26 @@ private fun ExperimentalAlgorithmsCard(vm: AppViewModel) {
 }
 
 /**
- * Inline, opt-in HRV-readiness readout. Renders directly under the "HRV readiness (Plews/Altini)" toggle when
- * the flag is on, so the toggle's own effect is visible in place. Reads the SAME repo-merged nightly
- * [DailyMetric.avgHrv] series (oldest-first) the recovery UI has and runs it through the pure [HRVReadiness]
- * engine — it never touches the default Charge ring or analyzeDay. Below [HRVReadiness.MIN_NIGHTS] valid
- * nights it shows the honest calibrating count instead of a fabricated tier. Twin of the Swift
- * `hrvReadinessReadout`.
+ * The reading under the "HRV readiness (Plews/Altini)" toggle: the one the HRV page states ([CoreHrvWeek]), with the
+ * engine's extra note on a falling spread. It never touches the Charge ring. Twin of the Swift `hrvReadinessReadout`.
  */
 @Composable
 private fun HrvReadinessReadoutTC(days: List<DailyMetric>) {
-    // Memoize the pure evaluate + valid-night count against the day-list identity so it only recomputes when
-    // the series actually changes (not on every recomposition).
-    val (result, validCount) = remember(days) {
-        val cfg = Baselines.hrvCfg
-        val series = days.map { it.avgHrv }
-        val valid = series.count { v -> v != null && v >= cfg.minVal && v <= cfg.maxVal }
-        HRVReadiness.evaluate(series) to valid
+    val reading by produceState<CoreHrvWeek.Reading?>(null, days) {
+        value = withContext(Dispatchers.Default) {
+            CoreHrvWeek.read(days.mapNotNull { d -> d.avgHrv?.let { d.day to it } }, logicalDayNow().toString())
+        }
     }
+    val r = reading ?: return
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (result != null) {
-            val (word, color) = when (result.tier) {
-                ReadinessTier.PRIMED -> "primed" to Palette.statusPositive
-                ReadinessTier.NORMAL -> "normal" to Palette.textPrimary
-                ReadinessTier.SUPPRESSED -> "suppressed" to Palette.statusWarning
-            }
-            Text(uiString(R.string.l10n_test_centre_screen_hrv_readiness_experimental_word_a471930e, word), style = NoopType.subhead, color = color)
-            val base = result.baseline7Ms.roundToInt()
-            val lo = result.normalLowMs.roundToInt()
-            val hi = result.normalHighMs.roundToInt()
-            val watch = if (result.overreachingWatch) ", overreaching watch" else ""
+        Text(r.line, style = NoopType.subhead, color = Palette.textPrimary)
+        val week = r.weekMs
+        val low = r.lowMs
+        val high = r.highMs
+        if (week != null && low != null && high != null) {
+            val watch = if (r.overreachingWatch) ", overreaching watch" else ""
             Text(
-                uiString(R.string.l10n_test_centre_screen_7_night_baseline_base_ms_normal_43d9cfa6, base, lo, hi, watch),
-                style = NoopType.footnote, color = Palette.textTertiary,
-            )
-        } else {
-            Text(uiString(R.string.l10n_test_centre_screen_hrv_readiness_experimental_924f61bc), style = NoopType.subhead, color = Palette.textTertiary)
-            Text(
-                uiString(R.string.l10n_test_centre_screen_calibrating_validcount_hrvreadiness_min_nights_nights_c5b21706, validCount, HRVReadiness.MIN_NIGHTS),
+                uiString(R.string.l10n_test_centre_screen_7_night_baseline_base_ms_normal_43d9cfa6, week.roundToInt(), low.roundToInt(), high.roundToInt(), watch),
                 style = NoopType.footnote, color = Palette.textTertiary,
             )
         }
@@ -1272,7 +1260,7 @@ private fun ReportReviewDialog(
                     // ships a report a maintainer can't act on. Twin of the Swift review-sheet warning.
                     Text(
                         uiString(R.string.l10n_test_centre_screen_heads_up_this_test_mode_is_8b82ed69),
-                        style = NoopType.footnote, color = Palette.statusWarning,
+                        style = NoopType.footnote, color = Palette.statusWarningForeground,
                         modifier = Modifier.padding(bottom = 8.dp),
                     )
                 }

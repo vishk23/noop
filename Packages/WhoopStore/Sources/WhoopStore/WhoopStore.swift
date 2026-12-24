@@ -8,7 +8,7 @@ public enum WhoopStoreInfo {
     /// The store schema-version marker, bumped per migration. Surfaced in the backup manifest (#1410) so an
     /// export records the platform's schema version (a platform-scoped indicator — Android reports its Room
     /// version independently; the two numbering schemes are not expected to match).
-    public static let schemaVersion = 18
+    public static let schemaVersion = 26
 }
 
 /// Who is responsible for checkpointing the WAL back into the main database file.
@@ -107,8 +107,42 @@ private actor StoreOpenGate {
         // store never bootstraps. Quarantine such a file BEFORE opening so we start fresh instead of
         // looping forever. (A normal GRDB backup carries grdb_migrations and is left untouched.)
         WhoopStore.quarantineIncompatibleDatabase(at: path)
+        // Whatever happens below, the open is over: a screen waiting on the migration may stop waiting.
+        defer { StoreMigrationStatus.settle() }
         let pool = try DatabasePool(path: path, configuration: config)
-        try WhoopStore.makeMigrator().migrate(pool)
+        try UpstreamMigrationBridge.adopt(pool)
+        let migrator = WhoopStore.makeMigrator()
+        let migrating = try pool.read { db in try !migrator.hasCompletedMigrations(db) }
+        // Fork (vishk23, liters): under `WalCheckpointing.external` every connection runs with
+        // `wal_autocheckpoint = 0`, so a migration that rewrites tables (the WITHOUT ROWID compaction rewrites
+        // most of the store) would pile its whole output into the WAL: 1.36 GB peak measured on a copy of a real
+        // 2.5 GB phone store, against 1 table's worth under `.automatic`. Such a run restarts the WAL anyway
+        // (the truncate below), so the replicator must snapshot afterwards whatever happens here; letting the
+        // writer auto-checkpoint for the duration costs nothing extra and keeps a nearly full phone from
+        // running out of space mid-migration. The writer's own setting is restored before the store is used.
+        let writerAutocheckpoint = try pool.writeWithoutTransaction { db in
+            try Int.fetchOne(db, sql: "PRAGMA wal_autocheckpoint") ?? 1000
+        }
+        let liftsAutocheckpoint = writerAutocheckpoint == 0
+        if liftsAutocheckpoint {
+            try pool.writeWithoutTransaction { db in try db.execute(sql: "PRAGMA wal_autocheckpoint = 1000") }
+        }
+        defer {
+            if liftsAutocheckpoint {
+                try? pool.writeWithoutTransaction { db in try db.execute(sql: "PRAGMA wal_autocheckpoint = 0") }
+            }
+        }
+        // Step by step, so the screen can show how far a long run has come (`StoreMigrationStatus`).
+        if migrating { try StoreMigrationStatus.migrate(migrator, pool) }
+        // A raw stream the v100 to v103 migrations had no room to convert is converted once the volume has
+        // room. Best effort: the old layout keeps working, so a failure here must not fail the open.
+        let converted = (try? CompactSampleLayout.compactRemaining(pool)) ?? []
+        // A migration, above all a table copy, leaves a WAL about the size of what it wrote (536 MB for
+        // stepSample on a real store), and nothing else truncates it until the next backup. Hand that space
+        // back now; an ordinary open migrated nothing and skips this. Best effort, like the line above.
+        if migrating || !converted.isEmpty {
+            try? pool.writeWithoutTransaction { db in try db.checkpoint(.truncate) }
+        }
         return pool
     }
 }
@@ -145,6 +179,17 @@ public actor WhoopStore {
     var stepDataRevision = StepDataRevisionIndex()
     let revisionInstanceToken = UUID().uuidString
     let dbWriter: any DatabaseWriter
+    /// Counts committed writes per kind of data (`DataRevisions`).
+    let revisionObserver = DataRevisionObserver()
+
+    /// The change counters per kind of data since this store was opened. Read without the actor: a screen asks
+    /// for it on every render of a key.
+    public nonisolated var dataRevisions: DataRevisions { revisionObserver.revisions }
+
+    /// Hands the counters to `handler` after every commit that moved one, on the writer's queue.
+    public nonisolated func onDataRevisionsChange(_ handler: @escaping @Sendable (DataRevisions) -> Void) {
+        revisionObserver.onChange(handler)
+    }
 
     /// Read-only handle to the underlying GRDB writer for the synchronous `DeviceRegistryStore`.
     /// `nonisolated` because a GRDB `DatabaseWriter` (here a `DatabasePool`) is `Sendable` and
@@ -170,7 +215,9 @@ public actor WhoopStore {
         self.dbWriter = dbWriter
         self.walCheckpointing = walCheckpointing
         self.walBackstop = walBackstop
+        try UpstreamMigrationBridge.adopt(dbWriter)
         try WhoopStore.makeMigrator().migrate(dbWriter)
+        dbWriter.add(transactionObserver: revisionObserver, extent: .databaseLifetime)
     }
 
     /// Store an already-open, already-migrated writer WITHOUT re-running the migrator: the
@@ -183,6 +230,17 @@ public actor WhoopStore {
         self.dbWriter = dbWriter
         self.walCheckpointing = walCheckpointing
         self.walBackstop = walBackstop
+        dbWriter.add(transactionObserver: revisionObserver, extent: .databaseLifetime)
+    }
+
+    /// Open an existing, compatible store for offline inspection. Does not adopt, migrate,
+    /// checkpoint, or tune the database. SQLite rejects writes, even through `registryWriter`.
+    /// Keep a copied database's WAL/SHM siblings alongside it; immutable mode would hide WAL data.
+    /// Unlike the normal initializer, a missing file fails instead of creating an empty store.
+    public static func readOnly(path: String) throws -> WhoopStore {
+        var configuration = Configuration()
+        configuration.readonly = true
+        return WhoopStore(preMigrated: try DatabaseQueue(path: path, configuration: configuration))
     }
 
     /// Open (creating if needed) a database at `path` and run migrations.
@@ -228,8 +286,13 @@ public actor WhoopStore {
             if case .external = walCheckpointing {
                 try db.execute(sql: "PRAGMA wal_autocheckpoint = 0")
             }
+            try ReusedPages.clear(db)
         }
         config.busyMode = .timeout(5)
+        // Five simultaneous SQLite scans were faster on small stores, but on a multi-GB phone database
+        // they saturated CPU and storage while SwiftUI missed frames. Two readers retain WAL overlap and
+        // leave capacity for the UI instead of letting background presentation work flood the device.
+        config.maximumReaderCount = 2
         let pool = try await StoreOpenGate.shared.openAndMigrate(path: path, configuration: config)
 
         // Only `.external` needs a backstop: under `.automatic` SQLite's own autocheckpoint already
@@ -244,6 +307,10 @@ public actor WhoopStore {
         // successful retry is not reported as late. See `StoreReplication.configuredAfterFirstOpen`.
         StoreReplication.noteStoreOpened()
         self.init(preMigrated: pool, walCheckpointing: walCheckpointing, walBackstop: monitor)
+        // A store written by a sibling app of NOOP keeps part of the wearer's data in tables of its own; copy it
+        // once. A failure leaves those tables as they are and the next open tries again, so it never keeps the
+        // store shut.
+        _ = try? await adoptSiblingStoreDataIfNeeded()
     }
 
     /// Move aside a database file that has our data tables but no GRDB migration bookkeeping — the
@@ -301,6 +368,30 @@ public actor WhoopStore {
     @inline(__always)
     func syncWrite<T>(_ block: (Database) throws -> T) throws -> T {
         try dbWriter.write(block)
+    }
+
+    /// The READ counterpart that does NOT hold the actor. Use this for every read; `syncRead` remains for
+    /// the few reads still nested inside a write.
+    ///
+    /// WHY: `syncRead` blocks the actor's serial executor for the whole query, so — despite the
+    /// `DatabasePool` — no two reads in this app ever overlap, and a read also waits behind every other
+    /// read. That is not a theoretical cost. Measured on a 1.7 GB store: the six `workouts()` reads behind
+    /// one `workoutRows()` call took **0.15 s** when they ran first and **35.6 s** when three callers
+    /// competed — identical queries, 237× apart, all of it queueing. Eight HR-window queries took 79 s.
+    ///
+    /// `nonisolated` + GRDB's async `read` fixes both halves: the call never touches the actor's executor,
+    /// and GRDB serves it from its own reader pool as a WAL snapshot, so reads genuinely run in parallel
+    /// with each other and with the writer. Nothing here mutates actor state — `dbWriter` is a `let` and
+    /// GRDB's `DatabaseWriter` is Sendable and manages its own concurrency (the same reasoning that already
+    /// justifies the `registryWriter` accessor above).
+    ///
+    /// Ordering: actor isolation used to impose an incidental order between a write and a following read.
+    /// Within one task `await` still guarantees it; across tasks there was never a guarantee. Reads see
+    /// committed data only, never a partial write.
+    ///
+    @inline(__always)
+    nonisolated func asyncRead<T: Sendable>(_ block: @escaping @Sendable (Database) throws -> T) async throws -> T {
+        try await dbWriter.read(block)
     }
 
     // MARK: - Maintenance
@@ -410,6 +501,11 @@ public actor WhoopStore {
     /// thread. Builds the synchronous registry wrapper over the same GRDB writer the store owns.
     private func deleteAllDataImpl(deviceId: String) throws {
         try DeviceRegistryStore(dbQueue: dbWriter).deleteAllData(deviceId: deviceId)
+    }
+
+    /// Moves one device's recordings and computed rows onto another id; see `DeviceRegistryStore.reKeyDeviceData`.
+    public func reKeyDeviceData(from: String, to: String) async throws {
+        try DeviceRegistryStore(dbQueue: dbWriter).reKeyDeviceData(from: from, to: to)
     }
 
     /// Total on-disk size of the database — the main file plus its `-wal`/`-shm` siblings — in bytes.

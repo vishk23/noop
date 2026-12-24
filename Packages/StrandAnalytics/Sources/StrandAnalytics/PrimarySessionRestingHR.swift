@@ -10,14 +10,12 @@ import Foundation
 /// references, a pre-declared dev/holdout split, no fitted offset) found the primary-session sample mean
 /// tracked both references far better: rounded MAE vs the official target 6.0→2.0 (dev) / 7.5→0.8 (holdout).
 ///
-/// ## Shadow metric after #2522
-/// #2358 temporarily wired this mean into the daily headline while selecting the primary session to
-/// avoid the nap problem. #2522 keeps that session selection but takes its existing five-minute floor.
-/// This mean remains in `rhr_primary_session` for comparison and does not feed scoring.
-///
-/// What that means for the evidence below: the MAE figures are from ONE participant over five nights against
-/// a pre-declared split, which is the holdout the issue says is not yet large enough. #2284 proposes
-/// changing a session's `restingHR` definition separately; this shadow comparison does not enact it.
+/// ## Shadow metric in this fork, not the shipped resting HR
+/// Upstream wired this mean as the daily resting HR in #2358. This fork does not: `AnalyticsEngine` takes the
+/// PRIMARY session (the nap fix from #2358) but keeps its lowest 5-minute bin as the definition, and this mean
+/// is recorded beside it as the `rhr_primary_session` shadow metric only (docs/fork/decisions.md, 2026-09-28;
+/// ryanbr/noop#2522). The evidence below is one participant over five nights against WHOOP's own figure,
+/// which is thinner than a change to every score that reads resting HR.
 ///
 /// ## Definition (documented per the issue)
 /// - **Primary session**: the LONGEST session by duration; ties resolve to the FIRST (stable). A shorter nap

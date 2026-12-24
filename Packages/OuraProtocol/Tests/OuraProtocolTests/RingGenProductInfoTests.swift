@@ -26,20 +26,26 @@ final class RingGenProductInfoTests: XCTestCase {
         XCTAssertNil(OuraRingGen.recognise(advertisedName: nil))
     }
 
-    // MARK: from(hardwareId:) — authoritative, "_NN" suffix
+    // MARK: from(hardwareId:) — authoritative, family prefix
 
     func testFromHardwareIdKnownGen3() {
         XCTAssertEqual(OuraRingGen.from(hardwareId: "BLB_03"), .gen3)   // validated on-device
     }
 
-    func testFromHardwareIdSuffixMapping() {
-        XCTAssertEqual(OuraRingGen.from(hardwareId: "BLB_04"), .gen4)
-        XCTAssertEqual(OuraRingGen.from(hardwareId: "BLB_05"), .gen5)
+    /// The prefix names the family; the "_NN" is a board revision. A Ring 4 reports "ORE_06" (captured,
+    /// open_oura), which the old suffix reading left without a generation.
+    func testFromHardwareIdFamilyPrefix() {
+        XCTAssertEqual(OuraRingGen.from(hardwareId: "ORE_06"), .gen4)
+        XCTAssertEqual(OuraRingGen.from(hardwareId: "KTH_01"), .gen4)
+        XCTAssertEqual(OuraRingGen.from(hardwareId: "JAD_01"), .gen4)
+        XCTAssertEqual(OuraRingGen.from(hardwareId: "COR_01"), .gen5)
+        XCTAssertEqual(OuraRingGen.from(hardwareId: "BLB_04"), .gen3)   // a Gen 3 board revision, not a Ring 4
     }
 
     func testFromHardwareIdUnrecognisedYieldsNil() {
-        XCTAssertNil(OuraRingGen.from(hardwareId: "2H3B2405003655"))   // a serial, no "_NN" gen marker
-        XCTAssertNil(OuraRingGen.from(hardwareId: "BLB_09"))           // unknown generation, never a guess
+        XCTAssertNil(OuraRingGen.from(hardwareId: "2H3B2405003655"))   // a serial, no family prefix
+        XCTAssertNil(OuraRingGen.from(hardwareId: "GPS_02"))           // Gen 2, not driven by NOOP
+        XCTAssertNil(OuraRingGen.from(hardwareId: "AMR_01"))           // prototype family
         XCTAssertNil(OuraRingGen.from(hardwareId: "BLB_"))
         XCTAssertNil(OuraRingGen.from(hardwareId: ""))
     }

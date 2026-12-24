@@ -6,11 +6,29 @@ import SwiftUI
 // the uniform, instrument-grade look from the reference. Do not invent ad-hoc cards.
 
 public enum NoopMetrics {
-    public static let cardRadius: CGFloat = NoopVisualStyle.cardRadius
-    public static let cardPadding: CGFloat = NoopVisualStyle.cardPadding
-    public static let gap: CGFloat = NoopVisualStyle.itemGap
-    public static let sectionGap: CGFloat = NoopVisualStyle.sectionGap
-    public static let screenPadding: CGFloat = NoopVisualStyle.pagePadding
+    public static let cardRadius: CGFloat = 22   // Apple x WHOOP rounded cards — matches the liquid home card (LiquidTodayView.card)   // Apple x WHOOP: rounded cards
+    /// Compact continuous radius for grouped lists and settings sections.
+    public static let groupedRadius: CGFloat = 17
+    /// Generous radius reserved for a screen's primary hero surface.
+    public static let heroRadius: CGFloat = 30
+    public static let cardPadding: CGFloat = 16  // Apple x WHOOP: roomier card interior
+    public static let gap: CGFloat = 12          // gap between cards
+    /// Breathing room between sections: 24 in the new design (its 4/8 grid), 22 in the classic one.
+    public static var sectionGap: CGFloat { NoopVisualStyle.skin == .forge ? 24 : 22 }
+    /// The room the new design's Today keeps between the rings and whatever follows them, more than an
+    /// ordinary section break so the hero card reads as the page's head rather than as the first of a
+    /// list. iOS splits it (under the chamber, then over the tiles); Android applies it in one place.
+    /// Declared here because this package is where a measure both platforms keep has to live: Android's
+    /// copy is generated from it (`Tools/design_tokens.py`).
+    public static let heroGap: CGFloat = 52
+    /// The part of [heroGap] that sits directly under the hero card on iOS; the rest is the tile area's
+    /// own top padding, so a card that brings its own room (the day's hint) lands inside the gap.
+    public static let heroGapUnderCard: CGFloat = 32
+    public static let screenPadding: CGFloat = 16
+    /// Today's side margin and the room between its tiles (owner 2026-12-09): wider than an ordinary page, so the
+    /// tiles sit smaller on the picture behind them and the page reads calm rather than packed.
+    public static let todayMargin: CGFloat = 22
+    public static let todayTileGap: CGFloat = 16
     public static let tileHeight: CGFloat = 96   // Design Reset: tighter metric tile
     // Key Metrics grid: one fixed height every tile snaps to, so a sparkline-and-caption tile and a
     // plain value tile read the same. maxHeight: .infinity can't equalise them inside a LazyVGrid (the
@@ -67,7 +85,7 @@ public enum NoopMetrics {
 
     // MARK: Named layout constants — the canonical margins/heights screens compose with.
     /// Horizontal page margin (the gutter on the left/right edge of a screen). Use via `.screenPadding()`.
-    public static let screenHPadding: CGFloat = NoopVisualStyle.pagePadding
+    public static let screenHPadding: CGFloat = 16
     /// Vertical gap between top-level page sections.
     public static let sectionSpacing: CGFloat = NoopVisualStyle.sectionGap
     /// Interior padding inside a card's content (matches `cardPadding`).
@@ -94,6 +112,23 @@ public enum NoopMetrics {
     /// Minimum desktop size for a navigation-based customization sheet.
     public static let editorSheetMinWidth: CGFloat = 440
     public static let editorSheetMinHeight: CGFloat = 600
+
+    // MARK: Body-clock dial
+    // One fixed-geometry diagram token set. Keeping these in StrandDesign makes the collision bounds,
+    // drawing code and typography a single design-system decision rather than screen-local literals.
+    public static let bodyClockDialHeight: CGFloat = 200
+    public static let bodyClockDialRimInset: CGFloat = 10
+    public static let bodyClockDialTunedRim: CGFloat = 90
+    public static let bodyClockDialLabelOffset: CGFloat = 15
+    public static let bodyClockDialReferenceOffset: CGFloat = 31
+    public static let bodyClockDialNightOffset: CGFloat = 45
+    public static let bodyClockDialGlyphOffset: CGFloat = 58
+    public static let bodyClockDialMidnightTick: CGFloat = 6
+    public static let bodyClockDialRegularTick: CGFloat = 4
+    public static let bodyClockDialReferenceWidth: CGFloat = 7
+    public static let bodyClockDialNightWidth: CGFloat = 9
+    public static let bodyClockDialGlyphSize: CGFloat = 12
+    public static let bodyClockDialReferenceDash: [CGFloat] = [10, 8]
 }
 
 // MARK: - Screen padding
@@ -132,12 +167,20 @@ public extension View {
 public struct NoopCard<Content: View>: View {
     private let padding: CGFloat
     private let tint: Color?
+    private let cornerRadius: CGFloat
+    private let kind: NoopCardKind?
     @ViewBuilder private let content: () -> Content
     #if os(macOS)
     @State private var hover = false
     #endif
-    public init(padding: CGFloat = NoopMetrics.cardPadding, tint: Color? = nil, @ViewBuilder content: @escaping () -> Content) {
-        self.padding = padding; self.tint = tint; self.content = content
+    /// `kind` nil follows the subtree default (`noopCardKind(_:)`), `.data` unless a screen sets it.
+    public init(padding: CGFloat = NoopMetrics.cardPadding, tint: Color? = nil,
+                cornerRadius: CGFloat = NoopMetrics.cardRadius, kind: NoopCardKind? = nil,
+                @ViewBuilder content: @escaping () -> Content) {
+        // The new design's cards take Apple's tighter corner where a caller kept the shipped default.
+        self.padding = padding; self.tint = tint
+        self.cornerRadius = NoopVisualStyle.skin == .forge && cornerRadius == NoopMetrics.cardRadius ? 14 : cornerRadius
+        self.kind = kind; self.content = content
     }
     public var body: some View {
         content()
@@ -157,15 +200,15 @@ public struct NoopCard<Content: View>: View {
     // count on every card, which multiplies across long scrolling lists. macOS adds the
     // hover emphasis border on top (with the #104 animation scoping) unchanged.
     @ViewBuilder private var cardSurface: some View {
-        let shape = RoundedRectangle(cornerRadius: NoopMetrics.cardRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         #if os(macOS)
-        FrostedCardSurface(tint: tint, cornerRadius: NoopMetrics.cardRadius)
+        FrostedCardSurface(tint: tint, cornerRadius: cornerRadius, kind: kind)
             .overlay(
                 shape.strokeBorder(StrandPalette.hairlineStrong, lineWidth: 1).opacity(hover ? 1 : 0)
             )
             .animation(.easeOut(duration: 0.16), value: hover)
         #else
-        FrostedCardSurface(tint: tint, cornerRadius: NoopMetrics.cardRadius)
+        FrostedCardSurface(tint: tint, cornerRadius: cornerRadius, kind: kind)
         #endif
     }
 }
@@ -180,12 +223,24 @@ public struct SectionHeader: View {
     public var body: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
-                if let overline { Text(overline).strandOverline() }
-                Text(title).font(StrandFont.title2).foregroundStyle(StrandPalette.textPrimary)
+                // The redesign drops the kicker above a section heading; the heading carries itself.
+                if let overline, NoopVisualStyle.skin != .forge { Text(overline).strandOverline() }
+                // Almost every use heads a card from inside it; the new design writes a card's title small and
+                // semibold, as Apple's apps do, so the card's one large figure leads.
+                Text(title).font(NoopVisualStyle.skin == .forge ? StrandFont.headline : StrandFont.title2)
+                    .foregroundStyle(StrandPalette.textPrimary)
             }
-            Spacer()
+            // The title wins the space contest. Without this the trailing text — usually a date range,
+            // which is the secondary half — squeezed the heading until SwiftUI hyphenated it, and a
+            // German compound broke mid-word: "Arbeits-sätze". A truncated date is a much smaller loss
+            // than an unreadable heading.
+            .layoutPriority(1)
+            Spacer(minLength: 8)
             if let trailing {
                 Text(trailing).font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(0)
             }
         }
     }
@@ -194,89 +249,148 @@ public struct SectionHeader: View {
 // MARK: - Metric tile (UNIFORM fixed height)
 
 public struct StatTile<Accessory: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .title2) private var valueFontSize: CGFloat = 26
     let label: LocalizedStringKey, value: String
+    /// A label that must NOT be translated — a product name rather than a description (NOOP's three
+    /// scores are Charge / Effort / Rest in every language, the way WHOOP keeps "Strain"). When set it
+    /// replaces `label` entirely. Nil for every ordinary metric, which stays localized.
+    var verbatimLabel: String? = nil
+
+    /// `verbatimLabel` when set, the localized `label` otherwise. A `Text` rather than a View so the
+    /// shared `strandOverline()` (a Text extension) still applies.
+    private var labelText: Text {
+        if let verbatimLabel { return Text(verbatim: verbatimLabel) }
+        return Text(label)
+    }
     var caption: String? = nil
     var accent: Color = StrandPalette.textPrimary
     var delta: String? = nil
     var deltaColor: Color = StrandPalette.textTertiary
     var sparkline: [Double]? = nil
     var sparkColor: Color = StrandPalette.accent
+    /// Opts a StatTile into the Today-only visual treatment. Nil preserves the global component's exact
+    /// existing appearance on every non-Today screen.
+    var todaySystemImage: String? = nil
     /// An optional trailing accessory laid out INLINE in the header row beside the label (e.g. a small
     /// ⓘ that opens a scoring guide). Inline placement — not a corner overlay — so it can never sit on
     /// top of the value, sparkline or trend chip on a narrow tile (#495). Defaults to nothing.
     @ViewBuilder var accessory: () -> Accessory
 
-    public init(label: LocalizedStringKey, value: String, caption: String? = nil,
+    public init(label: LocalizedStringKey, verbatimLabel: String? = nil,
+                value: String, caption: String? = nil,
                 accent: Color = StrandPalette.textPrimary, delta: String? = nil,
                 deltaColor: Color = StrandPalette.textTertiary,
                 sparkline: [Double]? = nil, sparkColor: Color = StrandPalette.accent,
+                todaySystemImage: String? = nil,
                 @ViewBuilder accessory: @escaping () -> Accessory) {
+        self.verbatimLabel = verbatimLabel
         self.label = label; self.value = value; self.caption = caption; self.accent = accent
         self.delta = delta; self.deltaColor = deltaColor; self.sparkline = sparkline; self.sparkColor = sparkColor
+        self.todaySystemImage = todaySystemImage
         self.accessory = accessory
     }
 
+    @ViewBuilder
     public var body: some View {
-        // The tile borrows its accent as a faint card wash, so each metric tile reads as
-        // part of its colour world while staying legible on the deep blue-black.
-        NoopCard(padding: 14, tint: accent) {
-            VStack(alignment: .leading, spacing: 0) {
-                // Header row: the metric label, and (right-aligned) the optional accessory laid out in
-                // flow so it reserves its own space rather than floating over the value below (#495).
-                HStack(alignment: .top, spacing: 4) {
-                    Text(label).strandOverline()
-                    Spacer(minLength: 0)
-                    accessory()
-                }
-                Spacer(minLength: 4)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(value).font(StrandFont.number(26)).foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.6)
-                    Spacer(minLength: 0)
-                    // Trend chip — the delta as a tinted pill with a direction arrow.
-                    if let delta { TrendChip(text: delta, color: deltaColor) }
-                }
-                // Sparkline isn't available on watchOS (it relies on chart-hover helpers); the watch
-                // doesn't use StatTile, but guard the reference so the file still compiles there.
-                #if !os(watchOS)
-                if let sparkline, sparkline.count > 1 {
-                    Sparkline(values: sparkline, gradient: Gradient(colors: [sparkColor.opacity(0.5), sparkColor]))
-                        .frame(height: 22).padding(.top, 4)
-                        .accessibilityHidden(true)
-                }
-                #endif
-                if let caption {
-                    Text(caption).font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary).lineLimit(1)
-                        .padding(.top, 2)
+        if let todaySystemImage {
+            TodayMetricTile(
+                label: labelText,
+                systemImage: todaySystemImage,
+                value: value,
+                caption: caption,
+                tint: accent,
+                delta: delta,
+                deltaColor: deltaColor,
+                sparkline: sparkline,
+                sparkColor: sparkColor,
+                accessory: accessory
+            )
+            .frame(minHeight: NoopMetrics.tileHeight, maxHeight: .infinity)
+            .accessibilityElement(children: .combine)
+        } else {
+            // The tile borrows its accent as a faint card wash, so each metric tile reads as
+            // part of its colour world while staying legible on the deep blue-black.
+            NoopCard(padding: 14, tint: accent) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // Header row: the metric label, and (right-aligned) the optional accessory laid out in
+                    // flow so it reserves its own space rather than floating over the value below (#495).
+                    HStack(alignment: .top, spacing: 4) {
+                        // Shrink before wrapping. With an accessory beside it the header row is narrow,
+                        // and a six-character label like "CHARGE" broke to "CHAR-/GE" in a three-column
+                        // tile while "REST" beside it did not — a ragged row from one character of
+                        // difference. Scaling keeps every label on one line whatever sits next to it.
+                        labelText.strandOverline()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Spacer(minLength: 0)
+                        accessory()
+                    }
+                    Spacer(minLength: 4)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(value).font(StrandFont.number(valueFontSize)).foregroundStyle(accent)
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                        Spacer(minLength: 0)
+                        // Trend chip — the delta as a tinted pill with a direction arrow.
+                        //
+                        if let delta { TrendChip(text: delta, color: deltaColor) }
+                    }
+                    // Sparkline isn't available on watchOS (it relies on chart-hover helpers); the watch
+                    // doesn't use StatTile, but guard the reference so the file still compiles there.
+                    #if !os(watchOS)
+                    if let sparkline, sparkline.count > 1 {
+                        Sparkline(values: sparkline, gradient: Gradient(colors: [sparkColor.opacity(0.5), sparkColor]))
+                            .frame(height: 22).padding(.top, 4)
+                            .accessibilityHidden(true)
+                    }
+                    #endif
+                    if let caption {
+                        Text(caption).font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            // Shrink before ellipsising. A caption's length is not fully under the caller's
+                            // control: a workout's "14 Aug · 18:27" is 14 characters on a 24-hour clock and
+                            // "28 Dec · 11:59 PM" is 17 on a 12-hour one, because the time formatter follows
+                            // the reader's own convention (`setLocalizedDateFormatFromTemplate("jmm")`).
+                            // Sizing the tile for one of those silently truncates for the other; a slightly
+                            // smaller line keeps every character in both.
+                            .minimumScaleFactor(0.8)
+                            .padding(.top, 2)
+                    }
                 }
             }
+            // A FLOOR, not a fixed height: a sparkline tile's content exceeds the 96pt base and must be
+            // allowed to grow rather than clip. maxHeight: .infinity lets a caller that DOES hand this tile a
+            // bounded height (e.g. the Key Metrics grid pins every cell to NoopMetrics.keyMetricTileHeight)
+            // stretch it to fill; in an unbounded parent it resolves to the content's own height, unchanged.
+            // Note: inside a LazyVGrid the cell only offers content height, so equal heights come from the
+            // caller pinning a fixed height, not from maxHeight: .infinity alone.
+            .frame(minHeight: NoopMetrics.tileHeight, maxHeight: .infinity)
+            // One VoiceOver stop per tile (label, value, caption, delta) instead of up
+            // to four fragmented stops; the decorative sparkline is hidden above.
+            .accessibilityElement(children: .combine)
         }
-        // A FLOOR, not a fixed height: a sparkline tile's content exceeds the 96pt base and must be
-        // allowed to grow rather than clip. maxHeight: .infinity lets a caller that DOES hand this tile a
-        // bounded height (e.g. the Key Metrics grid pins every cell to NoopMetrics.keyMetricTileHeight)
-        // stretch it to fill; in an unbounded parent it resolves to the content's own height, unchanged.
-        // Note: inside a LazyVGrid the cell only offers content height, so equal heights come from the
-        // caller pinning a fixed height, not from maxHeight: .infinity alone.
-        .frame(minHeight: NoopMetrics.tileHeight, maxHeight: .infinity)
-        // One VoiceOver stop per tile (label, value, caption, delta) instead of up
-        // to four fragmented stops; the decorative sparkline is hidden above.
-        .accessibilityElement(children: .combine)
     }
 }
 
 // Backward-compatible convenience: a StatTile with NO accessory (the common case) — every existing
 // call site keeps working unchanged, and the type defaults `Accessory` to `EmptyView`.
 public extension StatTile where Accessory == EmptyView {
-    init(label: LocalizedStringKey, value: String, caption: String? = nil,
+    init(label: LocalizedStringKey, verbatimLabel: String? = nil,
+         value: String, caption: String? = nil,
          accent: Color = StrandPalette.textPrimary, delta: String? = nil,
          deltaColor: Color = StrandPalette.textTertiary,
-         sparkline: [Double]? = nil, sparkColor: Color = StrandPalette.accent) {
-        self.init(label: label, value: value, caption: caption, accent: accent, delta: delta,
+         sparkline: [Double]? = nil, sparkColor: Color = StrandPalette.accent,
+         todaySystemImage: String? = nil) {
+        self.init(label: label, verbatimLabel: verbatimLabel, value: value, caption: caption,
+                  accent: accent, delta: delta,
                   deltaColor: deltaColor, sparkline: sparkline, sparkColor: sparkColor,
+                  todaySystemImage: todaySystemImage,
                   accessory: { EmptyView() })
     }
 }
 
 // MARK: - Trend chip — a small tinted delta pill with a direction arrow.
+// Analysis migration required: no. Text fitting leaves the represented value unchanged.
 
 /// A compact trend pill: an up/down/flat arrow + the delta text, tinted to `color`.
 /// Inferred direction comes from a leading +/− in the text (else flat). Sits in the
@@ -300,7 +414,12 @@ public struct TrendChip: View {
             if let symbol { Image(systemName: symbol).font(.system(size: 8, weight: .bold)) }
             // One line, always: a long chip (e.g. a workout's kcal) truncates rather than wraps, so
             // the pill never grows a tile past its floor. Matches Android's unconditional ellipsize (#934).
-            Text(text).font(StrandFont.captionNumber).lineLimit(1)
+            Text(text)
+                .font(StrandFont.captionNumber)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .allowsTightening(true)
+                .layoutPriority(1)
         }
         .foregroundStyle(color)
         .padding(.horizontal, 6).padding(.vertical, 2)
@@ -358,7 +477,7 @@ public struct ChartFooter: View {
         HStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, it in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(it.0).textCase(.uppercase).font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary)
+                    Text(it.0).textCase(NoopVisualStyle.skin == .forge ? nil : .uppercase).font(StrandFont.footnote).foregroundStyle(StrandPalette.textTertiary)
                     Text(it.1).font(StrandFont.captionNumber).foregroundStyle(StrandPalette.textSecondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -419,6 +538,7 @@ public struct SegmentedPillControl<T: Hashable>: View {
     let fillsAvailableWidth: Bool
     @Binding var selection: T
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
     public init(_ items: [T], selection: Binding<T>, adaptsToAvailableWidth: Bool = false,
                 fillsAvailableWidth: Bool = false,
                 label: @escaping (T) -> String) {
@@ -470,7 +590,9 @@ public struct SegmentedPillControl<T: Hashable>: View {
                 } label: {
                     Text(label(item))
                         .font(StrandFont.captionNumber)
-                        .lineLimit(equalWidth ? 1 : nil)
+                        // One line always: squeezed beside a title, "4 wk" broke in two (photo round 2026-12-22).
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         // Range selection stays deliberately neutral so the control works above charts
                         // from every metric colour world without borrowing their green/blue/amber tint.
                         // Disabled segments drop to a fainter tertiary so the lock reads at a glance.
@@ -484,7 +606,14 @@ public struct SegmentedPillControl<T: Hashable>: View {
                                maxHeight: .infinity)
                         .padding(.horizontal, equalWidth ? NoopMetrics.space1 : 9)
                         .background {
-                            if sel {
+                            if sel, NoopVisualStyle.skin == .forge {
+                                // The new design: a plain raised capsule on a quiet track, as iOS draws it.
+                                // In the dark the surface is nearly the track's own black, so the choice was
+                                // hard to find; a light veil raises it as the system's own control does.
+                                Capsule(style: .continuous)
+                                    .fill(colorScheme == .dark ? StrandPalette.textPrimary.opacity(0.28) : NoopVisualStyle.surface)
+                                    .shadow(color: .black.opacity(0.12), radius: 3, x: 0, y: 1)
+                            } else if sel {
                                 let selectedShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 selectedShape
                                     .fill(
@@ -516,39 +645,64 @@ public struct SegmentedPillControl<T: Hashable>: View {
         .padding(3)
         .frame(maxWidth: equalWidth ? .infinity : nil)
         .background {
-            let trackShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-            trackShape
-                .fill(
+            if NoopVisualStyle.skin == .forge {
+                Capsule(style: .continuous).fill(Color.primary.opacity(0.08))
+            } else {
+                classicTrack
+            }
+        }
+    }
+
+    /// The bevelled track of the shipped design: an inset gradient under a lit hairline.
+    private var classicTrack: some View {
+        let trackShape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        return trackShape
+            .fill(
+                LinearGradient(
+                    colors: [NoopVisualStyle.inset, NoopVisualStyle.canvas.opacity(0.78)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(
+                trackShape.strokeBorder(
                     LinearGradient(
-                        colors: [NoopVisualStyle.inset, NoopVisualStyle.canvas.opacity(0.78)],
+                        colors: [NoopVisualStyle.borderHighlight.opacity(0.48), NoopVisualStyle.border],
                         startPoint: .top,
                         endPoint: .bottom
-                    )
+                    ),
+                    lineWidth: 0.8
                 )
-                .overlay(
-                    trackShape.strokeBorder(
-                        LinearGradient(
-                            colors: [NoopVisualStyle.borderHighlight.opacity(0.48), NoopVisualStyle.border],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.8
-                    )
-                )
-        }
+            )
     }
 }
 
 // MARK: - Badges
 
 public struct SourceBadge: View {
-    let text: LocalizedStringKey; var tint: Color = StrandPalette.accent
-    public init(_ text: LocalizedStringKey, tint: Color = StrandPalette.accent) { self.text = text; self.tint = tint }
+    private enum Label { case key(LocalizedStringKey), verbatim(String) }
+    private let label: Label
+    var tint: Color = StrandPalette.accent
+    public init(_ text: LocalizedStringKey, tint: Color = StrandPalette.accent) {
+        self.label = .key(text); self.tint = tint
+    }
+    /// For a name that has ALREADY been localized by the caller — a data source resolved through a
+    /// switch, say. Passing such a string as a `LocalizedStringKey` would look it up a second time and
+    /// miss, leaving the caller's own translation on screen only by accident.
+    public init(verbatim text: String, tint: Color = StrandPalette.accent) {
+        self.label = .verbatim(text); self.tint = tint
+    }
+    private var content: Text {
+        switch label {
+        case .key(let key): return Text(key)
+        case .verbatim(let value): return Text(verbatim: value)
+        }
+    }
     public var body: some View {
         // `.frame(height:)` centres its content by default, so the label sits mid-capsule for free. Noted
         // because the Android twin pinned the same 18 with `heightIn` applied to the label itself, which
         // top-aligns — same number, different render. That one is matched to this, not the reverse.
-        Text(text).textCase(.uppercase).font(.system(size: 10, weight: .semibold, design: .rounded)).tracking(0.5)
+        content.textCase(.uppercase).font(.system(size: 10, weight: .semibold, design: .rounded)).tracking(0.5)
             .padding(.horizontal, 9).frame(height: NoopMetrics.sourceBadgeHeight)
             .background(tint.opacity(0.16), in: Capsule(style: .continuous))
             .foregroundStyle(tint)
@@ -602,14 +756,18 @@ public struct NoopPrimaryButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
+        // Under the redesign's chrome the call to action is its own solid accent, as on its tabs.
+        let forge = NoopVisualStyle.skin == .forge
         return configuration.label
             .font(StrandFont.body.weight(.bold))
-            .foregroundStyle(StrandPalette.goldDeepText)
+            .foregroundStyle(forge ? StrandPalette.forgeOnAccent : StrandPalette.goldDeepText)
             .padding(.vertical, 11).padding(.horizontal, 18)
             .frame(maxWidth: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(LinearGradient(gradient: StrandPalette.goldGradient, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .fill(forge ? AnyShapeStyle(StrandPalette.forgeAccent)
+                                : AnyShapeStyle(LinearGradient(gradient: StrandPalette.goldGradient,
+                                                               startPoint: .topLeading, endPoint: .bottomTrailing)))
             )
             // A crisp, subtle NEUTRAL elevation — the gold cast-glow read as too much against the
             // clean design, so it's a soft dark lift now, no bloom.
@@ -633,7 +791,7 @@ public struct NoopSecondaryButtonStyle: ButtonStyle {
             .padding(.vertical, 11).padding(.horizontal, 18)
             .frame(maxWidth: .infinity)
             .background(shape.fill(StrandPalette.surfaceInset))
-            .overlay(shape.strokeBorder(StrandPalette.hairline, lineWidth: 1))
+            .overlay(shape.noopRestingRim())
             .opacity(pressed ? 0.82 : 1)
             .scaleEffect(pressed ? 0.98 : 1)
             .animation(StrandMotion.interactive, value: pressed)
@@ -713,6 +871,10 @@ public struct ScoreStatePill: View {
     public init(_ state: ScoreState, text: LocalizedStringKey? = nil) {
         self.state = state; self.text = text
     }
+    /// Under `noopQuietCardRims` (Liquid Today) the chip rests on its tinted fill alone; Increase
+    /// Contrast brings the border back.
+    @Environment(\.noopQuietCardRims) private var quietRims
+    @Environment(\.colorSchemeContrast) private var contrast
     public var body: some View {
         let hue = state.color
         return HStack(spacing: 6) {
@@ -724,7 +886,8 @@ public struct ScoreStatePill: View {
         }
         .padding(.horizontal, 10).padding(.vertical, 5)
         .background(Capsule(style: .continuous).fill(hue.opacity(0.12)))
-        .overlay(Capsule(style: .continuous).stroke(hue.opacity(0.32), lineWidth: 1))
+        .overlay(Capsule(style: .continuous)
+            .stroke(hue.opacity(quietRims && contrast != .increased ? 0 : 0.32), lineWidth: 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text ?? state.label)
     }

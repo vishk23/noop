@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import CoreBluetooth
 import PolarProtocol
+import StrandCore
 import WhoopProtocol
 import WhoopStore
 
@@ -266,13 +267,21 @@ public final class StandardHRSource: NSObject, ObservableObject {
         }
         // RSC: direct instantaneous speed + cadence.
         if let kmh = reading.speedKmh { live.sensorSpeedKmh = kmh }
-        if let spm = reading.runningCadenceSpm { live.sensorCadence = Double(spm) }
+        if let spm = reading.runningCadenceSpm {
+            live.sensorCadenceKind = "running"
+            live.sensorCadenceReceivedAt = .now
+            live.sensorCadence = Double(spm)
+        }
         // CPS: direct instantaneous power.
         if let w = reading.instantaneousPowerWatts { live.sensorPowerWatts = w }
         // CSC / CPS: derive instantaneous speed/cadence from successive cumulative counters.
         let rates = rateComputer.update(reading)
         if let kmh = rates.speedKmh { live.sensorSpeedKmh = kmh }
-        if let rpm = rates.crankRpm { live.sensorCadence = rpm }
+        if let rpm = rates.crankRpm {
+            live.sensorCadenceKind = "cycling"
+            live.sensorCadenceReceivedAt = .now
+            live.sensorCadence = rpm
+        }
     }
 
     // CB delegate callbacks live in the @preconcurrency extensions below. The queue-less central
@@ -391,6 +400,7 @@ extension StandardHRSource: @preconcurrency CBCentralManagerDelegate {
         flush()
         live.clearSensorMetrics()
         rateComputer.reset()
+        SensorRecording.shared.disconnected(sensor: peripheral.identifier.uuidString, at: Date().timeIntervalSince1970)
         live.connected = false
         if self.peripheral?.identifier == peripheral.identifier {
             self.peripheral = nil
@@ -498,6 +508,11 @@ extension StandardHRSource: @preconcurrency CBPeripheralDelegate {
         // Fitness-sensor measurement (RSC/CSC/CPS) — surface speed/cadence/power ADDITIVELY on LiveState's
         // sensor channel, never on `heartRate`. Cumulative CSC/CPS counters feed the rate computer.
         if let uuid16 = Self.fitnessSensorUUID16(for: characteristic.uuid) {
+            // For the running workout too, unless the sensor list already listens to this device.
+            if !TrainingSensorHub.shared.listens(to: peripheral.identifier) {
+                SensorRecording.shared.packet(sensor: peripheral.identifier.uuidString, uuid16: uuid16, [UInt8](value),
+                                              at: Date().timeIntervalSince1970)
+            }
             ingestFitnessSensor(uuid16: uuid16, bytes: [UInt8](value))
             return
         }

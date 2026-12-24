@@ -154,11 +154,11 @@ class AdvertisingNameProbeTest {
         } ?: throw AssertionError("the 5/MG strap-name section guard was not found")
         assertFalse(
             "the SECTION must not be gated on Test Centre, only its controls: $outer",
-            outer.contains("fiveMgRenameUnlocked"),
+            outer.contains("unlocked"),
         )
         assertTrue(
             "the controls must still be gated on Test Centre somewhere inside the section",
-            src.contains("if (fiveMgRenameUnlocked) {"),
+            src.contains("if (unlocked) {"),
         )
         // Both explainers must be reachable: one for the gated state, one for the unlocked state. An
         // orphaned string is how the regression announced itself last time.
@@ -175,11 +175,12 @@ class AdvertisingNameProbeTest {
     private fun settingsSource(): String {
         var root = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
         repeat(4) {
-            val f = java.io.File(root, "android/app/src/main/java/com/noop/ui/SettingsScreen.kt")
+            // The Forge Strap page; the classic Settings strap card went with the classic shell (2026-12-09).
+            val f = java.io.File(root, "android/app/src/main/java/com/noop/ui/forge/ForgeSettingsStrap.kt")
             if (f.isFile) return f.readText()
             root = root.parentFile ?: root
         }
-        throw IllegalStateException("SettingsScreen.kt not found from ${System.getProperty("user.dir")}")
+        throw IllegalStateException("ForgeSettingsStrap.kt not found from ${System.getProperty("user.dir")}")
     }
 
     @Test fun theHarvardSetKeepsItsOwnIdentity() {

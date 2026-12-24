@@ -1,4 +1,5 @@
 import XCTest
+import StrandCore
 @testable import Strand
 
 /// Feature-level parity guard for the Android and Apple raw-data collectors. The shared oracle lists
@@ -25,7 +26,7 @@ final class RawDataCollectorParityTests: XCTestCase {
         let oracle = try JSONDecoder().decode(Oracle.self, from: oracleData())
         XCTAssertEqual(oracle.schemaVersion, 1)
         let paths = [
-            "Strand/Collect/RawDataSessionStore.swift", "Strand/Collect/Collector.swift",
+            "Strand/Collect/RawDataSessionStore.swift", "Packages/StrandCore/Sources/StrandCore/Collector.swift",
             "Strand/BLE/BLEManager.swift", "Strand/Screens/RawDataCollectorView.swift",
             "Strand/Collect/ImuSessionFileStore.swift",
             "Packages/WhoopStore/Sources/WhoopStore/Database.swift",
@@ -41,11 +42,9 @@ final class RawDataCollectorParityTests: XCTestCase {
         }
     }
 
-    func testAndroidAndAppleOracleCopiesAreByteIdentical() throws {
-        let android = repoRoot.appendingPathComponent("android/app/src/test/resources/raw_data_collector_parity.json")
-        XCTAssertEqual(try oracleData(), try Data(contentsOf: android),
-                       "Raw-data collector parity oracle copies must change together")
-    }
+    // Fork (DX23876): the byte comparison with the Android copy of the oracle is gone. It always skipped,
+    // because the cross-platform collector parity it guarded is retired here (docs/fork/AGENT_RULES.md),
+    // and a test that can only skip is dead code (I18N_CI_PLAN T12). The Apple markers above still run.
 
     func testAppleKeepsTheOffSessionRealtimeImuFailSafe() throws {
         let source = try String(contentsOf: repoRoot.appendingPathComponent("Strand/BLE/BLEManager.swift"))

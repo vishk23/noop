@@ -21,12 +21,13 @@ that covers it. "Builds and unit tests pass" alone is not enough for BLE work.
 ## Checklist
 
 - [ ] Swift package tests pass for any package I touched (`swift test` in `Packages/<name>`)
-- [ ] Android unit tests pass if I touched `android/` (`./gradlew testFullDebugUnitTest`; after a branch switch add `--no-build-cache --rerun-tasks`, or Gradle may fail classes you never touched)
+- [ ] The affected Apple app schemes build (`Strand` and/or `NOOPiOS`) for app-layer changes
+- [ ] New screens, settings and behaviour are there on both iPhone and Android, with calculations and shared rules in the Swift core (`Packages/`) where that makes sense. If I could only do one side, I say so above
 - [ ] No new build warnings introduced
 - [ ] UI changes use only `StrandDesign` tokens — no hardcoded colors, fonts, or spacing
 - [ ] No hardcoded hex frame bytes; protocol facts live in the schema / decoders
 - [ ] Follows the conventions in [`docs/CONTRIBUTING.md`](../docs/CONTRIBUTING.md)
-- [ ] I did not commit generated output (`Strand.xcodeproj/`) or any secrets/keystores
+- [ ] I did not commit generated output (`Strand.xcodeproj/`) or any secrets/signing material
 
 ## Related issues
 

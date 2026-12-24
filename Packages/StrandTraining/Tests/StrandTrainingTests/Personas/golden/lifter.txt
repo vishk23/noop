@@ -1,0 +1,177 @@
+# Persona lifter
+engine 4
+An experienced lifter in a gym: strength, then muscle, five 75-minute days.
+
+## primaryFirst: 153 min a week, 12 weeks
+phases accumulation×4 intensification×4 realization×4
+coverage strength 1.00, muscle 0.53
+gives up muscle
+week 1: 153 min
+  1 strength hard 51' Full body A | noop:back-squat 4×8-12@3, noop:barbell-bench-press 4×8-12@3, exdb:0027 4×8-12@3, noop:plank 3×45s@3
+  4 strength hard 51' Full body B | noop:deadlift 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0017 4×8-12@3, noop:plank 3×45s@3
+  6 strength hard 51' Full body C | noop:bulgarian-split-squat 4×8-12@3, exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, noop:plank 3×45s@3
+week 2: 153 min
+  1 strength hard 51' Full body A | noop:back-squat 4×8-12@3, noop:barbell-bench-press 4×8-12@3, exdb:0027 4×8-12@3, noop:plank 3×45s@3
+  4 strength hard 51' Full body B | noop:deadlift 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0017 4×8-12@3, noop:plank 3×45s@3
+  6 strength hard 51' Full body C | noop:bulgarian-split-squat 4×8-12@3, exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, noop:plank 3×45s@3
+week 3: 153 min
+  1 strength hard 51' Full body A | noop:back-squat 4×8-12@3, noop:barbell-bench-press 4×8-12@3, exdb:0027 4×8-12@3, noop:plank 3×45s@3
+  4 strength hard 51' Full body B | noop:deadlift 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0017 4×8-12@3, noop:plank 3×45s@3
+  6 strength hard 51' Full body C | noop:bulgarian-split-squat 4×8-12@3, exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, noop:plank 3×45s@3
+week 4: 84 min
+  1 strength hard 28' Full body A | noop:back-squat 2×8-12@3, noop:barbell-bench-press 2×8-12@3, exdb:0027 2×8-12@3, noop:plank 2×45s@3
+  4 strength hard 28' Full body B | noop:deadlift 2×8-12@3, noop:overhead-press 2×8-12@3, exdb:0017 2×8-12@3, noop:plank 2×45s@3
+  6 strength hard 28' Full body C | noop:bulgarian-split-squat 2×8-12@3, exdb:0289 2×8-12@3, noop:lat-pulldown 2×8-12@3, noop:plank 2×45s@3
+week 5: 171 min
+  1 strength hard 57' Full body A | noop:back-squat 4×3-5@2, noop:barbell-bench-press 4×3-5@2, exdb:0027 5×3-5@2
+  4 strength hard 57' Full body B | noop:deadlift 4×3-5@2, noop:overhead-press 4×3-5@2, exdb:0017 5×3-5@2
+  6 strength hard 57' Full body C | noop:bulgarian-split-squat 4×3-5@2, exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2
+week 6: 171 min
+  1 strength hard 57' Full body A | noop:back-squat 4×3-5@2, noop:barbell-bench-press 4×3-5@2, exdb:0027 5×3-5@2
+  4 strength hard 57' Full body B | noop:deadlift 4×3-5@2, noop:overhead-press 4×3-5@2, exdb:0017 5×3-5@2
+  6 strength hard 57' Full body C | noop:bulgarian-split-squat 4×3-5@2, exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2
+week 7: 171 min
+  1 strength hard 57' Full body A | noop:back-squat 4×3-5@2, noop:barbell-bench-press 4×3-5@2, exdb:0027 5×3-5@2
+  4 strength hard 57' Full body B | noop:deadlift 4×3-5@2, noop:overhead-press 4×3-5@2, exdb:0017 5×3-5@2
+  6 strength hard 57' Full body C | noop:bulgarian-split-squat 4×3-5@2, exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2
+week 8: 93 min
+  1 strength hard 31' Full body A | noop:back-squat 2×3-5@2, noop:barbell-bench-press 2×3-5@2, exdb:0027 3×3-5@2
+  4 strength hard 31' Full body B | noop:deadlift 2×3-5@2, noop:overhead-press 2×3-5@2, exdb:0017 3×3-5@2
+  6 strength hard 31' Full body C | noop:bulgarian-split-squat 2×3-5@2, exdb:0289 2×3-5@2, noop:lat-pulldown 3×3-5@2
+week 9: 162 min
+  1 strength hard 54' Full body A | noop:back-squat 4×3-5@1, noop:barbell-bench-press 4×3-5@1, exdb:0027 4×3-5@1
+  4 strength hard 54' Full body B | noop:deadlift 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0017 4×3-5@1
+  6 strength hard 54' Full body C | noop:bulgarian-split-squat 4×3-5@1, exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1
+week 10: 162 min
+  1 strength hard 54' Full body A | noop:back-squat 4×3-5@1, noop:barbell-bench-press 4×3-5@1, exdb:0027 4×3-5@1
+  4 strength hard 54' Full body B | noop:deadlift 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0017 4×3-5@1
+  6 strength hard 54' Full body C | noop:bulgarian-split-squat 4×3-5@1, exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1
+week 11: 162 min
+  1 strength hard 54' Full body A | noop:back-squat 4×3-5@1, noop:barbell-bench-press 4×3-5@1, exdb:0027 4×3-5@1
+  4 strength hard 54' Full body B | noop:deadlift 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0017 4×3-5@1
+  6 strength hard 54' Full body C | noop:bulgarian-split-squat 4×3-5@1, exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1
+week 12: 90 min
+  1 strength hard 30' Full body A | noop:back-squat 2×3-5@1, noop:barbell-bench-press 2×3-5@1, exdb:0027 2×3-5@1
+  4 strength hard 30' Full body B | noop:deadlift 2×3-5@1, noop:overhead-press 2×3-5@1, exdb:0017 2×3-5@1
+  6 strength hard 30' Full body C | noop:bulgarian-split-squat 2×3-5@1, exdb:0289 2×3-5@1, noop:lat-pulldown 2×3-5@1
+content 5e6405c860709416
+
+## balanced: 227 min a week, 12 weeks
+phases accumulation×4 intensification×4 realization×4
+coverage strength 1.00, muscle 0.75
+gives up muscle
+week 1: 227 min
+  1 strength hard 43' Push | noop:barbell-bench-press 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0095 3×10-15@3, exdb:0201 3×10-15@3
+  2 strength hard 42' Pull | exdb:0017 4×8-12@3, exdb:0027 4×8-12@3, noop:barbell-curl 3×10-15@3, noop:plank 3×45s@3
+  4 strength hard 43' Legs | noop:back-squat 4×8-12@3, noop:deadlift 4×8-12@3, noop:leg-extension 3×10-15@3, noop:calf-raise 3×10-15@3
+  5 strength hard 50' Upper | exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, exdb:0178 3×10-15@3, noop:barbell-curl 3×10-15@3, exdb:0201 3×10-15@3
+  6 strength hard 49' Lower | noop:hip-thrust 4×8-12@3, noop:bulgarian-split-squat 4×8-12@3, noop:leg-curl 3×10-15@3, noop:calf-raise 3×10-15@3, exdb:0472 3×45s@3
+week 2: 227 min
+  1 strength hard 43' Push | noop:barbell-bench-press 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0095 3×10-15@3, exdb:0201 3×10-15@3
+  2 strength hard 42' Pull | exdb:0017 4×8-12@3, exdb:0027 4×8-12@3, noop:barbell-curl 3×10-15@3, noop:plank 3×45s@3
+  4 strength hard 43' Legs | noop:back-squat 4×8-12@3, noop:deadlift 4×8-12@3, noop:leg-extension 3×10-15@3, noop:calf-raise 3×10-15@3
+  5 strength hard 50' Upper | exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, exdb:0178 3×10-15@3, noop:barbell-curl 3×10-15@3, exdb:0201 3×10-15@3
+  6 strength hard 49' Lower | noop:hip-thrust 4×8-12@3, noop:bulgarian-split-squat 4×8-12@3, noop:leg-curl 3×10-15@3, noop:calf-raise 3×10-15@3, exdb:0472 3×45s@3
+week 3: 227 min
+  1 strength hard 43' Push | noop:barbell-bench-press 4×8-12@3, noop:overhead-press 4×8-12@3, exdb:0095 3×10-15@3, exdb:0201 3×10-15@3
+  2 strength hard 42' Pull | exdb:0017 4×8-12@3, exdb:0027 4×8-12@3, noop:barbell-curl 3×10-15@3, noop:plank 3×45s@3
+  4 strength hard 43' Legs | noop:back-squat 4×8-12@3, noop:deadlift 4×8-12@3, noop:leg-extension 3×10-15@3, noop:calf-raise 3×10-15@3
+  5 strength hard 50' Upper | exdb:0289 4×8-12@3, noop:lat-pulldown 4×8-12@3, exdb:0178 3×10-15@3, noop:barbell-curl 3×10-15@3, exdb:0201 3×10-15@3
+  6 strength hard 49' Lower | noop:hip-thrust 4×8-12@3, noop:bulgarian-split-squat 4×8-12@3, noop:leg-curl 3×10-15@3, noop:calf-raise 3×10-15@3, exdb:0472 3×45s@3
+week 4: 126 min
+  1 strength hard 24' Push | noop:barbell-bench-press 2×8-12@3, noop:overhead-press 2×8-12@3, exdb:0095 2×10-15@3, exdb:0201 2×10-15@3
+  2 strength hard 23' Pull | exdb:0017 2×8-12@3, exdb:0027 2×8-12@3, noop:barbell-curl 2×10-15@3, noop:plank 2×45s@3
+  4 strength hard 24' Legs | noop:back-squat 2×8-12@3, noop:deadlift 2×8-12@3, noop:leg-extension 2×10-15@3, noop:calf-raise 2×10-15@3
+  5 strength hard 28' Upper | exdb:0289 2×8-12@3, noop:lat-pulldown 2×8-12@3, exdb:0178 2×10-15@3, noop:barbell-curl 2×10-15@3, exdb:0201 2×10-15@3
+  6 strength hard 27' Lower | noop:hip-thrust 2×8-12@3, noop:bulgarian-split-squat 2×8-12@3, noop:leg-curl 2×10-15@3, noop:calf-raise 2×10-15@3, exdb:0472 2×45s@3
+week 5: 288 min
+  1 strength hard 57' Push | noop:barbell-bench-press 5×3-5@2, noop:overhead-press 5×3-5@2, exdb:0095 3×8-12@2, exdb:0201 3×8-12@2
+  2 strength hard 56' Pull | exdb:0017 5×3-5@2, exdb:0027 5×3-5@2, noop:barbell-curl 3×8-12@2, noop:plank 3×45s@2
+  4 strength hard 57' Legs | noop:back-squat 5×3-5@2, noop:deadlift 5×3-5@2, noop:leg-extension 3×8-12@2, noop:calf-raise 3×8-12@2
+  5 strength hard 59' Upper | exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2, exdb:0178 3×8-12@2, noop:barbell-curl 3×8-12@2, exdb:0201 3×8-12@2
+  6 strength hard 59' Lower | noop:hip-thrust 5×3-5@2, noop:bulgarian-split-squat 4×3-5@2, noop:leg-curl 3×8-12@2, noop:calf-raise 3×8-12@2, exdb:0472 3×45s@2
+week 6: 288 min
+  1 strength hard 57' Push | noop:barbell-bench-press 5×3-5@2, noop:overhead-press 5×3-5@2, exdb:0095 3×8-12@2, exdb:0201 3×8-12@2
+  2 strength hard 56' Pull | exdb:0017 5×3-5@2, exdb:0027 5×3-5@2, noop:barbell-curl 3×8-12@2, noop:plank 3×45s@2
+  4 strength hard 57' Legs | noop:back-squat 5×3-5@2, noop:deadlift 5×3-5@2, noop:leg-extension 3×8-12@2, noop:calf-raise 3×8-12@2
+  5 strength hard 59' Upper | exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2, exdb:0178 3×8-12@2, noop:barbell-curl 3×8-12@2, exdb:0201 3×8-12@2
+  6 strength hard 59' Lower | noop:hip-thrust 5×3-5@2, noop:bulgarian-split-squat 4×3-5@2, noop:leg-curl 3×8-12@2, noop:calf-raise 3×8-12@2, exdb:0472 3×45s@2
+week 7: 288 min
+  1 strength hard 57' Push | noop:barbell-bench-press 5×3-5@2, noop:overhead-press 5×3-5@2, exdb:0095 3×8-12@2, exdb:0201 3×8-12@2
+  2 strength hard 56' Pull | exdb:0017 5×3-5@2, exdb:0027 5×3-5@2, noop:barbell-curl 3×8-12@2, noop:plank 3×45s@2
+  4 strength hard 57' Legs | noop:back-squat 5×3-5@2, noop:deadlift 5×3-5@2, noop:leg-extension 3×8-12@2, noop:calf-raise 3×8-12@2
+  5 strength hard 59' Upper | exdb:0289 4×3-5@2, noop:lat-pulldown 5×3-5@2, exdb:0178 3×8-12@2, noop:barbell-curl 3×8-12@2, exdb:0201 3×8-12@2
+  6 strength hard 59' Lower | noop:hip-thrust 5×3-5@2, noop:bulgarian-split-squat 4×3-5@2, noop:leg-curl 3×8-12@2, noop:calf-raise 3×8-12@2, exdb:0472 3×45s@2
+week 8: 157 min
+  1 strength hard 31' Push | noop:barbell-bench-press 3×3-5@2, noop:overhead-press 3×3-5@2, exdb:0095 2×8-12@2, exdb:0201 2×8-12@2
+  2 strength hard 31' Pull | exdb:0017 3×3-5@2, exdb:0027 3×3-5@2, noop:barbell-curl 2×8-12@2, noop:plank 2×45s@2
+  4 strength hard 31' Legs | noop:back-squat 3×3-5@2, noop:deadlift 3×3-5@2, noop:leg-extension 2×8-12@2, noop:calf-raise 2×8-12@2
+  5 strength hard 32' Upper | exdb:0289 2×3-5@2, noop:lat-pulldown 3×3-5@2, exdb:0178 2×8-12@2, noop:barbell-curl 2×8-12@2, exdb:0201 2×8-12@2
+  6 strength hard 32' Lower | noop:hip-thrust 3×3-5@2, noop:bulgarian-split-squat 2×3-5@2, noop:leg-curl 2×8-12@2, noop:calf-raise 2×8-12@2, exdb:0472 2×45s@2
+week 9: 233 min
+  1 strength hard 45' Push | noop:barbell-bench-press 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0095 2×8-12@2, exdb:0201 2×8-12@2
+  2 strength hard 45' Pull | exdb:0017 4×3-5@1, exdb:0027 4×3-5@1, noop:barbell-curl 2×8-12@2, noop:plank 2×45s@2
+  4 strength hard 45' Legs | noop:back-squat 4×3-5@1, noop:deadlift 4×3-5@1, noop:leg-extension 2×8-12@2, noop:calf-raise 2×8-12@2
+  5 strength hard 49' Upper | exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1, exdb:0178 2×8-12@2, noop:barbell-curl 2×8-12@2, exdb:0201 2×8-12@2
+  6 strength hard 49' Lower | noop:hip-thrust 4×3-5@1, noop:bulgarian-split-squat 4×3-5@1, noop:leg-curl 2×8-12@2, noop:calf-raise 2×8-12@2, exdb:0472 2×45s@2
+week 10: 233 min
+  1 strength hard 45' Push | noop:barbell-bench-press 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0095 2×8-12@2, exdb:0201 2×8-12@2
+  2 strength hard 45' Pull | exdb:0017 4×3-5@1, exdb:0027 4×3-5@1, noop:barbell-curl 2×8-12@2, noop:plank 2×45s@2
+  4 strength hard 45' Legs | noop:back-squat 4×3-5@1, noop:deadlift 4×3-5@1, noop:leg-extension 2×8-12@2, noop:calf-raise 2×8-12@2
+  5 strength hard 49' Upper | exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1, exdb:0178 2×8-12@2, noop:barbell-curl 2×8-12@2, exdb:0201 2×8-12@2
+  6 strength hard 49' Lower | noop:hip-thrust 4×3-5@1, noop:bulgarian-split-squat 4×3-5@1, noop:leg-curl 2×8-12@2, noop:calf-raise 2×8-12@2, exdb:0472 2×45s@2
+week 11: 233 min
+  1 strength hard 45' Push | noop:barbell-bench-press 4×3-5@1, noop:overhead-press 4×3-5@1, exdb:0095 2×8-12@2, exdb:0201 2×8-12@2
+  2 strength hard 45' Pull | exdb:0017 4×3-5@1, exdb:0027 4×3-5@1, noop:barbell-curl 2×8-12@2, noop:plank 2×45s@2
+  4 strength hard 45' Legs | noop:back-squat 4×3-5@1, noop:deadlift 4×3-5@1, noop:leg-extension 2×8-12@2, noop:calf-raise 2×8-12@2
+  5 strength hard 49' Upper | exdb:0289 4×3-5@1, noop:lat-pulldown 4×3-5@1, exdb:0178 2×8-12@2, noop:barbell-curl 2×8-12@2, exdb:0201 2×8-12@2
+  6 strength hard 49' Lower | noop:hip-thrust 4×3-5@1, noop:bulgarian-split-squat 4×3-5@1, noop:leg-curl 2×8-12@2, noop:calf-raise 2×8-12@2, exdb:0472 2×45s@2
+week 12: 129 min
+  1 strength hard 25' Push | noop:barbell-bench-press 2×3-5@1, noop:overhead-press 2×3-5@1, exdb:0095 1×8-12@2, exdb:0201 1×8-12@2
+  2 strength hard 25' Pull | exdb:0017 2×3-5@1, exdb:0027 2×3-5@1, noop:barbell-curl 1×8-12@2, noop:plank 1×45s@2
+  4 strength hard 25' Legs | noop:back-squat 2×3-5@1, noop:deadlift 2×3-5@1, noop:leg-extension 1×8-12@2, noop:calf-raise 1×8-12@2
+  5 strength hard 27' Upper | exdb:0289 2×3-5@1, noop:lat-pulldown 2×3-5@1, exdb:0178 1×8-12@2, noop:barbell-curl 1×8-12@2, exdb:0201 1×8-12@2
+  6 strength hard 27' Lower | noop:hip-thrust 2×3-5@1, noop:bulgarian-split-squat 2×3-5@1, noop:leg-curl 1×8-12@2, noop:calf-raise 1×8-12@2, exdb:0472 1×45s@2
+content 2bb17b41958d7de
+
+## minimal: 32 min a week, 12 weeks
+phases accumulation×4 intensification×4 realization×4
+coverage strength 0.69, muscle 0.10
+gives up strength, muscle
+week 1: 32 min
+  1 strength hard 16' Full body A | noop:back-squat 1×8-12@3, noop:barbell-bench-press 1×8-12@3, exdb:0027 1×8-12@3
+  4 strength hard 16' Full body B | noop:deadlift 1×8-12@3, noop:overhead-press 1×8-12@3, exdb:0017 1×8-12@3
+week 2: 32 min
+  1 strength hard 16' Full body A | noop:back-squat 1×8-12@3, noop:barbell-bench-press 1×8-12@3, exdb:0027 1×8-12@3
+  4 strength hard 16' Full body B | noop:deadlift 1×8-12@3, noop:overhead-press 1×8-12@3, exdb:0017 1×8-12@3
+week 3: 32 min
+  1 strength hard 16' Full body A | noop:back-squat 1×8-12@3, noop:barbell-bench-press 1×8-12@3, exdb:0027 1×8-12@3
+  4 strength hard 16' Full body B | noop:deadlift 1×8-12@3, noop:overhead-press 1×8-12@3, exdb:0017 1×8-12@3
+week 4: 18 min
+  1 strength hard 9' Full body A | noop:back-squat 1×8-12@3, noop:barbell-bench-press 1×8-12@3, exdb:0027 1×8-12@3
+  4 strength hard 9' Full body B | noop:deadlift 1×8-12@3, noop:overhead-press 1×8-12@3, exdb:0017 1×8-12@3
+week 5: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@2, noop:barbell-bench-press 1×3-5@2, exdb:0027 1×3-5@2
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@2, noop:overhead-press 1×3-5@2, exdb:0017 1×3-5@2
+week 6: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@2, noop:barbell-bench-press 1×3-5@2, exdb:0027 1×3-5@2
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@2, noop:overhead-press 1×3-5@2, exdb:0017 1×3-5@2
+week 7: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@2, noop:barbell-bench-press 1×3-5@2, exdb:0027 1×3-5@2
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@2, noop:overhead-press 1×3-5@2, exdb:0017 1×3-5@2
+week 8: 22 min
+  1 strength hard 11' Full body A | noop:back-squat 1×3-5@2, noop:barbell-bench-press 1×3-5@2, exdb:0027 1×3-5@2
+  4 strength hard 11' Full body B | noop:deadlift 1×3-5@2, noop:overhead-press 1×3-5@2, exdb:0017 1×3-5@2
+week 9: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@1, noop:barbell-bench-press 1×3-5@1, exdb:0027 1×3-5@1
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@1, noop:overhead-press 1×3-5@1, exdb:0017 1×3-5@1
+week 10: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@1, noop:barbell-bench-press 1×3-5@1, exdb:0027 1×3-5@1
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@1, noop:overhead-press 1×3-5@1, exdb:0017 1×3-5@1
+week 11: 40 min
+  1 strength hard 20' Full body A | noop:back-squat 1×3-5@1, noop:barbell-bench-press 1×3-5@1, exdb:0027 1×3-5@1
+  4 strength hard 20' Full body B | noop:deadlift 1×3-5@1, noop:overhead-press 1×3-5@1, exdb:0017 1×3-5@1
+week 12: 22 min
+  1 strength hard 11' Full body A | noop:back-squat 1×3-5@1, noop:barbell-bench-press 1×3-5@1, exdb:0027 1×3-5@1
+  4 strength hard 11' Full body B | noop:deadlift 1×3-5@1, noop:overhead-press 1×3-5@1, exdb:0017 1×3-5@1
+content 57666c4ba3be3a9f

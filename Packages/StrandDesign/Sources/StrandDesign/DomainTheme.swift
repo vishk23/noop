@@ -14,6 +14,23 @@ public enum DomainTheme: String, CaseIterable, Sendable {
     case rest
     case stress
 
+    /// The score's own name: WHOOP's English name (Recovery, Strain, Sleep) in every language, or the app
+    /// language's word while `ScoreNaming.inAppLanguageKey` is on. See `ScoreNaming` for why.
+    ///
+    /// It lives here, beside the colours, because BOTH Today screens (`TodayView` and
+    /// `LiquidTodayView`) name these scores and they had already drifted: the Liquid hero said one name
+    /// while its own metric tile 300 points below said another. One source, so that cannot happen again.
+    ///
+    /// `.stress` is not one of the three. It is an ordinary metric name and stays translated.
+    public var productName: String {
+        guard let english = ScoreNaming.englishName(self) else {
+            return String(localized: "Stress", bundle: .module)
+        }
+        // The app's `ScoreNames` table answers while the switch is on; without it the English name stands.
+        guard ScoreNaming.inAppLanguage() else { return english }
+        return Bundle.main.localizedString(forKey: english, value: english, table: ScoreNaming.tableName)
+    }
+
     /// The dominant accent colour for the world.
     public var color: Color {
         switch self {

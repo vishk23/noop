@@ -35,7 +35,18 @@ struct IntelligenceView: View {
                        // frosted cards below sit on the opaque canvas and stay legible.
                        topBackground: liquidScaffoldSky()) {
             if let f = forecast { forecastCard(f) }
-            explainerCard
+            if NoopVisualStyle.skin == .forge {
+                NoopCard {
+                    DisclosureGroup {
+                        explainerCard
+                    } label: {
+                        Text("How this works").font(StrandFont.subhead.weight(.semibold)).foregroundStyle(StrandPalette.textPrimary)
+                    }
+                    .tint(StrandPalette.textSecondary)
+                }
+            } else {
+                explainerCard
+            }
             if intelligence.computing {
                 NoopCard(padding: 20, tint: StrandPalette.chargeColor) {
                     HStack(spacing: NoopMetrics.rowSpacing) {
@@ -92,10 +103,15 @@ struct IntelligenceView: View {
                 }
             }
         }
+        .pagePicture("brain.head.profile", accent: "sparkles", tint: StrandPalette.metricPurple)
         .task { if intelligence.results.isEmpty { await intelligence.analyzeRecent() } }
         .toolbar {
             ToolbarItem {
-                Button { Task { await intelligence.analyzeRecent() } } label: {
+                // `allowDayReuse: false`: this button is a person saying "do it again", the same intent as
+                // Settings' "Reanalyze the last 21 days". Reuse is the right DEFAULT for the automatic
+                // paths, but honouring it here would make the button a no-op on exactly the days the
+                // person is staring at and doubting.
+                Button { Task { await intelligence.analyzeRecent(allowDayReuse: false) } } label: {
                     Label("Recompute", systemImage: "arrow.clockwise")
                 }
                 .disabled(intelligence.computing)
@@ -203,17 +219,17 @@ struct IntelligenceView: View {
                         .accessibilityHidden(true)
                     Text("How this works").font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
                 }
-                Text("Charge weighs your HRV against your personal baseline (~55%), resting heart rate (~20%), rest quality (~15%), respiration (~5%) and skin-temperature deviation (~5%). Effort is a 0-\(UnitFormatter.effortScaleMax(effortScale)) cardiovascular load from time in heart-rate zones. Rest is staged from movement and heart rate. Everything is computed here from the strap's raw data. It works for any day NOOP collected raw streams.")
+                Text("Charge weighs your HRV against your personal baseline (~55%), resting heart rate (~20%), rest quality (~15%), respiration (~5%) and skin-temperature deviation (~5%). Effort is a 0-\(UnitFormatter.effortScaleMax(effortScale)) cardiovascular load in which each minute of heart rate counts for more the closer it sits to your maximum. Rest is staged from movement and heart rate. Everything is computed here from the strap's raw data. It works for any day NOOP collected raw streams.")
                     .font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 // The Charge model made concrete — the five weighted inputs, each its own metric accent.
                 VStack(alignment: .leading, spacing: NoopMetrics.cardInnerSpacing) {
                     Text("Charge model").strandOverline()
-                    weightRow(String(localized: "Heart-rate variability"), "~55%", fraction: 0.55, color: StrandPalette.metricPurple)
-                    weightRow(String(localized: "Resting heart rate"), "~20%", fraction: 0.20, color: StrandPalette.metricRose)
-                    weightRow(String(localized: "Rest quality"), "~15%", fraction: 0.15, color: StrandPalette.metricCyan)
-                    weightRow(String(localized: "Respiration"), "~5%", fraction: 0.05, color: StrandPalette.accent)
-                    weightRow(String(localized: "Skin-temperature deviation"), "~5%", fraction: 0.05, color: StrandPalette.metricAmber)
+                    weightRow(String(localized: "Heart-rate variability"), UnitFormatter.percentText("~55"), fraction: 0.55, color: StrandPalette.metricPurple)
+                    weightRow(String(localized: "Resting heart rate"), UnitFormatter.percentText("~20"), fraction: 0.20, color: StrandPalette.metricRose)
+                    weightRow(String(localized: "Rest quality"), UnitFormatter.percentText("~15"), fraction: 0.15, color: StrandPalette.metricCyan)
+                    weightRow(String(localized: "Respiration"), UnitFormatter.percentText("~5"), fraction: 0.05, color: StrandPalette.accent)
+                    weightRow(String(localized: "Skin-temperature deviation"), UnitFormatter.percentText("~5"), fraction: 0.05, color: StrandPalette.metricAmber)
                     HStack {
                         Text(String(localized: "Effort")).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
                         Spacer()
@@ -258,7 +274,7 @@ struct IntelligenceView: View {
                             .frame(width: 24, height: 24)
                             .accessibilityHidden(true)
                     }
-                    Text(d.day).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                    Text(NoopVisualStyle.skin == .forge ? forgeDayTitle(d.day) : d.day).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
                     Spacer()
                     // A3: the existing per-day Charge confidence as a small dot + tier tag pill
                     // (CALIBRATING / EST. / REL.) next to the source badge. Pure presentation of
@@ -275,8 +291,8 @@ struct IntelligenceView: View {
                     SourceBadge("\(d.source.badge)",
                                 tint: d.source == .computed ? StrandPalette.chargeColor : StrandPalette.accent)
                 }
-                HStack(spacing: 0) {
-                    stat(String(localized: "Charge"), d.recovery.map { "\(Int($0.rounded()))%" } ?? "—",
+                HStack(spacing: NoopVisualStyle.skin == .forge ? 6 : 0) {
+                    stat(String(localized: "Charge"), d.recovery.map { UnitFormatter.percent($0) } ?? "—",
                          d.recovery.map { StrandPalette.recoveryColor($0) } ?? StrandPalette.textSecondary)
                     stat(String(localized: "Effort"), d.strain.map { UnitFormatter.effortDisplay($0, scale: effortScale) } ?? "—",
                          d.strain.map { StrandPalette.strainColor($0) } ?? StrandPalette.textSecondary)
@@ -296,7 +312,7 @@ struct IntelligenceView: View {
                 // A1: "What shaped it" , one row per engine-supplied Charge driver. Gated on a non-empty
                 // list so a cold-start / calibrating night (no real contributions to attribute) shows
                 // nothing here rather than a fake breakdown. A5's relative skin-temp marker rides at the
-                // foot when the night carries one.
+                // foot only when no driver row already reports the night's skin temperature.
                 if !d.drivers.isEmpty {
                     ChargeBreakdownSection(drivers: d.drivers,
                                            confidence: d.confidence,
@@ -305,6 +321,12 @@ struct IntelligenceView: View {
                 }
             }
         }
+    }
+
+    /// "Mon, 2 Nov" in the reader's language for the new design's rows.
+    private func forgeDayTitle(_ day: String) -> String {
+        guard let date = Self.dayFmt.date(from: day) else { return day }
+        return date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(AppLanguage.activeLocale))
     }
 
     private func stat(_ label: String, _ value: String, _ color: Color) -> some View {
@@ -322,7 +344,7 @@ struct IntelligenceView: View {
             // Scaled rather than truncated, matching how the value directly beneath is treated: "CHARG…"
             // reads worse than a slightly smaller "CHARGE". Larger Dynamic Type is where this bites, so
             // the floor has to leave room for the longest label at the widest text size.
-            Text(label.uppercased())
+            Text(NoopVisualStyle.skin == .forge ? label : label.uppercased())
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
                 .lineLimit(1)

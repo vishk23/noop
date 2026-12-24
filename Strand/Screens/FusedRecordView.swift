@@ -80,7 +80,7 @@ struct FusedRecordView: View {
 
     var body: some View {
         ScreenScaffold(
-            title: "Your Data, Fused",
+            title: "Values by source",
             subtitle: subtitle
         ) {
             VStack(alignment: .leading, spacing: NoopMetrics.gap) {
@@ -127,10 +127,19 @@ struct FusedRecordView: View {
     }
 
     private var subtitle: LocalizedStringKey {
+        // Whole sentences per platform: a substituted "this device" cannot take the case a language needs
+        // after its preposition.
+        #if os(macOS)
         if isMultiSource {
             return "\(dayLabel) · best signal per metric, from \(record.contributingSourceCount) sources. Everything stays on \(deviceNoun)."
         }
         return "\(dayLabel) · your record, on \(deviceNoun)."
+        #else
+        if isMultiSource {
+            return "\(dayLabel) · best signal per metric. Everything stays on your iPhone. Sources: \(record.contributingSourceCount)"
+        }
+        return "\(dayLabel) · your record, kept on your iPhone."
+        #endif
     }
 
     /// "this Mac" / "this device" without pulling in the app's Platform helper (keeps the view's deps
@@ -172,7 +181,7 @@ struct FusedRecordView: View {
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
                 .accessibilityHidden(true)
-            Text("Fused on \(deviceNoun). Nothing leaves it: no account, no cloud.")
+            Text("Fused locally. Nothing leaves the device: no account, no cloud.")
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
             Spacer(minLength: 0)
@@ -431,7 +440,7 @@ enum FusionFormat {
         case .hrv:
             return "\(Int(v.rounded())) ms"
         case .spo2:
-            return "\(Int(v.rounded()))%"
+            return UnitFormatter.percent(v)
         case .skinTemp:
             // #111/#622: this column is BIMODAL — CSV/Health imports carry an ABSOLUTE wrist °C (~30-35),
             // the live BLE pipeline a signed DEVIATION from baseline. Fusion is the one screen that can
@@ -447,16 +456,19 @@ enum FusionFormat {
             return "\(integerGrouped(v)) kcal"
         case .other:
             // Unknown unit: a trimmed number, no fake unit.
-            return v == v.rounded() ? "\(Int(v))" : String(format: "%.1f", v)
+            return v == v.rounded() ? "\(Int(v))" : UnitFormatter.localizedMark(String(format: "%.1f", v))
         }
     }
 
-    /// "8,420" — grouped integer.
-    private static func integerGrouped(_ v: Double) -> String {
+    private static let integerFormatter: NumberFormatter = {
         let f = NumberFormatter()
         f.numberStyle = .decimal
         f.maximumFractionDigits = 0
-        return f.string(from: NSNumber(value: v.rounded())) ?? "\(Int(v.rounded()))"
+        return f
+    }()
+    /// "8,420" — grouped integer.
+    private static func integerGrouped(_ v: Double) -> String {
+        integerFormatter.string(from: NSNumber(value: v.rounded())) ?? "\(Int(v.rounded()))"
     }
 
     /// "7h 12m" from a minutes value; "52m" under an hour; "0m" for nothing.

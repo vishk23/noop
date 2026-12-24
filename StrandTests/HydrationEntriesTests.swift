@@ -24,6 +24,14 @@ final class HydrationEntriesTests: XCTestCase {
         XCTAssertTrue(HydrationEntries.adding([], amountMl: -50).isEmpty)
     }
 
+    /// A drink from the watch carries its write id; the same id twice is one row.
+    func testAddingTheSameIdTwiceKeepsOneRow() {
+        let id = UUID()
+        let once = HydrationEntries.adding([], amountMl: 250, id: id)
+        let twice = HydrationEntries.adding(once, amountMl: 250, id: id)
+        XCTAssertEqual(twice.map(\.id), [id])
+    }
+
     // MARK: - total
 
     func testTotalSumsAmounts() {

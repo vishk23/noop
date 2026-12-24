@@ -1,5 +1,6 @@
 import SwiftUI
 import StrandDesign
+import StrandCore
 import WhoopStore
 import OuraProtocol
 
@@ -86,6 +87,8 @@ struct AddDeviceWizard: View {
     enum OuraStep { case gate, prep, pick, confirm, adopting, failed }
 
     @State private var step: Step = .type
+    /// The experimental brands are offered only with their Lab switch (decision 13).
+    @AppStorage(PuffinExperiment.experimentalDevicesKey) private var experimentalDevicesEnabled = false
     @State private var type: DeviceType?
     /// The Oura sub-flow step (only meaningful while `type == .oura`). Reset to `.gate` on each Oura entry.
     @State private var ouraStep: OuraStep = .gate
@@ -109,6 +112,9 @@ struct AddDeviceWizard: View {
     @State private var pickedOura: (ring: OuraLiveSource.DiscoveredRing, gen: OuraRingGen)?
 
     @State private var nameDraft = ""
+    /// WHOOP only: the new strap replaces the one already paired, so it takes over that entry and its
+    /// history instead of becoming a second card. Off for a second person's strap.
+    @State private var replacesWhoop = true
     /// After registering, ask whether to make the new device active.
     @State private var askMakeActive = false
 
@@ -138,10 +144,10 @@ struct AddDeviceWizard: View {
     /// for real on `finishAdd`, where the registered `PairedDevice` carries the ring generation. Built once.
     @StateObject private var ouraScanner: OuraLiveSource
 
-    /// - Parameter startAt: DEBUG-only deep-link into a specific (type, step) so a seeded simulator build
-    ///   can screenshot one wizard step deterministically (e.g. the Oura onboarding gate) without tapping
-    ///   through. nil in production: the wizard starts on the type list. Pre-seeds the `@State` so the first
-    ///   render is already on that step.
+    /// - Parameter startAt: deep-link into a specific (type, step). The setup's Oura step opens the Oura
+    ///   takeover at its consent gate with `(.oura, .type)`; DEBUG demo screens use it to screenshot one
+    ///   wizard step without tapping through. nil otherwise: the wizard starts on the type list. Pre-seeds
+    ///   the `@State` so the first render is already on that step.
     init(live: LiveState, onClose: @escaping () -> Void,
          startAt: (type: DeviceType, step: Step)? = nil) {
         self.onClose = onClose
@@ -176,8 +182,12 @@ struct AddDeviceWizard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider().overlay(StrandPalette.hairline)
+            if NoopVisualStyle.skin == .forge {
+                forgeHeader
+            } else {
+                header
+                Divider().overlay(StrandPalette.hairline)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: NoopMetrics.gap) {
                     if type == .oura {
@@ -202,7 +212,8 @@ struct AddDeviceWizard: View {
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(StrandPalette.surfaceBase)
+        .background { if NoopVisualStyle.skin != .forge { StrandPalette.surfaceBase } }
+        .forgeScreenBackground()
         // Stop whichever scan is live whenever the sheet goes away (belt-and-braces alongside the
         // per-transition stops below) so neither central keeps scanning after dismiss.
         .onDisappear { stopAllScans() }
@@ -278,6 +289,57 @@ struct AddDeviceWizard: View {
         .padding(20)
     }
 
+    /// The new design's head: Close or Back, where the wearer is, the question in large type.
+    private var forgeHeader: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+            ZStack {
+                if type != .oura {
+                    Text("Step \(forgeStepIndex + 1) of 4")
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
+                HStack {
+                    if showBack {
+                        Button("Back", action: goBack)
+                            .foregroundStyle(StrandPalette.forgeAccent)
+                    }
+                    Spacer()
+                    Button("Close") { stopAllScans(); onClose() }
+                        .foregroundStyle(StrandPalette.forgeAccent)
+                }
+                .font(StrandFont.subhead)
+                .frame(minHeight: 44)
+            }
+            if type != .oura {
+                HStack(spacing: 6) {
+                    ForEach(0..<4, id: \.self) { index in
+                        Capsule()
+                            .fill(index == forgeStepIndex ? StrandPalette.forgeAccent : StrandPalette.surfaceInset)
+                            .frame(width: index == forgeStepIndex ? 22 : 6, height: 6)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(true)
+            }
+            Text(headerTitle).font(StrandFont.title1).foregroundStyle(StrandPalette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let sub = headerSubtitle {
+                Text(sub).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, NoopMetrics.space2)
+    }
+
+    private var forgeStepIndex: Int {
+        switch step {
+        case .type: return 0
+        case .prep: return 1
+        case .pick: return 2
+        case .confirm: return 3
+        }
+    }
+
     /// Back is shown on every step except the very first (the type list) and, on the Oura adopt flow, the
     /// Adopting progress (no back while a key install is in flight). Parity with the Android `showBack`.
     private var showBack: Bool {
@@ -339,21 +401,23 @@ struct AddDeviceWizard: View {
                     subtitle: String(localized: "Treadmill, indoor bike, rower or cross-trainer (Bluetooth FTMS)"))
 
             // EXPERIMENTAL tier — clearly labelled, opt-in, best-effort. Each is honest about what it can
-            // actually read; none fabricates data.
-            Text("Experimental").strandOverline().padding(.top, 8)
-            experimentalTierNote
-            typeRow(.oura, icon: "circle.circle",
-                    title: String(localized: "Oura ring"),
-                    subtitle: String(localized: "Take over your ring locally. Beta. This replaces the Oura app."))
-            typeRow(.amazfit, icon: "waveform.path.ecg.rectangle",
-                    title: "Amazfit / Zepp",
-                    subtitle: String(localized: "Incl. Helio. Live heart rate where the band exposes it. Help us test."))
-            typeRow(.miBand, icon: "waveform.path.ecg",
-                    title: "Xiaomi Mi Band",
-                    subtitle: String(localized: "Live heart rate on bands that don't need pairing. Help us test."))
-            typeRow(.garmin, icon: "applewatch",
-                    title: String(localized: "Garmin watch"),
-                    subtitle: String(localized: "Uses the watch's Broadcast Heart Rate. We'll show you how."))
+            // actually read; none fabricates data. Offered only while the Lab switch is on (decision 13).
+            if experimentalDevicesEnabled {
+                Text("Experimental").strandOverline().padding(.top, 8)
+                experimentalTierNote
+                typeRow(.oura, icon: "circle.circle",
+                        title: String(localized: "Oura ring"),
+                        subtitle: String(localized: "Take over your ring locally. Beta. This replaces the Oura app."))
+                typeRow(.amazfit, icon: "waveform.path.ecg.rectangle",
+                        title: "Amazfit / Zepp",
+                        subtitle: String(localized: "Incl. Helio. Live heart rate where the band exposes it. Help us test."))
+                typeRow(.miBand, icon: "waveform.path.ecg",
+                        title: "Xiaomi Mi Band",
+                        subtitle: String(localized: "Live heart rate on bands that don't need pairing. Help us test."))
+                typeRow(.garmin, icon: "applewatch",
+                        title: String(localized: "Garmin watch"),
+                        subtitle: String(localized: "Uses the watch's Broadcast Heart Rate. We'll show you how."))
+            }
 
             whoopFirstNote
         }
@@ -378,11 +442,20 @@ struct AddDeviceWizard: View {
             }
         } label: {
             HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(StrandFont.title2)
-                    .foregroundStyle(StrandPalette.accent)
-                    .frame(width: 30)
-                    .accessibilityHidden(true)
+                if NoopVisualStyle.skin == .forge {
+                    Image(systemName: icon)
+                        .font(StrandFont.title2)
+                        .foregroundStyle(forgeTint(t))
+                        .frame(width: 56, height: 56)
+                        .background(forgeTint(t).opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: icon)
+                        .font(StrandFont.title2)
+                        .foregroundStyle(StrandPalette.accent)
+                        .frame(width: 30)
+                        .accessibilityHidden(true)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(StrandFont.headline)
                         .foregroundStyle(StrandPalette.textPrimary)
@@ -401,6 +474,16 @@ struct AddDeviceWizard: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(title). \(subtitle)")
+    }
+
+    private func forgeTint(_ t: DeviceType) -> Color {
+        switch t {
+        case .whoop5mg, .whoop4: return StrandPalette.chargeColor
+        case .hrStrap: return StrandPalette.metricRose
+        case .gymEquipment: return StrandPalette.effortColor
+        case .oura: return StrandPalette.textSecondary
+        default: return StrandPalette.metricCyan
+        }
     }
 
     // MARK: Step 2 — type-specific prep + guidance
@@ -459,8 +542,8 @@ struct AddDeviceWizard: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(StrandPalette.accent)
+                .buttonStyle(.noopProminent)
+                .appleInspiredTint("deviceSetup")
                 .accessibilityLabel("Scan for \(typeTitle(type))")
             }
         }
@@ -617,8 +700,8 @@ struct AddDeviceWizard: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(StrandPalette.accent)
+        .buttonStyle(.noopProminent)
+        .appleInspiredTint("deviceSetup")
         .disabled(!ouraConsented)
         .accessibilityHint("Continue to get your ring ready")
 
@@ -652,16 +735,16 @@ struct AddDeviceWizard: View {
         // One-owner heads-up, amber (mirrors the WHOOP single-connection warning).
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("A ring talks to one owner at a time.")
                     .font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
                 Text("If the Oura app is still running it will hold the ring and adoption will fail. Force-quit Oura, then scan.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -698,8 +781,8 @@ struct AddDeviceWizard: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(StrandPalette.accent)
+        .buttonStyle(.noopProminent)
+        .appleInspiredTint("deviceSetup")
         .accessibilityLabel("Scan for your Oura ring")
     }
 
@@ -712,11 +795,11 @@ struct AddDeviceWizard: View {
 
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "key.horizontal")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             Text("If you extracted your ring's 16-byte key from a previous Oura setup, NOOP can talk to the ring with that key without resetting it, so the Oura app keeps working too. NOOP does not extract keys for you and cannot help you find one. If you do not know what this means, go back and use the standard setup or file import.")
                 .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -744,7 +827,7 @@ struct AddDeviceWizard: View {
         }
         Text("NOOP stores this key only on this device, in the same place it stores your paired bands.")
             .font(StrandFont.footnote)
-            .foregroundStyle(StrandPalette.textTertiary)
+            .foregroundStyle(StrandPalette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
 
         Button {
@@ -756,8 +839,8 @@ struct AddDeviceWizard: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(StrandPalette.accent)
+        .buttonStyle(.noopProminent)
+        .appleInspiredTint("deviceSetup")
         .disabled(ouraKeyBytes == nil)
         .accessibilityLabel("Scan for your Oura ring")
 
@@ -827,7 +910,7 @@ struct AddDeviceWizard: View {
                 }
                 Text("Beta. * is an on-device estimate. Skin temp is a trend versus your own baseline, steps are a raw motion count, and HRV needs you to be still. No Oura Readiness or SpO2 percentage comes off the ring (import an Oura file for those).")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(16)
@@ -855,12 +938,12 @@ struct AddDeviceWizard: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(StrandPalette.accent)
+                .buttonStyle(.noopProminent)
+                .appleInspiredTint("deviceSetup")
                 .accessibilityLabel("Connect to this ring")
                 Text("Both NOOP and the Oura app can use a ring you own by key, but only one can hold the Bluetooth link at a time.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.textTertiary)
+                    .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 // Destructive (key install): raise the SECOND irreversible "Take over this ring?" confirm.
@@ -889,7 +972,7 @@ struct AddDeviceWizard: View {
     @ViewBuilder private var ouraAdoptingFace: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                ProgressView().tint(StrandPalette.accent)
+                ProgressView().appleInspiredTint("deviceSetup")
                 Text("Taking over your ring")
                     .font(StrandFont.headline)
                     .foregroundStyle(StrandPalette.textPrimary)
@@ -914,7 +997,7 @@ struct AddDeviceWizard: View {
             Text("We could not take over this ring.")
                 .font(StrandFont.headline)
                 .foregroundStyle(StrandPalette.textPrimary)
-            Text(model.ouraNeedsPairing ?? "The most common cause is the ring was not fully reset in the Oura app, or the Oura app is still running. Reset the ring again, force-quit Oura, then try once more. If it keeps failing, your ring may be a generation NOOP cannot adopt yet. The ring is not bricked: re-pair it in the Oura app to recover it. You can still use file import.")
+            Text(model.ouraNeedsPairing ?? String(localized: "The most common cause is the ring was not fully reset in the Oura app, or the Oura app is still running. Reset the ring again, force-quit Oura, then try once more. If it keeps failing, your ring may be a generation NOOP cannot adopt yet. The ring is not bricked: re-pair it in the Oura app to recover it. You can still use file import."))
                 .font(StrandFont.subhead)
                 .foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -929,8 +1012,8 @@ struct AddDeviceWizard: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(StrandPalette.accent)
+                .buttonStyle(.noopProminent)
+                .appleInspiredTint("deviceSetup")
                 .accessibilityLabel("Try again")
 
                 Button {
@@ -979,15 +1062,15 @@ struct AddDeviceWizard: View {
     private var ouraBetaBanner: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "flask")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Beta. Read this first.")
                     .font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                 Text("Local Oura support is new and we cannot test every ring here. It may not connect on your ring, and it can change between updates. NOOP never makes up a number. If something does not work, it will tell you plainly.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1049,7 +1132,7 @@ struct AddDeviceWizard: View {
             if type.isWhoop {
                 // Observe BLEManager directly so the list updates as `discoveredWhoops` grows. The
                 // subview holds the @ObservedObject; the wizard owns selection + scan lifecycle.
-                WhoopPickList(ble: model.ble) { strap in
+                WhoopPickList(ble: model.ble, radio: live.strapRadio) { strap in
                     pickedWhoop = strap
                     pickedStrap = nil
                     pickedMachine = nil
@@ -1085,7 +1168,7 @@ struct AddDeviceWizard: View {
                 // Heart-rate strap AND Garmin (Broadcast HR is the standard 0x180D path).
                 HRPickList(scanner: hrScanner) { strap in
                     pickedStrap = strap
-                    clearOtherPicks(except: type ?? .hrStrap)
+                    clearOtherPicks(except: type)
                     nameDraft = strap.name
                     hrScanner.stopScan()
                     step = .confirm
@@ -1137,9 +1220,24 @@ struct AddDeviceWizard: View {
                             in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityLabel("Device name")
 
-            Button("Add") { askMakeActive = true }
-                .buttonStyle(.borderedProminent)
+            if type?.isWhoop == true, hasPairedWhoop {
+                Toggle(isOn: $replacesWhoop) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Replaces my previous WHOOP")
+                            .font(StrandFont.body).foregroundStyle(StrandPalette.textPrimary)
+                        Text(replacesWhoop
+                             ? "Your WHOOP entry and its history carry over to this strap."
+                             : "This strap gets its own entry, for example a second person's strap.")
+                            .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 .tint(StrandPalette.accent)
+            }
+
+            Button("Add") { askMakeActive = true }
+                .buttonStyle(.noopProminent)
+                .appleInspiredTint("deviceSetup")
                 .frame(maxWidth: .infinity)
                 .disabled(nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .padding(.top, 4)
@@ -1147,6 +1245,11 @@ struct AddDeviceWizard: View {
     }
 
     // MARK: Confirm-step derived values
+
+    /// A WHOOP is already bound to a strap, so a new one may be its replacement.
+    private var hasPairedWhoop: Bool {
+        model.deviceRegistry?.devices.contains { SourceCoordinator.isWhoop($0) && $0.peripheralId != nil } == true
+    }
 
     private var confirmName: String {
         let n = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1255,20 +1358,21 @@ struct AddDeviceWizard: View {
         let device: PairedDevice
 
         if let pickedWhoop, let type, let wm = type.whoopModel {
-            // WHOOP: honest live capability set (no calibrated SpO₂ % — import-only; #548);
-            // id namespaced by uuid; model "4.0" / "5.0 MG". Steps only on 5.0/MG.
+            // One WHOOP entry (fork decision 2026-10-03): the picked strap takes over the WHOOP entry
+            // rather than becoming a second card. Only a name the user typed is kept; the model label
+            // is corrected to MG or 5.0 once the strap attests itself.
             let modelLabel = (wm == .whoop4) ? "4.0" : "5.0 MG"
-            device = PairedDevice(
-                id: "whoop-\(pickedWhoop.uuid)",
-                brand: "WHOOP",
-                model: modelLabel,
-                nickname: name,
-                peripheralId: pickedWhoop.uuid,
-                sourceKind: .liveBLE,
-                capabilities: WhoopLiveCapabilities.metrics(forModel: modelLabel),
-                status: .paired,
-                addedAt: now, lastSeenAt: now)
-        } else if let pickedStrap {
+            // The prefilled advertised name is not a choice the user made; only a typed name is kept.
+            let typed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nickname = (typed.isEmpty || typed == confirmAdvertisedName) ? nil : typed
+            model.pairWhoop(peripheralId: pickedWhoop.uuid, model: modelLabel, nickname: nickname,
+                            makeActive: makeActive,
+                            // No strap bound yet: the WHOOP entry is still the empty seed, so it is this strap's.
+                            replaces: replacesWhoop || !hasPairedWhoop)
+            onClose()
+            return
+        }
+        if let pickedStrap {
             // Generic HR strap OR a Garmin broadcasting standard HR. Garmin's brand + id prefix come from
             // the catalog (via the type→brand bridge); it still stores `.liveBLE` (its live HR IS the
             // standard 0x180D path). A non-Garmin strap keeps the advertised-name brand guess + "strap"
@@ -1412,11 +1516,11 @@ struct AddDeviceWizard: View {
     private var experimentalTierNote: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "flask")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             Text("Experimental, best-effort support. We're still testing these, so they might not connect on every device. They never make up data, and they'll tell you honestly when live isn't possible.")
                 .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -1428,11 +1532,11 @@ struct AddDeviceWizard: View {
     private var experimentalNote: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "flask")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             Text("WHOOP 5.0 / MG supports live data and strap history. Protocol-research tools are available separately in Test Centre.")
                 .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -1448,16 +1552,16 @@ struct AddDeviceWizard: View {
     private var singleConnectionWarning: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(StrandPalette.statusWarning)
+                .foregroundStyle(StrandPalette.statusWarningForeground)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Your WHOOP only talks to one phone at a time.")
                     .font(StrandFont.subhead)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
                 Text("Force-quit the official WHOOP app first, or pairing may fail.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
@@ -1477,7 +1581,7 @@ struct AddDeviceWizard: View {
                 .accessibilityHidden(true)
             Text("WHOOP is NOOP's primary, fully-supported band. Other heart-rate straps stream live heart rate and HRV, but not WHOOP's deeper sleep and recovery data.")
                 .font(StrandFont.footnote)
-                .foregroundStyle(StrandPalette.textTertiary)
+                .foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 10)
@@ -1496,14 +1600,17 @@ struct AddDeviceWizard: View {
 /// surfaces straps in `discoveredWhoops`. Pure UI — selection + scan lifecycle live in the wizard.
 private struct WhoopPickList: View {
     @ObservedObject var ble: BLEManager
+    let radio: StrapRadioState
     let onSelect: ((uuid: String, name: String, rssi: Int)) -> Void
     let onRescan: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
-            ScanStatusBar(searching: true, onRescan: onRescan)
+            ScanStatusBar(searching: !radio.isProblem, onRescan: onRescan)
             let found = ble.discoveredWhoops.sorted { $0.rssi > $1.rssi }
-            if found.isEmpty {
+            if radio.isProblem {
+                StrapRadioNotice(radio: radio)
+            } else if found.isEmpty {
                 SearchingCard(whoopHint: true)
             } else {
                 ForEach(found, id: \.uuid) { strap in
@@ -1618,7 +1725,7 @@ private struct OuraPickList: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "info.circle")
-                            .foregroundStyle(StrandPalette.statusWarning)
+                            .foregroundStyle(StrandPalette.statusWarningForeground)
                             .accessibilityHidden(true)
                         Text(msg)
                             .font(StrandFont.body)
@@ -1626,8 +1733,8 @@ private struct OuraPickList: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Button("Use file import") { onUseImport() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(StrandPalette.accent)
+                        .buttonStyle(.noopProminent)
+                        .appleInspiredTint("deviceSetup")
                         .accessibilityLabel("Use file import for Oura")
                 }
                 .padding(16)
@@ -1638,7 +1745,7 @@ private struct OuraPickList: View {
                     SearchingCard()
                     Text("Not showing up? Make sure you reset the ring in the Oura app and force-quit it, then tap Rescan. A ring still owned by Oura will not list here.")
                         .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
+                        .foregroundStyle(StrandPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
@@ -1680,7 +1787,7 @@ private struct SearchingCard: View {
     var whoopHint: Bool = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ProgressView().tint(StrandPalette.accent)
+            ProgressView().appleInspiredTint("deviceSetup")
             Text("Searching…")
                 .font(StrandFont.body)
                 .foregroundStyle(StrandPalette.textPrimary)
@@ -1691,7 +1798,7 @@ private struct SearchingCard: View {
             if whoopHint {
                 Text("Not showing up? The official WHOOP app may still be holding it. Force-quit that app, then tap Rescan.")
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1739,6 +1846,7 @@ private struct DiscoveredRow: View {
     let model = AppModel()
     return AddDeviceWizard(live: model.live, onClose: {})
         .environmentObject(model)
+        .environmentObject(model.liveHR)
         .environmentObject(model.live)
         .frame(width: 480, height: 760)
         .background(StrandPalette.surfaceBase)

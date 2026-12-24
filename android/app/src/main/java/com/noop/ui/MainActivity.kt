@@ -13,15 +13,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewModelScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,6 +37,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.noop.BuildConfig
@@ -46,6 +50,7 @@ import com.noop.data.WhoopRepository
 import com.noop.push.SelfHostedPushScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -57,9 +62,20 @@ import kotlinx.coroutines.flow.distinctUntilChanged
  * dark-only, so we draw edge-to-edge over the near-black [Palette.surfaceBase].
  */
 class MainActivity : ComponentActivity() {
+    private companion object {
+        /** Set when this process's Room adoption failed, so the app opens; the next start tries again. */
+        @Volatile var skipRoomAdoption = false
+    }
+
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguagePrefs.wrap(newBase))
+    }
+
+    /** A turned phone, a resized window and the dark mode change the pages in place, so nothing typed or running is lost. */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        (resources as? ScoreNamesResources)?.follow()
+        super.onConfigurationChanged(newConfig)
     }
 
     private val permissionLauncher =
@@ -68,8 +84,86 @@ class MainActivity : ComponentActivity() {
             // the UI simply reflects connection state. No blocking here.
         }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        com.noop.notif.SessionRatingNavigation.accept(intent)
+        com.noop.widget.WeightNavigation.accept(intent)
+        com.noop.widget.ScoreNavigation.accept(intent)
+        com.noop.widget.WidgetPageNavigation.accept(intent)
+        com.noop.notif.JournalNavigation.accept(intent)
+        com.noop.ui.forge.FoodBlockShare.accept(intent)
+        com.noop.notif.StressCheckInNotifier.accept(intent)
+        com.noop.notif.TrainingNotificationOpen.accept(this, intent)
+        com.noop.notif.NotificationOpen.accept(intent)
+    }
+
+    /** The weight widgets follow the app to the front, as iOS's do (`WeightWidgets.refresh`). */
+    override fun onResume() {
+        super.onResume()
+        // The phone's language, region or 24-hour switch may have changed in its settings meanwhile.
+        lifecycleScope.launch {
+            runCatching {
+                if (com.noop.core.CoreShadow.conventionsChanged(applicationContext)) AppLanguagePrefs.applyToCore(applicationContext)
+            }
+        }
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { com.noop.widget.WeightWidgets.refresh(applicationContext) } }
+        // The Log widget's tiles and what it can be set to log.
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { com.noop.widget.QuickLogWidgets.refresh(applicationContext) } }
+        // The fitness and energy widgets too, as the iPhone publishes them with its main glance (2026-11-28).
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { com.noop.widget.FitnessWidgets.refresh(applicationContext) } }
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { com.noop.widget.DayWidgets.refreshEnergy(applicationContext) } }
+        // The launcher's "Log water" and "Rate workout" (iOS's two App Intents), kept current with the app.
+        lifecycleScope.launch(Dispatchers.IO) { com.noop.ui.QuickShortcuts.publish(applicationContext) }
+        // The Studio's session notes are planned again: the plan's rows may have moved while the app was away
+        // (iOS `StrandiOSApp` foreground, `StudioReminderScheduler.replan`).
+        lifecycleScope.launch { runCatching { com.noop.ui.forge.studio.StudioReminderScheduler.replan(applicationContext) } }
+        // The coach memory works its backlog at the daily-use pace while the app is open and, with "always ready",
+        // loads its model now (iOS `semanticMemoryAppBecameActive`).
+        val memorySeq = com.noop.core.CoreCoachMemory.nextLifecycleSeq()
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                com.noop.ai.CoachMemoryModel.installIfPresent(applicationContext)
+                com.noop.core.CoreCoachMemory.appBecameActive(applicationContext, memorySeq)
+            }
+        }
+    }
+
+    /** While NOOP is in front the device state reaches the core whenever it changes (pace rule, as on iOS). */
+    override fun onStart() {
+        super.onStart()
+        runCatching { com.noop.core.CoreCoachMemory.startWatching(applicationContext) }
+        // Food blocks from the agent inbox open in the food preview while NOOP is in front; installing the receiver
+        // hands over what waits in the core's queue, where each stays until its preview closed, so none is lost.
+        com.noop.push.FoodBlockPreviewHandOff.receiver = { com.noop.ui.forge.FoodBlockShare.syncInbox(it) }
+    }
+
+    /** Leaving the app stops the memory's work and releases its model, as iOS does on background. */
+    override fun onStop() {
+        super.onStop()
+        com.noop.push.FoodBlockPreviewHandOff.receiver = null
+        runCatching { com.noop.core.CoreCoachMemory.stopWatching(applicationContext) }
+        val memorySeq = com.noop.core.CoreCoachMemory.nextLifecycleSeq()
+        Thread { runCatching { com.noop.core.CoreCoachMemory.appWentToBackground(memorySeq) } }.start()
+        // What was logged in the app shows on the Log widget the wearer returns to.
+        com.noop.widget.QuickLogWidgets.refreshSoon(applicationContext)
+        // An alarm or wake time changed in the app shows on the Tonight widget.
+        com.noop.widget.TonightWidget.refreshSoon(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Debug capture start `demo_fresh`: the gates passed, nothing seeded. First, before anything opens the core.
+        com.noop.ui.forge.ForgeDemoStart.acceptFresh(this, intent)
+        com.noop.notif.SessionRatingNavigation.accept(intent)
+        com.noop.widget.WeightNavigation.accept(intent)
+        com.noop.widget.ScoreNavigation.accept(intent)
+        com.noop.widget.WidgetPageNavigation.accept(intent)
+        com.noop.notif.JournalNavigation.accept(intent)
+        com.noop.ui.forge.FoodBlockShare.accept(intent)
+        com.noop.notif.StressCheckInNotifier.accept(intent)
+        com.noop.notif.TrainingNotificationOpen.accept(this, intent)
+        com.noop.notif.NotificationOpen.accept(intent)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         // NOTE: `crash` stays RAW here on purpose. acknowledge() fingerprints what it is given, and
         // pendingCrash() fingerprints the stored file — hand it redacted text and the two hashes never
@@ -89,16 +183,55 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        // Fork (DX23876), Android without Room: an earlier build's Room store is handed to the core once, before
+        // any screen reads, and the app restarts so every part of it opens on the adopted store.
+        if (!skipRoomAdoption && com.noop.core.CoreRoomAdoption.pending(this)) {
+            setContent { NoopTheme { DataUpdateScreen() } }
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val outcome = com.noop.core.CoreRoomAdoption.adoptIfNeeded(applicationContext)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (outcome is com.noop.core.CoreRoomAdoption.Outcome.Adopted) {
+                        val ctx = applicationContext
+                        ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+                            ?.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                            ?.let { ctx.startActivity(it) }
+                        Runtime.getRuntime().exit(0)
+                    } else {
+                        // A failed adoption keeps the Room file for the next start; the app opens meanwhile.
+                        android.util.Log.e("MainActivity", "Room adoption did not finish: $outcome")
+                        skipRoomAdoption = true
+                        recreate()
+                    }
+                }
+            }
+            return
+        }
         // Load the saved "Card transparency" so every frosted card renders at the chosen opacity from launch.
         CardAppearance.init(this)
 
-        // Demo build only: preload a full synthetic dataset so every screen is populated
-        // out of the box (no strap, no import). No-op once seeded; never runs on the full app.
-        if (BuildConfig.ENABLE_DEMO) {
+        // Demo build only: a second PAIRED device (Polar H10) so the Devices screen shows WHOOP (Active)
+        // beside a paired strap out of the box. No-op once seeded, or if a real pairing exists.
+        //
+        // The DAYS are NOT seeded here. There is one demo account and the core writes it
+        // (`DemoDataset`, through `CoreRead.open`), the same one the iPhone seeds, so the two phones show
+        // the same figures. Until 2026-11-19 this line ran Kotlin's own `DemoSeeder` into the same store
+        // and whichever reached it first won: on screen that evening the iPhone read HRV 67 ms over a
+        // 46-to-108 range and this phone 76 ms over 53 to 105, from what was supposed to be one account.
+        // Both seeders refuse a store that already holds days, so it was never a conflict, only a race —
+        // and a race decides which account the wearer gets.
+        if (BuildConfig.ENABLE_DEMO && !com.noop.ui.forge.ForgeDemoStart.fresh) {
+            // The demo account's body, from the same shared dataset, because a history without a person
+            // leaves the calorie goal, the zones and the body pages with nothing to start from.
+            //
+            // Written HERE, before the first screen composes, and not on a background thread beside the
+            // rest: the tiles read the profile (through the energy plan) the moment they appear, so a
+            // person that lands a moment later arrives after the reading that needed it. On a fresh demo
+            // install the Nutrition tile and the Food page both showed a day with no goal until the next
+            // launch (2026-11-19). It is a prefs write and one store-free call into the core, in a demo
+            // build only, and it runs once because it refuses a profile anybody has filled in.
+            runCatching { DemoPerson.seedIfUnset(applicationContext) }
             lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { DemoSeeder.seedIfEmpty(WhoopRepository.from(applicationContext)) }
-                // Also seed a 2nd PAIRED device (Polar H10) so the Devices screen shows WHOOP (Active)
-                // + a paired strap out of the box. No-op once seeded / if a real pairing exists.
                 runCatching {
                     DemoSeeder.seedDemoDeviceIfNeeded((application as NoopApplication).deviceRegistry)
                 }
@@ -110,7 +243,14 @@ class MainActivity : ComponentActivity() {
         // appears, notifications when it enables the background keep-alive, so the OS prompt never
         // lands before the screen that justifies it.
         if (NoopPrefs.of(this).getBoolean(NoopPrefs.KEY_ONBOARDED, false)) {
-            requestBlePermissions()
+            // A wearer whose active device is a Health Connect watch has no Bluetooth link to ask for,
+            // so only notifications are pre-warmed (the onboarding skipped the Bluetooth step for them too).
+            lifecycleScope.launch {
+                val active = withContext(Dispatchers.IO) {
+                    runCatching { (application as NoopApplication).deviceRegistry.activeDeviceId() }.getOrNull()
+                }
+                requestBlePermissions(bluetooth = !com.noop.core.CoreHealthPlatform.isActive(active))
+            }
         }
 
         // Re-arm the daily debug export (#510) so its schedule self-heals after a reboot or app update
@@ -121,12 +261,23 @@ class MainActivity : ComponentActivity() {
         // K5: self-heal the scheduled Coach morning-brief job (no-op when off / already scheduled).
         runCatching { CoachBriefScheduler.reschedule(applicationContext) }
 
+        // The coach memory's night run while charging (iOS `SemanticMemoryBackgroundTask`).
+        runCatching { com.noop.ai.CoachMemoryScheduler.reschedule(applicationContext) }
+
+        // The coach's daily check-in and plan reminders (`CoachCheckIn`, `PlanReminder`): re-armed after a reboot
+        // or update, and in "When I wake up" mode the wake time is learned again on every launch, as iOS does.
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { CoachReminders.refreshOnLaunch(applicationContext) } }
+
         // Backup & Sync (#791): self-heal the daily auto-backup schedule (no-op when off / no folder),
         // and run a DEFERRED on-launch catch-up backup. Must-fix #4: the catch-up is gated on the toggle
         // being ON, runs fully off the main thread on Dispatchers.IO, and is launched AFTER the
         // launch-critical setup so a 100MB+ whole-DB zip can never block app startup. Cheap (two prefs
         // reads) when the feature is off, which is the default.
         runCatching { BackupSync.reschedule(applicationContext) }
+        // The automatic Hevy import: re-arm the worker on the chosen interval (cancelled when off or no key).
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { HevyAutoImportScheduler.reschedule(applicationContext) } }
+        // The automatic intervals.icu runs: re-arm the worker (cancelled without a key or an automatic direction).
+        lifecycleScope.launch(Dispatchers.IO) { runCatching { IntervalsICUAutoScheduler.reschedule(applicationContext) } }
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { BackupSync.catchUpIfDue(applicationContext) }
         }
@@ -149,25 +300,37 @@ class MainActivity : ComponentActivity() {
         // Decode the optional custom background image (if set) + its toggles before first composition so
         // the backdrop is right from the first frame on every tab. No-op when no image is set.
         BackgroundImageStore.load(this)
-        BottomBarStyleStore.load(this)   // #1836: bottom-bar layout choice, default the shipped slot
+        BottomBarStyleStore.load(this)   // the coach master switch, read before the first screen
 
-        setContent {
-            NoopTheme {
-                NoopRoot()
+        // The first screen reads the active device and builds the BLE client, two blocking registry queries to the
+        // core. Resolved off the main thread first: on Main they waited for the core to open its store and the app
+        // was killed as not responding on the first launch after an update (field ANR, 2026-12-12).
+        val app = application as com.noop.NoopApplication
+        if (app.startupIdsReady) {
+            setContent { NoopTheme { WithMigrationOverlay { NoopRoot() } } }
+        } else {
+            val ready = androidx.compose.runtime.mutableStateOf(false)
+            setContent { NoopTheme { WithMigrationOverlay { if (ready.value) NoopRoot() else StartupWait() } } }
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { app.warmStartupIds() }
+                    .onFailure { android.util.Log.w("MainActivity", "startup ids not warmed; resolving on first read", it) }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { ready.value = true }
             }
         }
     }
 
     /** Request the BLE permissions appropriate to the running OS version. */
-    private fun requestBlePermissions() {
+    private fun requestBlePermissions(bluetooth: Boolean = true) {
         val needed = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                // Android 12+: granular Bluetooth permissions.
-                add(Manifest.permission.BLUETOOTH_SCAN)
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            } else {
-                // Pre-12: location is required for BLE scanning.
-                add(Manifest.permission.ACCESS_FINE_LOCATION)
+            if (bluetooth) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    // Android 12+: granular Bluetooth permissions.
+                    add(Manifest.permission.BLUETOOTH_SCAN)
+                    add(Manifest.permission.BLUETOOTH_CONNECT)
+                } else {
+                    // Pre-12: location is required for BLE scanning.
+                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
@@ -190,17 +353,21 @@ private fun CrashRecoveryScreen(crash: String, onContinue: () -> Unit) {
     val shown = remember(crash) { com.noop.ble.redactStrapLogPii(crash) }
     Surface(Modifier.fillMaxSize(), color = Palette.surfaceBase) {
         Column(
-            Modifier.padding(horizontal = 20.dp, vertical = 32.dp).verticalScroll(rememberScrollState()),
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 20.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(stringResource(R.string.crash_recovery_title), style = NoopType.title1, color = Palette.textPrimary)
             Text(stringResource(R.string.crash_recovery_body), style = NoopType.body, color = Palette.textSecondary)
-            Button(onClick = { clipboard.setText(AnnotatedString(shown)) }) {
-                Text(stringResource(R.string.crash_recovery_copy))
-            }
-            Button(onClick = onContinue) {
-                Text(stringResource(R.string.crash_recovery_continue))
-            }
+            // Opening the app again is what almost everyone wants here; the report is the second choice.
+            NoopButton(stringResource(R.string.crash_recovery_continue), onClick = onContinue)
+            NoopButton(
+                stringResource(R.string.crash_recovery_copy),
+                kind = NoopButtonKind.Secondary,
+                onClick = { clipboard.setText(AnnotatedString(shown)) },
+            )
             SelectionContainer {
                 Text(shown, style = NoopType.caption, color = Palette.textSecondary)
             }
@@ -240,7 +407,7 @@ internal fun appLaunchIntent(context: Context): Intent =
 //                                             user who just read the expectations doesn't ALSO
 //                                             get the changelog popped at them.
 //   onboarded && lastSeen != CURRENT_VERSION → existing user who updated: show WhatsNewSheet once,
-//                                             over the live AppRoot, until they dismiss it.
+//                                             over the Forge app, until they dismiss it.
 //
 // SharedPreferences isn't reactive, so each value is read once into a remembered
 // mutableState and writes go through .edit().apply() + a state update to recompose.
@@ -293,6 +460,9 @@ object NoopPrefs {
      *  device), so it ships behind a default-off toggle per the derived-biosignal rule (CLAUDE.md).
      *  Mirrors iOS `PuffinExperiment.spo2CandidateDisplayKey`. */
     const val KEY_SPO2_CANDIDATE_DISPLAY = "noop.spo2CandidateDisplay"
+    /** The Lab switch that shows the WHOOP 4.0's unconfirmed blood oxygen candidate (#2945). Mirrors iOS
+     *  `PuffinExperiment.whoop4Spo2CandidateKey`. Default off. */
+    const val KEY_WHOOP4_SPO2_CANDIDATE = "noop.whoop4Spo2Candidate"
 
     /** "Personal daytime-stress baseline" (#463). When ON, the intraday stress timeline scores TODAY
      *  against a PERSONAL cross-day rolling baseline (Oura-style `.baselineRelative`) instead of the
@@ -301,28 +471,12 @@ object NoopPrefs {
      *  derived-biosignal rule (CLAUDE.md). Mirrors iOS `PuffinExperiment.stressPersonalBaselineKey`. */
     const val KEY_STRESS_PERSONAL_BASELINE = "noop.stressPersonalBaseline"
 
-    /** Opt-in "Banister Effort" (#1545): score Effort with Banister's EXPONENTIAL TRIMP instead of the
-     *  default Edwards 5-zone summation.
-     *
-     *  Edwards is time-in-zone and pays NOTHING below 50% HRR. A reporter's weightlifting session scored
-     *  1.7 while a walk scored higher — working that back gives a TRIMP of about 1, i.e. the model saw
-     *  essentially no time above the floor for the whole session. An hour held at 45% HRR scores 0.00
-     *  under Edwards and about 43 under Banister: the difference between under-rating intermittent work
-     *  and not seeing it at all.
-     *
-     *  Default OFF and it must stay a choice, not become the default — it re-scores every day in the
-     *  window against a different recipe, so flipping it silently would move a headline metric's whole
-     *  history. Each method maps a theoretical maximum day to exactly 100 via its own log denominator
-     *  ([StrainScorer.logMapDenominator]), so the two share an axis. Mirrors iOS
-     *  `PuffinExperiment.banisterEffortKey`. */
-    const val KEY_BANISTER_EFFORT = "noop.banisterEffort"
 
-    fun banisterEffort(context: Context): Boolean = of(context).getBoolean(KEY_BANISTER_EFFORT, false)
-
-    /** The TRIMP recipe every Effort computation on this device should use. */
-    fun effortMethod(context: Context): com.noop.analytics.StrainScorer.Method =
-        if (banisterEffort(context)) com.noop.analytics.StrainScorer.Method.BANISTER
-        else com.noop.analytics.StrainScorer.Method.EDWARDS
+    /** The TRIMP recipe every Kotlin Effort computation on this device uses. Banister's exponential
+     *  recipe left Apple and the core with AI-32 (2026-10-28); its Android switch went with the old
+     *  settings on 2026-12-08, so a stored `true` no longer counts. */
+    fun effortMethod(@Suppress("UNUSED_PARAMETER") context: Context): com.noop.analytics.StrainScorer.Method =
+        com.noop.analytics.StrainScorer.Method.EDWARDS
 
     /** The calendar day (yyyy-MM-dd) on which the morning-journal nudge was last shown, keeps the
      *  Sleep screen's "Good morning" sheet to at most once per day. */
@@ -458,10 +612,6 @@ object NoopPrefs {
     fun idleThrottleBatteryPct(context: Context): Int =
         clampIdleThrottlePct(of(context).getInt(KEY_IDLE_THROTTLE_BATTERY_PCT, 0))
 
-    fun setIdleThrottleBatteryPct(context: Context, pct: Int) {
-        of(context).edit().putInt(KEY_IDLE_THROTTLE_BATTERY_PCT, clampIdleThrottlePct(pct)).apply()
-    }
-
     /** 0 (off) or 10..30, the range every other battery threshold in this file offers. Anything else is
      *  out of range rather than a smaller/larger preference, so it reads as OFF - failing closed, because
      *  the failure mode of the alternative is a link that keeps dropping. Pure, so it is testable
@@ -593,10 +743,30 @@ object NoopPrefs {
         of(context).edit().putBoolean(KEY_CONTINUOUS_HRV_OVERNIGHT, enabled).apply()
     }
 
-    /** #103: whether the SpO₂ candidate @82 strap estimate is surfaced in the Blood Oxygen tile.
-     *  Default false — the @82 candidate has split cross-device evidence and ships behind a toggle. */
+    /** #103: whether the strap's own nightly blood oxygen is surfaced in the Blood Oxygen tile. Default on, as
+     *  iOS (`PuffinExperiment.spo2CandidateDisplayEnabled`): on a 5.0/MG it is the strap's real saturation. A
+     *  WHOOP 4.0's candidate needs its own Lab switch as well ([whoop4Spo2Candidate]). */
     fun spo2CandidateDisplay(context: Context): Boolean =
-        of(context).getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, false)
+        of(context).getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, true)
+
+    fun whoop4Spo2Candidate(context: Context): Boolean =
+        of(context).getBoolean(KEY_WHOOP4_SPO2_CANDIDATE, false)
+
+    /** Lab "Experimental devices" (decision 13, 2026-12-17), as iOS's `PuffinExperiment.experimentalDevicesKey`: the
+     *  add-device assistant offers Oura, Amazfit and Zepp, Mi Band and Garmin only while this is on. Default off; a
+     *  device already added keeps working either way. */
+    const val KEY_LAB_EXPERIMENTAL_DEVICES = "noopLabExperimentalDevices"
+
+    fun labExperimentalDevices(context: Context): Boolean =
+        of(context).getBoolean(KEY_LAB_EXPERIMENTAL_DEVICES, false)
+
+    fun setLabExperimentalDevices(context: Context, enabled: Boolean) {
+        of(context).edit().putBoolean(KEY_LAB_EXPERIMENTAL_DEVICES, enabled).apply()
+    }
+
+    fun setWhoop4Spo2Candidate(context: Context, enabled: Boolean) {
+        of(context).edit().putBoolean(KEY_WHOOP4_SPO2_CANDIDATE, enabled).apply()
+    }
 
     /**
      * [spo2CandidateDisplay] as a flow that re-emits when the user changes it.
@@ -624,7 +794,7 @@ object NoopPrefs {
             // `key` is @Nullable on modern SDKs — it arrives null when the whole file is cleared, which
             // reads as "everything changed". The null check is required to compile, not just defensive.
             if (key == null || key == KEY_SPO2_CANDIDATE_DISPLAY) {
-                trySend(changed.getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, false))
+                trySend(changed.getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, true))
             }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -633,7 +803,7 @@ object NoopPrefs {
         // would serve a stale value indefinitely, which is the failure this whole function exists to
         // remove. In this order the same interleaving costs at most a duplicate emit, and
         // `distinctUntilChanged` drops it.
-        trySend(prefs.getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, false))
+        trySend(prefs.getBoolean(KEY_SPO2_CANDIDATE_DISPLAY, true))
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }.distinctUntilChanged()
 
@@ -651,9 +821,6 @@ object NoopPrefs {
         of(context).edit().putBoolean(KEY_STRESS_PERSONAL_BASELINE, enabled).apply()
     }
 
-    fun setBanisterEffort(context: Context, enabled: Boolean) {
-        of(context).edit().putBoolean(KEY_BANISTER_EFFORT, enabled).apply()
-    }
 
     /** Whether the strap log is mirrored to logcat. Default false (normal users don't log to adb). */
     fun debugLogging(context: Context): Boolean =
@@ -730,8 +897,9 @@ object NoopPrefs {
         of(context).edit().putBoolean(KEY_BUZZ_WHOOP4_WITH_ALARM, enabled).apply()
     }
 
-    /** Launcher-icon preference (v3 "Titanium & Gold"). false = machined-titanium (.IconDefault,
-     *  the default); true = blued/dark-blue titanium (.IconNavy). The actual swap is done by
+    /** Launcher-icon preference (v3 "Titanium & Gold"). false = the Forge mark on stone (.IconDefault,
+     *  the default, iOS's `AppIcon`); true = the gold loop on navy (.IconNavy, iOS's `AppIcon-Navy`).
+     *  The actual swap is done by
      *  enabling exactly one of the two <activity-alias> entries via PackageManager, this bool just
      *  records the user's choice so the App Icon control reflects it across restarts. */
     const val KEY_APP_ICON_NAVY = "noop.appIconNavy"
@@ -742,20 +910,6 @@ object NoopPrefs {
     fun setAppIconNavy(context: Context, navy: Boolean) {
         of(context).edit().putBoolean(KEY_APP_ICON_NAVY, navy).apply()
     }
-
-    /** #1839: hide the overlay bottom bar while scrolling down, restore it on scrolling up. Default
-     *  ON (#1841). Only meaningful with the overlay layout, where the bar sits over content. */
-    const val KEY_BOTTOM_BAR_AUTO_HIDE = "noop.bottomBarAutoHide"
-
-    /** #1836 follow-up: the bar's glass alpha, as one of eight steps. See [com.noop.ui.alphaForOpacityStep]. */
-    const val KEY_BOTTOM_BAR_OPACITY_STEP = "noop.bottomBarOpacityStep"
-
-    /** #1836 follow-up: how much bigger the bar is drawn, one of [com.noop.ui.BOTTOM_BAR_SCALES]. */
-    const val KEY_BOTTOM_BAR_SCALE = "noop.bottomBarScale"
-
-    /** #1836: draw the bottom bar as an overlay (glass over the screen's backdrop) instead of a reserved
-     *  Scaffold slot. Default ON (#1841), after the overlay was confirmed on a device. */
-    const val KEY_OVERLAY_BOTTOM_BAR = "noop.overlayBottomBar"
 
     /** #1821: Clock format ("system" / "twelveHour" / "twentyFourHour"). Shares its stored vocabulary
      *  with the Apple @AppStorage binding via [com.noop.analytics.ClockFormatPreference]. */
@@ -816,6 +970,16 @@ object NoopPrefs {
         of(context).edit().putInt(KEY_HC_SYNC_HOURS, hours).apply()
     }
 
+    /** How far back an import reads, in months. See `ImportDepth`; a year unless the wearer chose. */
+    const val KEY_IMPORT_MONTHS = "noop.importMonths"
+
+    fun importMonths(context: Context): Long =
+        of(context).getLong(KEY_IMPORT_MONTHS, com.noop.ingest.ImportDepth.DEFAULT.months)
+
+    fun setImportMonths(context: Context, months: Long) {
+        of(context).edit().putLong(KEY_IMPORT_MONTHS, months).apply()
+    }
+
     fun hcLastSync(context: Context): Long =
         of(context).getLong(KEY_HC_LAST_SYNC, 0L)
 
@@ -826,6 +990,7 @@ object NoopPrefs {
     /** Health Connect writeback (NOOP's computed metrics → HC, for other apps). Default OFF. */
     const val KEY_HC_WRITEBACK = "noop.hcWriteback"
     const val KEY_HC_VO2MAX_ASKED = "noop.hcVo2MaxAsked"
+    const val KEY_HC_ROUTE_ASKED = "noop.hcRouteAsked"
 
     /**
      * #1525: have we already asked this install for the VO2 max write permission? Health Connect grants
@@ -837,6 +1002,38 @@ object NoopPrefs {
 
     fun setHcVo2MaxAsked(context: Context, asked: Boolean) {
         of(context).edit().putBoolean(KEY_HC_VO2MAX_ASKED, asked).apply()
+    }
+
+    /** Whether the one-shot ask for writing weigh-ins to Health Connect (2026-11-26) has been made. */
+    const val KEY_HC_WEIGHT_ASKED = "noop.hcWeightAsked"
+    fun hcWeightAsked(context: Context): Boolean = of(context).getBoolean(KEY_HC_WEIGHT_ASKED, false)
+    fun setHcWeightAsked(context: Context, asked: Boolean) {
+        of(context).edit().putBoolean(KEY_HC_WEIGHT_ASKED, asked).apply()
+    }
+
+    /** One switch per kind written to Health Connect ([com.noop.core.CoreHealthWrite]), under the master switch. */
+    private const val KEY_HC_WRITE_KIND = "noop.hcWrite."
+    fun hcWriteKind(context: Context, kind: String, onByDefault: Boolean): Boolean =
+        of(context).getBoolean(KEY_HC_WRITE_KIND + kind, onByDefault)
+    fun setHcWriteKind(context: Context, kind: String, on: Boolean) {
+        of(context).edit().putBoolean(KEY_HC_WRITE_KIND + kind, on).apply()
+    }
+
+    /** Local day to the witness its strap steps were last written under, as JSON. */
+    private const val KEY_HC_STEPS_WRITTEN = "noop.hcStepsWritten"
+    fun hcStepsWritten(context: Context): Map<String, String> = runCatching {
+        val json = org.json.JSONObject(of(context).getString(KEY_HC_STEPS_WRITTEN, null) ?: "{}")
+        json.keys().asSequence().associateWith(json::getString)
+    }.getOrDefault(emptyMap())
+    fun setHcStepsWritten(context: Context, written: Map<String, String>) {
+        of(context).edit().putString(KEY_HC_STEPS_WRITTEN, org.json.JSONObject(written).toString()).apply()
+    }
+
+    /** Like [hcVo2MaxAsked], for the GPS route permission: asked once, a decline is respected. */
+    fun hcRouteAsked(context: Context): Boolean = of(context).getBoolean(KEY_HC_ROUTE_ASKED, false)
+
+    fun setHcRouteAsked(context: Context, asked: Boolean) {
+        of(context).edit().putBoolean(KEY_HC_ROUTE_ASKED, asked).apply()
     }
 
     fun hcWriteback(context: Context): Boolean =
@@ -878,6 +1075,16 @@ object NoopPrefs {
         of(context).edit().putLong(KEY_HC_HR_FRONTIER, tsSec).apply()
     }
 
+    /** When the Health Connect writeback last wrote every record of its window (`HealthExportLedger`). Kept out
+     *  of backups on purpose: a restored phone has an empty Health Connect and must write everything once. */
+    const val KEY_HC_FULL_WRITE_AT = "noop.hcFullWriteAtMs"
+
+    fun hcFullWriteAtMs(context: Context): Long = of(context).getLong(KEY_HC_FULL_WRITE_AT, 0L)
+
+    fun setHcFullWriteAtMs(context: Context, atMs: Long) {
+        of(context).edit().putLong(KEY_HC_FULL_WRITE_AT, atMs).apply()
+    }
+
     /** Smart alarm: arm the strap's firmware alarm to buzz at a wake time. Default off; default time 07:00. */
     const val KEY_SMART_ALARM = "noop.smartAlarmEnabled"
     const val KEY_SMART_ALARM_MINUTES = "noop.smartAlarmMinutes"
@@ -887,6 +1094,27 @@ object NoopPrefs {
 
     fun setSmartAlarmEnabled(context: Context, enabled: Boolean) {
         of(context).edit().putBoolean(KEY_SMART_ALARM, enabled).apply()
+    }
+
+    /** Strap alarm follows the phone's own alarm instead of NOOP's schedule (`PhoneAlarmFollow`). Default off. */
+    const val KEY_SMART_ALARM_FOLLOWS_PHONE = "noop.smartAlarmFollowsPhone"
+    /** The phone alarm the strap follows, epoch seconds, as `SystemAlarmFollower` last kept it; absent when none. */
+    private const val KEY_FOLLOWED_PHONE_ALARM = "noop.followedPhoneAlarmEpochSec"
+
+    fun smartAlarmFollowsPhone(context: Context): Boolean =
+        of(context).getBoolean(KEY_SMART_ALARM_FOLLOWS_PHONE, false)
+
+    fun setSmartAlarmFollowsPhone(context: Context, on: Boolean) {
+        of(context).edit().putBoolean(KEY_SMART_ALARM_FOLLOWS_PHONE, on).apply()
+    }
+
+    fun followedPhoneAlarmEpochSec(context: Context): Long? =
+        of(context).takeIf { it.contains(KEY_FOLLOWED_PHONE_ALARM) }?.getLong(KEY_FOLLOWED_PHONE_ALARM, 0L)
+
+    fun setFollowedPhoneAlarmEpochSec(context: Context, epochSec: Long?) {
+        val edit = of(context).edit()
+        if (epochSec == null) edit.remove(KEY_FOLLOWED_PHONE_ALARM) else edit.putLong(KEY_FOLLOWED_PHONE_ALARM, epochSec)
+        edit.apply()
     }
 
     /** Wake time as minutes since midnight (default 420 = 07:00). */
@@ -1031,21 +1259,37 @@ object NoopPrefs {
 
     fun setCardOpacityPercent(context: Context, percent: Int) {
         of(context).edit().putInt(KEY_CARD_OPACITY, percent.coerceIn(0, 100)).apply()
+        CardAppearance.chosen = true
     }
+
+    /** True once the wearer has set a Card transparency; the new design keeps its own glass until then. */
+    fun cardOpacityChosen(context: Context): Boolean = of(context).contains(KEY_CARD_OPACITY)
 
     /** "Sky behind cards" (opt-in, default OFF): extend the day-cycle sky behind the WHOLE Today scroll
      *  (not just the top band) so the Card-transparency slider reveals it under every card. Pairs with
      *  [showDayCycleBackground] — no effect when the scene is off. Read once on Today entry. */
     const val KEY_SKY_BEHIND_CARDS = "noop.skyBehindCards"
 
-    // Default ON: the day-cycle sky extends behind the whole scroll out of the box. Still user-toggleable
-    // in Settings ("Sky behind cards"); only never-toggled users pick up the new default. Twin of the iOS
-    // @AppStorage(SkyBehindCardsPrefs.enabledKey) defaults.
+    // Default OFF, as iOS reads it (`@AppStorage(SkyBehindCardsPrefs.enabledKey) ... = false`): Today keeps its
+    // scene band and the other tabs their sky band over the plain canvas. Still user-toggleable in Settings
+    // ("Sky behind cards"); only never-toggled users pick up the default.
     fun skyBehindCards(context: Context): Boolean =
-        of(context).getBoolean(KEY_SKY_BEHIND_CARDS, true)
+        of(context).getBoolean(KEY_SKY_BEHIND_CARDS, false)
 
     fun setSkyBehindCards(context: Context, enabled: Boolean) {
         of(context).edit().putBoolean(KEY_SKY_BEHIND_CARDS, enabled).apply()
+    }
+
+    /** One WHOOP entry (fork): "Keep separate" on the Devices offer, remembered so the offer does not come
+     *  back — two people's straps are a reason to keep them apart. Same key as the Apple apps
+     *  (`AppModel.whoopFoldDeclinedKey`), so an install reads the choice it made on either platform. */
+    const val KEY_WHOOP_MERGE_DECLINED = "devices.whoopFoldDeclined"
+
+    fun whoopMergeDeclined(context: Context): Boolean =
+        of(context).getBoolean(KEY_WHOOP_MERGE_DECLINED, false)
+
+    fun setWhoopMergeDeclined(context: Context, declined: Boolean) {
+        of(context).edit().putBoolean(KEY_WHOOP_MERGE_DECLINED, declined).apply()
     }
 
     /** Custom background image (#custom-background): a user-picked photo drawn full-bleed behind every
@@ -1105,44 +1349,12 @@ object NoopPrefs {
         of(context).edit().putBoolean(KEY_QUIET_MOTION, enabled).apply()
     }
 
-    /** Which gauge Today draws: the GlowRing arc (default) or the liquid vessel it replaced (#2311).
-     *
-     *  Android-only, and deliberately NOT Apple's `noop.liquidTodayEnabled`. That key switches between two
-     *  whole Today SCREENS on iOS and macOS, `LiquidTodayView` (the default there) and the classic
-     *  `TodayView`. Android has a single Today screen, so this chooses a gauge inside it and nothing else.
-     *
-     *  Sharing the key would also INVERT it: `true` means liquid on Apple and rings (not liquid) here, so
-     *  one stored value would drive two opposite looks. Two unrelated meanings on one setting, and a future
-     *  divergence on either platform silently wrong.
-     *
-     *  Defaults to the rings, which is what #2311 shipped; the vessels stay available for anyone who
-     *  preferred them. */
-    const val KEY_TODAY_RING_GAUGES = "noop.todayRingGauges"
 
-    fun todayRingGauges(context: Context): Boolean =
-        of(context).getBoolean(KEY_TODAY_RING_GAUGES, true)
-
-    fun setTodayRingGauges(context: Context, enabled: Boolean) {
-        of(context).edit().putBoolean(KEY_TODAY_RING_GAUGES, enabled).apply()
-    }
-
-    /**
-     * When the live /models catalogue was last pulled for a provider, epoch millis, keyed per
-     * provider so switching does not hide a stale list behind another provider's refresh.
-     *
-     * Exists so the model picker can carry what the provider offers TODAY without this app shipping a
-     * new build for every model release. The built-in lists stay as the offline seed.
-     */
-    fun coachModelsRefreshedAt(context: Context, provider: String): Long =
-        of(context).getLong("noop.coachModelsRefreshed.$provider", 0L)
-
-    fun setCoachModelsRefreshedAt(context: Context, provider: String, atMillis: Long) {
-        of(context).edit().putLong("noop.coachModelsRefreshed.$provider", atMillis).apply()
-    }
 
     /** Master switch for the AI Coach, offered in Settings under Bottom bar because the Coach tab is
-     *  what a wearer sees it as (#2218 promoted Coach to a top-level tab). Default ON, matching every
-     *  install that shipped with the tab.
+     *  what a wearer sees it as (#2218 promoted Coach to a top-level tab). A fresh install starts with it
+     *  OFF, as the fork's iOS `CoachFeaturePrefs` does; an install that already used the app keeps it ON
+     *  ([migrateCoachEnabledDefault], decided once at launch), so an update never takes the Coach away.
      *
      *  This is NOT tab chrome. Turning it off disables the AI itself: the tab goes, the Today launcher
      *  card goes, and the daily brief scheduler is cancelled. That last one is why this is a single pref
@@ -1156,7 +1368,24 @@ object NoopPrefs {
     const val KEY_COACH_ENABLED = "noop.coachEnabled"
 
     fun coachEnabled(context: Context): Boolean =
-        of(context).getBoolean(KEY_COACH_ENABLED, true)
+        of(context).getBoolean(KEY_COACH_ENABLED, false)
+
+    /** Records the switch's starting value once, at launch, before anything reads it (the #1008 pattern). */
+    fun migrateCoachEnabledDefault(context: Context) {
+        val prefs = of(context)
+        coachEnabledStartingValue(hasCoachChoice = prefs.contains(KEY_COACH_ENABLED),
+                                  hasAcceptedTerms = !prefs.getString(KEY_ACCEPTED_TERMS_VERSION, null).isNullOrEmpty())
+            ?.let { prefs.edit().putBoolean(KEY_COACH_ENABLED, it).apply() }
+    }
+
+    /**
+     * The value to record, or null when the wearer already chose. An install past the terms gate used the app
+     * while the Coach was on by default, so it stays on; anything else is a fresh install and starts off. Keyed
+     * on the terms, not on anything the Coach itself creates, so the answer cannot change once the wearer
+     * starts using it.
+     */
+    internal fun coachEnabledStartingValue(hasCoachChoice: Boolean, hasAcceptedTerms: Boolean): Boolean? =
+        if (hasCoachChoice) null else hasAcceptedTerms
 
     fun setCoachEnabled(context: Context, enabled: Boolean) {
         of(context).edit().putBoolean(KEY_COACH_ENABLED, enabled).apply()
@@ -1170,6 +1399,13 @@ object NoopPrefs {
     fun coachSignals(context: Context): Boolean =
         of(context).getBoolean(KEY_COACH_SIGNALS, false)
 
+    /** Whether the one-time "You're using your ChatGPT plan" note was shown (OpenAI's sign-in guidelines). */
+    fun chatGptWelcomed(context: Context): Boolean = of(context).getBoolean("coach_chatgpt_welcomed", false)
+
+    fun setChatGptWelcomed(context: Context) {
+        of(context).edit().putBoolean("coach_chatgpt_welcomed", true).apply()
+    }
+
     fun setCoachSignals(context: Context, enabled: Boolean) {
         of(context).edit().putBoolean(KEY_COACH_SIGNALS, enabled).apply()
     }
@@ -1182,10 +1418,6 @@ object NoopPrefs {
     fun coachMultimodal(context: Context): Boolean =
         of(context).getBoolean(KEY_COACH_MULTIMODAL, false)
 
-    fun setCoachMultimodal(context: Context, enabled: Boolean) {
-        of(context).edit().putBoolean(KEY_COACH_MULTIMODAL, enabled).apply()
-    }
-
     /** The user's EDITED Coach system prompt. Empty/absent means "use the built-in default". A small,
      *  non-secret text key, read FRESH per request so an edit takes effect on the next message. Mirrors
      *  macOS/iOS UserDefaults "ai.systemPrompt". */
@@ -1194,13 +1426,6 @@ object NoopPrefs {
     /** The stored prompt override, or empty string when nothing custom is set. */
     fun coachSystemPrompt(context: Context): String =
         of(context).getString(KEY_COACH_SYSTEM_PROMPT, "").orEmpty()
-
-    /** Persist [prompt] as the prompt override; a blank value clears it (back to default). */
-    fun setCoachSystemPrompt(context: Context, prompt: String) {
-        val trimmed = prompt.trim()
-        if (trimmed.isEmpty()) of(context).edit().remove(KEY_COACH_SYSTEM_PROMPT).apply()
-        else of(context).edit().putString(KEY_COACH_SYSTEM_PROMPT, prompt).apply()
-    }
 
     /** "Auto-detect workouts" (MVP, opt-in, on-device, NON-DESTRUCTIVE). When ON, NOOP scans the last
      *  day or two of strap HR for a sustained-elevated bout and surfaces ONE dismissible Today card
@@ -1534,17 +1759,21 @@ object NoopPrefs {
         of(context).edit().putLong(key, epochSec).apply()
     }
 
+    /** What is known about this strap's own clock, as the core keeps it (`StrapClockVerdict.stored`), keyed by BLE
+     *  address. Null when it was never checked, which is always so for a 5.0/MG. */
+    fun strapClockVerdictFor(context: Context, peripheralId: String?): String? =
+        peripheralId?.takeIf { it.isNotBlank() }?.let { of(context).getString("strapClock.verdict.$it", null) }
+
+    fun setStrapClockVerdictFor(context: Context, peripheralId: String?, verdict: String) {
+        if (peripheralId.isNullOrBlank()) return
+        of(context).edit().putString("strapClock.verdict.$peripheralId", verdict).apply()
+    }
+
     /** Last-known strap firmware string, persisted on connect so the debug export can name it OFFLINE
      *  (LiveState.strapFirmware is cleared on disconnect and gone in the scheduled/background export). */
     const val KEY_LAST_FIRMWARE = "noop.lastFirmware"
 
     fun lastFirmware(context: Context): String? = of(context).getString(KEY_LAST_FIRMWARE, null)
-
-    fun setLastFirmware(context: Context, fw: String?) {
-        of(context).edit().apply {
-            if (fw.isNullOrBlank()) remove(KEY_LAST_FIRMWARE) else putString(KEY_LAST_FIRMWARE, fw)
-        }.apply()
-    }
 
     /** This device's own persisted firmware, keyed by BLE address - see [com.noop.ble.firmwarePrefKey].
      *  Null when nothing was ever recorded for that device. */
@@ -1559,7 +1788,40 @@ object NoopPrefs {
     /** Latch or clear the hello suppression for one device. A blank address writes nothing. */
     fun setHelloSuppressed(context: Context, peripheralId: String?, suppressed: Boolean) {
         val key = com.noop.ble.helloSuppressionPrefKey(peripheralId) ?: return
-        of(context).edit().apply { if (suppressed) putBoolean(key, true) else remove(key) }.apply()
+        val prefs = of(context)
+        prefs.edit().apply {
+            if (suppressed) {
+                // The first latch starts the retry clock (`HelloRetrySchedule` in the core); a latch already
+                // set keeps its clock and count, as on iOS.
+                if (!prefs.getBoolean(key, false)) {
+                    putLong("$key.at", System.currentTimeMillis() / 1000)
+                    remove("$key.retries")
+                }
+                putBoolean(key, true)
+            } else {
+                remove(key); remove("$key.at"); remove("$key.retries")
+            }
+        }.apply()
+    }
+
+    /** Whether this connect may try the switched-off handshake once more; the schedule is the core's
+     *  (`strap.helloRetryDue`). A latch from before the schedule has no time stamp and is due at once. */
+    fun helloRetryDue(context: Context, peripheralId: String?): Boolean {
+        val key = com.noop.ble.helloSuppressionPrefKey(peripheralId) ?: return false
+        val prefs = of(context)
+        if (!prefs.getBoolean(key, false)) return false
+        val args = org.json.JSONObject().put("retries", prefs.getInt("$key.retries", 0))
+        if (prefs.contains("$key.at")) args.put("latchedAtSec", prefs.getLong("$key.at", 0))
+        return com.noop.core.SwiftCore.call("strap.helloRetryDue", args.toString()) == "true"
+    }
+
+    /** Charges one retry before its handshake is written and restarts the wait. Returns the count. */
+    fun chargeHelloRetry(context: Context, peripheralId: String?): Int {
+        val key = com.noop.ble.helloSuppressionPrefKey(peripheralId) ?: return 0
+        val prefs = of(context)
+        val retries = prefs.getInt("$key.retries", 0) + 1
+        prefs.edit().putInt("$key.retries", retries).putLong("$key.at", System.currentTimeMillis() / 1000).apply()
+        return retries
     }
 
     /** Record a firmware string against the device it came from. A blank address writes nothing rather
@@ -1573,7 +1835,7 @@ object NoopPrefs {
 }
 
 /**
- * Root gate around [AppRoot]. Reads the two prefs once, then renders onboarding,
+ * Root gate around the Forge app ([com.noop.ui.forge.ForgeRoot]). Reads the two prefs once, then renders onboarding,
  * the changelog sheet, or just the app shell, updating both the store and local
  * state on each transition.
  */
@@ -1591,6 +1853,14 @@ fun NoopRoot() {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 appViewModel.ble.onForeground()
+                appViewModel.topUpTodaySteps()
+                // A reported problem that moved, at most every six hours, and only this device's own.
+                // With nothing reported it never calls the service at all.
+                appViewModel.viewModelScope.launch {
+                    val changes = com.noop.notif.ReportAnswerNotifier.checkIfDue(context)
+                    // Asks the core whether it may speak, so not on this scope's main thread.
+                    withContext(Dispatchers.IO) { com.noop.notif.ReportAnswerNotifier.announce(context, changes) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1635,37 +1905,59 @@ fun NoopRoot() {
     var acceptedTerms by remember {
         mutableStateOf(prefs.getString(NoopPrefs.KEY_ACCEPTED_TERMS_VERSION, "") ?: "")
     }
+    // Both run before the Forge shell, so they are drawn in its colours explicitly (ForgeHostedClassic).
     if (acceptedTerms != Terms.CURRENT_VERSION) {
-        TermsGateScreen(onAccept = {
-            prefs.edit()
-                .putString(NoopPrefs.KEY_ACCEPTED_TERMS_VERSION, Terms.CURRENT_VERSION)
-                .putString(NoopPrefs.KEY_ACCEPTED_TERMS_AT, java.time.Instant.now().toString())
-                .apply()
-            acceptedTerms = Terms.CURRENT_VERSION
-        })
+        com.noop.ui.forge.ForgeHostedClassic {
+            TermsGateScreen(onAccept = {
+                prefs.edit()
+                    .putString(NoopPrefs.KEY_ACCEPTED_TERMS_VERSION, Terms.CURRENT_VERSION)
+                    .putString(NoopPrefs.KEY_ACCEPTED_TERMS_AT, java.time.Instant.now().toString())
+                    .apply()
+                acceptedTerms = Terms.CURRENT_VERSION
+            })
+        }
         return
     }
 
     if (!onboarded) {
-        OnboardingScreen(
-            viewModel = appViewModel,
-            onFinished = {
-                // A brand-new user just saw the expectations in onboarding, don't also pop the
-                // changelog at them; mark them current (mirrors macOS ContentView onFinished).
-                prefs.edit()
-                    .putBoolean(NoopPrefs.KEY_ONBOARDED, true)
-                    .putString(NoopPrefs.KEY_LAST_SEEN_CHANGELOG, AppChangelog.CURRENT_VERSION)
-                    .apply()
-                lastSeenChangelog = AppChangelog.CURRENT_VERSION
-                onboarded = true
-            },
-        )
+        com.noop.ui.forge.ForgeHostedClassic {
+            OnboardingScreen(
+                viewModel = appViewModel,
+                onFinished = {
+                    // A brand-new user just saw the expectations in onboarding, don't also pop the
+                    // changelog at them; mark them current (mirrors macOS ContentView onFinished).
+                    prefs.edit()
+                        .putBoolean(NoopPrefs.KEY_ONBOARDED, true)
+                        .putString(NoopPrefs.KEY_LAST_SEEN_CHANGELOG, AppChangelog.CURRENT_VERSION)
+                        .apply()
+                    lastSeenChangelog = AppChangelog.CURRENT_VERSION
+                    onboarded = true
+                },
+            )
+        }
+        return
+    }
+
+    val ratingSession by com.noop.notif.SessionRatingNavigation.sessionId.collectAsStateWithLifecycle()
+    if (ratingSession != null) {
+        com.noop.ui.forge.ForgeTheme {
+            com.noop.ui.forge.ForgeSceneBackdrop(com.noop.ui.forge.ForgeBackdrop.Canvas) {
+                com.noop.ui.forge.ForgeTrainingSessionDetailPage(ratingSession!!) {
+                    com.noop.notif.SessionRatingNavigation.sessionId.value = null
+                }
+            }
+        }
         return
     }
 
     // Existing, onboarded user: render the app, and if they've updated since last launch
     // (stored version behind current), show "What's New" once over the top.
-    AppRoot(viewModel = appViewModel)
+    // The look is read BEFORE the theme computes its colours: ForgeRoot used to load it from inside the theme, after
+    // the theme had already drawn with the default profile, and a state write behind a read in the same pass did
+    // not repaint, so the tabs stayed Colorful (white, blue) until something else recomposed the theme while
+    // pages opened later came up in the stored profile (Ember).
+    remember { com.noop.ui.forge.ForgeDesign.load(context, (context as? android.app.Activity)?.intent) }
+    com.noop.ui.forge.ForgeTheme { com.noop.ui.forge.ForgeRoot(appViewModel) }
 
     if (lastSeenChangelog != AppChangelog.CURRENT_VERSION) {
         Dialog(
@@ -1677,16 +1969,44 @@ fun NoopRoot() {
             },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(modifier = Modifier.fillMaxSize(), color = Palette.surfaceBase) {
-                WhatsNewSheet(
-                    onClose = {
-                        prefs.edit()
-                            .putString(NoopPrefs.KEY_LAST_SEEN_CHANGELOG, AppChangelog.CURRENT_VERSION)
-                            .apply()
-                        lastSeenChangelog = AppChangelog.CURRENT_VERSION
-                    },
-                )
+            com.noop.ui.forge.ForgeHostedClassic {
+                Surface(modifier = Modifier.fillMaxSize(), color = Palette.surfaceBase) {
+                    WhatsNewSheet(
+                        onClose = {
+                            prefs.edit()
+                                .putString(NoopPrefs.KEY_LAST_SEEN_CHANGELOG, AppChangelog.CURRENT_VERSION)
+                                .apply()
+                            lastSeenChangelog = AppChangelog.CURRENT_VERSION
+                        },
+                    )
+                }
             }
         }
     }
+}
+
+/**
+ * The app with the long store migration's progress over it (`StoreMigrationOverlay`), the display kept on meanwhile.
+ * It also covers the startup wait, since a long migration is what keeps the core from opening its store there.
+ */
+@androidx.compose.runtime.Composable
+private fun WithMigrationOverlay(content: @androidx.compose.runtime.Composable () -> Unit) {
+    androidx.compose.foundation.layout.Box {
+        content()
+        StoreMigrationOverlay()
+    }
+}
+
+/**
+ * While [com.noop.NoopApplication.warmStartupIds] runs: nothing for the usual few milliseconds, then the data-update
+ * screen when the core is still opening its store, so a slow first launch after an update says what it is doing.
+ */
+@androidx.compose.runtime.Composable
+private fun StartupWait() {
+    var show by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(400)
+        show = true
+    }
+    if (show) DataUpdateScreen(startupOnly = true)
 }

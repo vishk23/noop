@@ -103,22 +103,21 @@ enum class OuraRingGen(val raw: String) {
         }
 
         /**
-         * Authoritative generation from the ring's GetProductInfo hardware id (e.g. "BLB_03"). The trailing
-         * "_NN" encodes the generation — validated on-device on a Gen3 ("BLB_03" -> gen3, 2026-07-24); gen4/5
-         * codes are unconfirmed, so an unrecognised suffix returns null (never a guess). Unlike
-         * [recognise], this reads the generation FROM THE RING, so it is trustworthy (#772). Twin of Swift's
+         * Authoritative generation from the ring's GetProductInfo hardware id (e.g. "BLB_03"). The PREFIX names
+         * the hardware family, the "_NN" after it is a board revision: a Ring 4 reports "ORE_06". Prefix table
+         * from open_oura (MIT, Copyright (c) 2026 Thomas Marchand, see ATTRIBUTION.md): BLB_ Gen 3, KTH_/ORE_/JAD_
+         * Gen 4, COR_ Ring 5; anything else returns null (never a guess). Twin of Swift's
          * `OuraRingGen.from(hardwareId:)`.
          */
         fun fromHardwareId(hardwareId: String): OuraRingGen? {
-            val underscore = hardwareId.lastIndexOf('_')
-            if (underscore < 0) return null
-            val digits = hardwareId.substring(underscore + 1).takeWhile { it.isDigit() }
-            return when (digits.toIntOrNull()) {
-                3 -> GEN3
-                4 -> GEN4
-                5 -> GEN5
-                else -> null
-            }
+            val families = listOf(
+                "BLB_" to GEN3,
+                "KTH_" to GEN4, "ORE_" to GEN4, "JAD_" to GEN4,
+                "COR_" to GEN5,
+            )
+            return families.firstOrNull { (prefix, _) ->
+                hardwareId.startsWith(prefix) && hardwareId.length > prefix.length
+            }?.second
         }
 
         /**

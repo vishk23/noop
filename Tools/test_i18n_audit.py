@@ -9,11 +9,14 @@ Run: python3 -m unittest Tools.test_i18n_audit -v   (from the repo root)
 """
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
 import i18n_audit as ia
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def literals(text: str) -> list[str]:
@@ -65,6 +68,12 @@ class AndroidLiteralExtraction(unittest.TestCase):
         # engineered prefix) — tracked separately, not by this scanner.
         text = 'Text(uiString(R.string.x) + "hardcoded suffix")'
         self.assertEqual(literals(text), [])
+
+    def test_subscript_key_skipped(self):
+        # A word looked up in the shared core's translated labels is not copy;
+        # the literal beside it in the same call still is.
+        text = 'Text(l["errorTitle"].orEmpty() + suffix, contentDescription = if (on) "On" else l["off"])'
+        self.assertEqual(literals(text), ["On"])
 
     def test_plus_concatenation_does_not_swallow_a_real_conditional(self):
         # LiveScreen.kt:1068-shaped: the first branch is a real, standalone
@@ -368,6 +377,18 @@ class ScanAndroidEndToEnd(unittest.TestCase):
         )
 
 
+class AndroidTranslationKeys(unittest.TestCase):
+    def test_untranslatable_base_resources_do_not_require_locale_copies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "strings.xml"
+            path.write_text('''<resources>
+                <string name="heading">Training Load</string>
+                <string name="sources" translatable="false">Foster 2001</string>
+                <plurals name="sessions"><item quantity="one">%d session</item></plurals>
+            </resources>''', encoding="utf-8")
+            self.assertEqual(ia.android_translatable_base_keys(path), {"heading", "sessions"})
+
+
 class Baseline(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -426,10 +447,15 @@ class EchoDetectionWordFilter(unittest.TestCase):
         # "%1$d%%" is pure format + literal percent — nothing to translate.
         self.assertFalse(ia._has_translatable_words("%1$d%%"))
 
-    def test_two_word_brand_is_flagged(self):
-        # Deliberately True: "Apple Health" IS caught, and the ratchet baseline absorbs it as an allowed
-        # legitimate echo — the gate's job is to block GROWTH, not to pre-judge every identical string.
-        self.assertTrue(ia._has_translatable_words("Apple Health"))
+    def test_two_word_brand_phrase_is_not(self):
+        # 0c18441e4 added "Apple Health" to BRAND_PHRASES: a multi-word brand is the same case as the
+        # single-word one above, one size up — an untranslated brand name is not a translation gap.
+        self.assertFalse(ia._has_translatable_words("Apple Health"))
+
+    def test_brand_phrase_with_a_real_word_is_still_flagged(self):
+        # Only a string that is ENTIRELY brand is exempted — "Apple Health sync" still has "sync" to
+        # translate, so an identical copy in another locale is a genuine echo, not a legitimate term.
+        self.assertTrue(ia._has_translatable_words("Apple Health sync"))
 
 
 if __name__ == "__main__":
@@ -604,227 +630,157 @@ class SwiftLocalizedStringScanning(unittest.TestCase):
         self.assertEqual(self.found(src), ["Shown", "Also shown"])
 
 
-class AndroidLocalizedConcatenationAudit(unittest.TestCase):
-    """Regression coverage for #2041's partially translated sentence shape."""
+class ForkComponentScanning(unittest.TestCase):
+    """The call shapes this fork actually writes its screens in.
 
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=ia.ROOT)
-        self.addCleanup(self.tmp.cleanup)
-        self.ui_dir = Path(self.tmp.name) / "ui"
-        self.ui_dir.mkdir()
-        self._orig_dirs = ia.ANDROID_DIRS
-        ia.ANDROID_DIRS = [self.ui_dir]
-        self.addCleanup(setattr, ia, "ANDROID_DIRS", self._orig_dirs)
-
-    def write(self, content: str) -> None:
-        (self.ui_dir / "Screen.kt").write_text(content, encoding="utf-8")
-
-    def findings(self) -> list[tuple[str, int, str]]:
-        return ia.android_ui_string_concatenations()
-
-    def test_literal_tail_found_across_lines(self):
-        self.write(
-            "Text(uiString(\n"
-            "    R.string.partial_sentence,\n"
-            ') + " hardcoded tail")\n'
-        )
-        self.assertEqual(self.findings()[0][1:], (1, "partial_sentence"))
-
-    def test_dynamic_tail_found(self):
-        self.write("Text(uiString(R.string.prefix) + value)\n")
-        self.assertEqual(self.findings()[0][1:], (1, "prefix"))
-
-    def test_positional_format_is_allowed(self):
-        self.write("Text(uiString(R.string.complete_sentence, value))\n")
-        self.assertEqual(self.findings(), [])
-
-    def test_resource_on_right_is_not_this_bug(self):
-        self.write('Text("prefix " + uiString(R.string.complete_label))\n')
-        self.assertEqual(self.findings(), [])
-
-    def test_commented_example_is_ignored(self):
-        self.write('// uiString(R.string.old_prefix) + " tail"\n')
-        self.assertEqual(self.findings(), [])
-
-
-class SwiftCustomLocalizedKeyCallSites(unittest.TestCase):
-    """A project view taking `LocalizedStringKey` is a copy call site, and has to be found as one.
-
-    SWIFT_CALL_START_PATTERN lists SwiftUI's own views plus whichever of ours somebody remembered to
-    add. Anything else taking a `LocalizedStringKey` never reached `scan_ios`, so nothing checked that
-    its literal had a catalog entry, and SwiftUI rendered the key itself: English in every locale, with
-    this audit green. PR #2530 added `DataPendingNote(title: "Updating last night's sleep…")` with no
-    catalog entry while its Android half was complete in all eight locales, because `DataPendingNote`
-    was not on the list.
+    `SWIFT_CALL_START_PATTERN` listed SwiftUI's own constructors. Every screen here is built from
+    `ForgeListGroup`, `ForgeLinkRow`, `ForgeActionRow` and their siblings, which take
+    `LocalizedStringKey` exactly like `Text` does and which the scanner could not see at all. The four
+    project pages shipped 55 literals with no catalog entry while this gate printed OK, which is the
+    repository's own "a gate must be able to fail on the change that caused it" rule, moved from CI
+    down into the scanner.
     """
 
-    def names(self, files: dict[str, str]) -> frozenset[str]:
-        """Discovery over an in-memory tree, keyed by path suffix."""
-        def read(path):
-            for suffix, text in files.items():
-                if str(path).endswith(suffix):
-                    return text
-            return None
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for suffix in files:
-                target = root / suffix
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text("")
-            original = ia.CATALOGS
-            ia.CATALOGS = [([root], root / "Localizable.xcstrings")]
-            try:
-                return ia.swift_localized_key_call_names(read)
-            finally:
-                ia.CATALOGS = original
+    def found(self, text: str) -> list[str]:
+        return [lit for _, lit in ia.swift_string_literals(text)]
 
-    def test_a_view_with_a_localized_key_property_is_discovered(self):
-        names = self.names({"Note.swift": (
-            "struct DataPendingNote: View {\n"
-            "    let title: LocalizedStringKey\n"
-            "    let message: LocalizedStringKey\n"
-            "}\n"
-        )})
-        self.assertIn("DataPendingNote", names)
+    def test_a_forge_group_title_is_copy(self):
+        self.assertEqual(self.found('ForgeListGroup("Something broken?") { }'), ["Something broken?"])
 
-    def test_a_function_with_a_localized_key_parameter_is_discovered(self):
-        # The parameter list spans lines, which is the common shape and the one a single-line
-        # regex would miss.
-        names = self.names({"Rows.swift": (
-            "struct S: View {\n"
-            "    private func row(icon: String,\n"
-            "                     label: LocalizedStringKey,\n"
-            "                     tint: Color) -> some View { EmptyView() }\n"
-            "}\n"
-        )})
-        self.assertIn("row", names)
+    def test_a_forge_row_title_is_copy(self):
+        self.assertEqual(self.found('ForgeActionRow(title: "Copy the code") { }'), ["Copy the code"])
 
-    def test_a_type_without_localized_key_is_not_discovered(self):
-        names = self.names({"Plain.swift": (
-            "struct PlainCard: View {\n"
-            "    let title: String\n"
-            "}\n"
-        )})
-        self.assertNotIn("PlainCard", names)
+    def test_a_screen_title_is_copy(self):
+        self.assertEqual(self.found('ScreenScaffold(title: "Problems") { }'), ["Problems"])
 
-    def test_the_literal_at_a_discovered_call_site_is_collected(self):
-        pattern = ia.swift_custom_call_pattern({"DataPendingNote"})
-        snippet = 'DataPendingNote(title: "Updating last night\'s sleep…", symbol: "x")\n'
-        found = [lit for _o, lit in ia.swift_string_literals(snippet, pattern)]
-        self.assertIn("Updating last night's sleep…", found)
+    # MARK: PRODUCT source — the list has to keep up with the components
 
-    def test_without_the_pattern_the_same_literal_is_invisible(self):
-        """The regression this closes: the default scan cannot see it at all."""
-        snippet = 'DataPendingNote(title: "Updating last night\'s sleep…")\n'
-        self.assertEqual([lit for _o, lit in ia.swift_string_literals(snippet)], [])
+    def test_every_localized_component_is_in_the_pattern(self):
+        """A new row component that takes `LocalizedStringKey` and is not listed re-opens the hole.
 
-    def test_a_builtin_call_still_works_with_a_custom_pattern_supplied(self):
-        pattern = ia.swift_custom_call_pattern({"DataPendingNote"})
-        found = [lit for _o, lit in ia.swift_string_literals('Text("Save")\n', pattern)]
-        self.assertEqual(found, ["Save"])
-
-    def test_a_literal_reachable_from_both_patterns_is_yielded_once(self):
-        """Two independent scans over overlapping spans must not double-report."""
-        pattern = ia.swift_custom_call_pattern({"DataPendingNote"})
-        snippet = 'DataPendingNote(title: Text("Once"))\n'
-        found = [lit for _o, lit in ia.swift_string_literals(snippet, pattern)]
-        self.assertEqual(found, ["Once"])
-
-    def test_no_names_means_no_pattern_rather_than_an_empty_alternation(self):
-        """An empty alternation would match at every position and flag the whole file."""
-        self.assertIsNone(ia.swift_custom_call_pattern(frozenset()))
+        Read off the product source rather than restated here: a hand-kept list is the thing that
+        went stale in the first place.
+        """
+        pattern = re.compile(
+            r"^(?:private |internal |public )?struct\s+(\w+)[^\n{]*\{", re.M)
+        missing = []
+        for rel in ["Strand/Forge/ForgeSharedKit.swift", "Strand/Screens/ScreenScaffold.swift"]:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for match in pattern.finditer(text):
+                nxt = text.find("\nstruct ", match.end())
+                head = text[match.end(): nxt if nxt > 0 else len(text)][:1200]
+                takes_copy = re.search(
+                    r"(?:let|var|_)\s+(?:title|label)\s*:\s*LocalizedStringKey", head)
+                if takes_copy and not ia.SWIFT_CALL_START_PATTERN.search(match.group(1) + "("):
+                    missing.append(f"{rel}: {match.group(1)}")
+        self.assertEqual(missing, [], "components whose copy the audit cannot see")
 
 
-class SwiftDebugRegionExclusion(unittest.TestCase):
-    """`#if DEBUG` is not shipped copy, and a `#Preview` inside one reads exactly like copy.
+class CommentsAndPreviewsAreNotCopy(unittest.TestCase):
+    """What the widened patterns must NOT report.
 
-    The skin-temp preview passes `note: "Luteal range - temperature is running above your baseline."`
-    into an engine result. Demanding a catalog entry for it would put a sentence no wearer can see in
-    front of every translator. This became reachable once custom call sites were discovered, because the
-    literal scan descends through `(` and a preview's nested initialiser sits inside the outer view's
-    argument span. `test_home_i18n` failed on exactly those two strings, and was right to.
+    Both of these were real findings the first time the patterns ran: a doc comment quoting the
+    caption it explains, and a `StressPreviewHarness: View` whose sample tiles read "54 bpm". A
+    baseline full of comment text and canvas samples is a baseline nobody reads.
     """
 
-    def test_a_debug_region_is_spanned(self):
-        text = 'let a = 1\n#if DEBUG\nlet fixture = "Preview copy"\n#endif\nlet b = 2\n'
-        spans = ia._swift_debug_spans(text)
-        self.assertEqual(len(spans), 1)
-        offset = text.index('"Preview copy"')
-        self.assertTrue(any(lo <= offset < hi for lo, hi in spans))
+    def found(self, text: str) -> list[str]:
+        masked = ia.mask_swift_previews(ia._mask_comments(text))
+        return ([lit for _, lit in ia.swift_string_literals(masked)]
+                + [lit for _, lit in ia.swift_copy_argument_literals(masked)])
 
-    def test_a_nested_directive_does_not_end_the_region_early(self):
-        text = (
-            "#if DEBUG\n"
-            "#if os(iOS)\n"
-            'let inner = "Still preview copy"\n'
-            "#endif\n"
-            'let outer = "Also preview copy"\n'
-            "#endif\n"
-        )
-        spans = ia._swift_debug_spans(text)
-        for needle in ('"Still preview copy"', '"Also preview copy"'):
-            offset = text.index(needle)
-            self.assertTrue(any(lo <= offset < hi for lo, hi in spans), needle)
+    def test_a_caption_quoted_in_a_comment_is_not_copy(self):
+        src = '// The unit is the caption: "Herzfrequenz" would not fit beside three figures.\n'
+        self.assertEqual(self.found(src), [])
 
-    def test_shipped_code_after_the_region_is_not_spanned(self):
-        text = '#if DEBUG\nlet fixture = "Preview"\n#endif\nText("Shipped")\n'
-        spans = ia._swift_debug_spans(text)
-        offset = text.index('"Shipped"')
-        self.assertFalse(any(lo <= offset < hi for lo, hi in spans))
+    def test_a_preview_block_is_not_copy(self):
+        src = '#Preview("Stress") {\n    Text("54 bpm")\n}\n'
+        self.assertEqual(self.found(src), [])
 
-    def test_an_unterminated_region_runs_to_end_of_file(self):
-        """Malformed source must not leave later literals unspanned by accident."""
-        text = '#if DEBUG\nlet fixture = "Preview"\n'
-        spans = ia._swift_debug_spans(text)
-        self.assertEqual(spans, [(0, len(text))])
+    def test_a_preview_harness_struct_is_not_copy(self):
+        src = ('private struct StressPreviewHarness: View {\n'
+               '    var body: some View { Text("low-stress days") }\n}\n')
+        self.assertEqual(self.found(src), [])
 
-    def test_a_file_with_no_debug_region_has_no_spans(self):
-        self.assertEqual(ia._swift_debug_spans('Text("Save")\n'), [])
+    def test_a_shipped_view_named_for_a_preview_is_still_copy(self):
+        """`TrainingRoutineImportPreviewView`, `GoalSessionPreviewNote` and `OnboardingPreview` are
+        screens, not canvas scaffolding. Masking every `View` whose name contains "Preview" would
+        have hidden six of them."""
+        src = ('struct TrainingRoutineImportPreviewView: View {\n'
+               '    var body: some View { Text("Import this routine?") }\n}\n')
+        self.assertEqual(self.found(src), ["Import this routine?"])
+
+    def test_a_shipped_view_right_after_a_preview_is_still_copy(self):
+        src = ('#Preview {\n    Text("sample")\n}\n'
+               'struct Real: View {\n    var body: some View { Text("Shown") }\n}\n')
+        self.assertEqual(self.found(src), ["Shown"])
+
+    def test_a_subtitle_is_copy_and_a_diagnostic_detail_is_not(self):
+        self.assertEqual(self.found('Row(title: t, subtitle: "You get a code")'), ["You get a code"])
+        self.assertEqual(self.found('trace(rejected(detail: "buckets=\\(n) need=24"))'), [])
 
 
-class SwiftCommentMasking(unittest.TestCase):
-    """Prose is not copy. The Android path has masked comments since #540; the Apple path never did.
+class AndroidForkComponentScanning(unittest.TestCase):
+    """The Compose call shapes this fork writes its screens in.
 
-    Three findings came from comments. One was a `//` note explaining that a CRLF-prefixed kind field is
-    not equal to the bare one. The other two were `///` comments quoting "the newest row with any recovery
-    score" to say what the code deliberately does NOT anchor on, and those two are the instructive pair:
-    the comment reads `today's row (not "the newest row ...")`, and `row` is a discovered call name, so
-    `row (` matched and the quoted phrase became its first argument. Masking is the fix rather than
-    tightening that pattern, because prose can contain any call shape at all.
+    The mirror of `ForkComponentScanning` above, and it was the same hole: `ANDROID_CALL_PATTERN`
+    knew `Text(` and Compose's own slots, while every Forge screen writes its headings as
+    `SectionHeader("Night detail", …)`. Thirty-two headings on Health, Sleep, Stress, Insights,
+    Compare and Workouts were therefore hardcoded English on every device, with the gate green.
     """
 
-    def test_a_line_comment_body_is_blanked_and_length_preserved(self):
-        text = 'let a = 1  // not "copy" at all\nlet b = 2\n'
-        masked = ia._mask_swift_comments(text)
-        self.assertEqual(len(masked), len(text))
-        self.assertNotIn('"copy"', masked)
-        self.assertIn("let a = 1", masked)
-        self.assertIn("let b = 2", masked)
+    def found(self, text: str) -> list[str]:
+        masked = ia._mask_comments(text)
+        out = []
+        for match in ia.ANDROID_CALL_PATTERN.finditer(masked):
+            open_paren = match.end() - 1
+            end = ia._argument_span_end(masked, open_paren + 1)
+            out += [lit for _, lit in ia._extract_literals(masked, open_paren + 1, end)]
+        return out
 
-    def test_a_block_comment_is_blanked_including_nested(self):
-        text = 'let a = 1\n/* outer "x" /* inner "y" */ still outer "z" */\nlet b = 2\n'
-        masked = ia._mask_swift_comments(text)
-        for needle in ('"x"', '"y"', '"z"'):
-            self.assertNotIn(needle, masked)
-        self.assertIn("let b = 2", masked)
+    def test_a_section_heading_is_copy(self):
+        self.assertEqual(self.found('SectionHeader("Night detail", overline = "Metrics")'),
+                         ["Night detail"])
 
-    def test_a_double_slash_inside_a_string_is_not_a_comment(self):
-        text = 'Text("https://example.com/path")\nText("After")\n'
-        masked = ia._mask_swift_comments(text)
-        self.assertIn('"https://example.com/path"', masked)
-        self.assertIn('"After"', masked)
+    def test_a_toggle_row_title_is_copy(self):
+        self.assertEqual(self.found('ToggleRow("Allow questions back", null, on) { }'),
+                         ["Allow questions back"])
 
-    def test_the_quoted_phrase_in_a_comment_is_not_collected(self):
-        """The regression itself, end to end, with `row` as a discovered call name."""
-        pattern = ia.swift_custom_call_pattern({"row"})
-        text = '/// Anchoring on today\'s row (not "the newest row with any recovery score") is the fix.\n'
-        raw = [lit for _o, lit in ia.swift_string_literals(text, pattern)]
-        self.assertIn("the newest row with any recovery score", raw)  # visible without masking
-        masked = ia._mask_swift_comments(text)
-        self.assertEqual([lit for _o, lit in ia.swift_string_literals(masked, pattern)], [])
+    def test_a_resource_lookup_is_not_a_literal(self):
+        self.assertEqual(self.found('SectionHeader(stringResource(R.string.forge_st_today))'), [])
 
-    def test_real_copy_after_a_comment_survives(self):
-        pattern = ia.swift_custom_call_pattern({"DataPendingNote"})
-        text = '// a note mentioning "something"\nDataPendingNote(title: "Real copy")\n'
-        masked = ia._mask_swift_comments(text)
-        self.assertEqual([lit for _o, lit in ia.swift_string_literals(masked, pattern)], ["Real copy"])
+    # MARK: PRODUCT source — the list has to keep up with the components
+
+    def test_every_copy_first_composable_is_in_the_pattern(self):
+        """A new row component whose first argument is a `String` and that is not listed re-opens it."""
+        settings = ROOT / "android/app/src/main/java/com/noop/ui/forge/ForgeSettings.kt"
+        if not settings.exists():
+            self.skipTest("no android tree here")
+        pattern = re.compile(r"^internal fun (\w+)\(\s*(?:\w+:\s*)?(?:title|label)\s*:\s*String", re.M)
+        missing = [name for name in pattern.findall(settings.read_text(encoding="utf-8"))
+                   if not ia.ANDROID_CALL_PATTERN.search(name + "(")]
+        self.assertEqual(missing, [], "components whose copy the audit cannot see")
+
+
+class LocalizedStringResourceScanning(unittest.TestCase):
+    """Copy returned as `LocalizedStringResource`.
+
+    The sanctioned type, and still invisible: the catalog entry behind it only appears when somebody
+    builds in Xcode, so a case added between builds ships English. `SettingsSearchCatalog` returns
+    every page subtitle this way, and the Project page's one stood in English under a German heading
+    on the Settings screen while this gate was green.
+    """
+
+    def found(self, text: str) -> list[str]:
+        return [lit for _, lit in ia.swift_returned_copy_literals(text)]
+
+    def test_a_returned_resource_is_copy(self):
+        src = ('var subtitle: LocalizedStringResource {\n'
+               '    switch self {\n'
+               '    case .roadmap: return "The plan and what is broken"\n'
+               '    }\n}')
+        self.assertEqual(self.found(src), ["The plan and what is broken"])
+
+    def test_a_returned_string_is_still_copy(self):
+        src = 'var title: String {\n    return "Project"\n}'
+        self.assertEqual(self.found(src), ["Project"])

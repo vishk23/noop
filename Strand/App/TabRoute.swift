@@ -1,4 +1,5 @@
 import SwiftUI
+import StrandDesign
 
 // MARK: - TabRoute
 //
@@ -14,14 +15,31 @@ import SwiftUI
 // `tabRouteDestinations()`, and must register it exactly ONCE: the same value type resolving
 // against two registrations in one stack double-pushes (see MetricExplorerView, #38).
 
+/// The mark of a route that must not come back after a restart: one that carries the figures of the moment it was
+/// opened (Effort and Rest as the ring showed them) or opens a sheet. Every route stays `Codable` so a path can still
+/// be kept, but this payload refuses to encode, and `ForgeShellMemory` keeps a tab's stack only up to the page before
+/// the first such route: an overnight relaunch never shows the evening's Effort as today's, nor reopens an add sheet
+/// (review 2026-12-18).
+struct NotKeptAcrossLaunch: Hashable, Codable {
+    struct Refused: Error {}
+    init() {}
+    init(from decoder: Decoder) throws { throw Refused() }
+    func encode(to encoder: Encoder) throws { throw Refused() }
+}
+
 /// One first-hop destination reachable from a tab root. `Hashable` so it can ride a `NavigationPath`.
-enum TabRoute: Hashable {
+/// `Codable` so a tab's open page survives a restart (`ForgeShellMemory`, navigation round 2026-12-17).
+enum TabRoute: Hashable, Codable {
     /// The whole-day, full-resolution HR timeline (Liquid Today's live-HR card tap, #979).
     case fullDayChart
+    /// Live strap-battery truth, refresh and runtime estimate.
+    case battery
     /// One metric's detail page by `MetricCatalog` key — the same tap-through Today's cards and
     /// Trends' small-multiples share. Each card opens ITS metric (2026-07-02: not the shared
     /// Health screen).
     case metric(String)
+    /// Effort tapped on Today, including an explicitly uncomputed selected day.
+    case effort(DashboardEffortReadout, notKept: NotKeptAcrossLaunch = .init())
     /// One metric's detail by BOTH key and source. `steps` exists under several sources (my-whoop,
     /// apple-health, xiaomi-band); routing by bare key alone resolves whichever catalog entry is
     /// declared first, so a card's tap-through would silently depend on declaration order. This pins
@@ -29,12 +47,54 @@ enum TabRoute: Hashable {
     case metricSourced(key: String, source: String)
     case metricExplorer
     case workouts
+    /// One workout's own detail, by natural key (`startTs`, `sport` — mirrors `WorkoutsView.selectionKey`).
+    /// Today's "Latest Workouts" tiles push this instead of the bare `workouts` list so a tap opens the
+    /// exact session, the way Workouts → All Sessions already does.
+    case workoutDetail(startTs: Int, sport: String)
     case dataSources
     case stress
     case sleep
+    /// The Sleep screen with the "add a sleep" sheet already open: the Log sheet's Sleep entry, which
+    /// used to open the tab and do nothing else (reported 2026-11-20).
+    case sleepAdd(notKept: NotKeptAcrossLaunch = .init())
     case health
     case hydration
     case coupled
+    /// The weigh-in history behind the Weight tile: trend, 7/30-day change, weekly rate, chart and
+    /// the editable list. Its own route rather than `metricSourced(key: "weight", …)` because weight
+    /// has no single source to name — `Repository.weightSeries()` unions NOOP's own weigh-ins over
+    /// Apple Health — and because this screen also WRITES, which no `MetricDetailView` does.
+    case weight
+    /// Today's energy detail, including source provenance and observed-day coverage.
+    case energy
+    /// The strength area: what the Hevy log contains, per exercise and per muscle group.
+    case strength
+    /// The endurance counterpart: runs, rides, swims and rows in the units they are measured in.
+    case cardio
+    /// Training Load: both lanes against the wearer's usual, opened from Today's Training Load card.
+    case trainingLoad
+    /// The coach chat (#1862). Both Today styles open the Coach card as a SHEET and never push this, so
+    /// it exists for the one caller that routes a dashboard card by identifier (`DashboardCards
+    /// .detailRoute`) — which must name a real destination rather than stand in with another screen's.
+    case coach
+    /// The goals overview: today, this week, this month and the long-term goals on one page. Pushed
+    /// from Today's goals section, the Today menu, More and the training hub, so goals are one tap away
+    /// without a tab of their own.
+    case goals
+    /// One weekly or monthly goal's detail.
+    case periodGoal(UUID)
+    /// The long-term Trends screen, pushed from Health in the redesign, where Trends is no longer a tab.
+    case trends
+}
+
+/// Where a metric route whose key the catalogue no longer knows lands: every measure on iPhone, where the Health
+/// Monitor is gone, and the Health screen on the Mac, as before.
+@ViewBuilder private var metricFallback: some View {
+    #if os(iOS)
+    MetricExplorerView()
+    #else
+    HealthView()
+    #endif
 }
 
 extension View {
@@ -45,6 +105,7 @@ extension View {
         navigationDestination(for: TabRoute.self) { route in
             switch route {
             case .fullDayChart: FullDayChartView()
+            case .battery: BatteryDetailView()
             case .metric(let key):
                 // Every caller passes a catalog key, so the fallback is theoretical; Health is the
                 // catch-all vitals surface. (Pre-#198 Trends fell back to the Explorer instead —
@@ -52,7 +113,11 @@ extension View {
                 if let m = MetricCatalog.all.first(where: { $0.key == key }) {
                     MetricDetailView(metric: m)
                 } else {
-                    HealthView()
+                    metricFallback
+                }
+            case .effort(let readout, _):
+                if let metric = MetricCatalog.all.first(where: { $0.key == HeroRingMetric.effort }) {
+                    MetricDetailView(metric: metric, effortReadout: readout)
                 }
             case .metricSourced(let key, let source):
                 // Exact (key, source) resolution, order-independent. Fall back to the bare-key entry,
@@ -61,16 +126,44 @@ extension View {
                     ?? MetricCatalog.all.first(where: { $0.key == key }) {
                     MetricDetailView(metric: m)
                 } else {
-                    HealthView()
+                    metricFallback
                 }
             case .metricExplorer: MetricExplorerView()
             case .workouts: WorkoutsView()
+            case .workoutDetail(let startTs, let sport): WorkoutsView(openDetailKey: "\(startTs)|\(sport)")
             case .dataSources: DataSourcesView()
             case .stress: StressView()
             case .sleep: SleepView()
-            case .health: HealthView()
+            case .sleepAdd: SleepView(opensAdd: true)
+            case .health:
+                // The Health Monitor left the iPhone (navigation round 2026-12-17): its vitals are the Health tab's
+                // "Your vitals", its sync the strap page, its fitness age AgeLess. A stale route lands on the vitals.
+                #if os(iOS)
+                ForgeVitalBandsPage()
+                #else
+                HealthView()
+                #endif
             case .hydration: HydrationView()
             case .coupled: CoupledView()
+            case .weight: WeightDetailView()
+            case .energy:
+                #if os(iOS)
+                if NoopVisualStyle.skin == .forge { ForgeEnergyView() } else { EnergyDetailView() }
+                #else
+                EnergyDetailView()
+                #endif
+            case .strength: StrengthView()
+            case .cardio: CardioView()
+            case .trainingLoad: TrainingLoadView()
+            case .coach: CoachView()
+            case .goals: GoalsOverviewScreen()
+            case .periodGoal(let id): PeriodGoalDetailView(goalId: id)
+            case .trends:
+                #if os(iOS)
+                if NoopVisualStyle.skin == .forge { ForgeTrendsView() } else { TrendsView() }
+                #else
+                TrendsView()
+                #endif
             }
         }
     }
@@ -108,4 +201,14 @@ enum HeroRingMetric {
 
     /// Charge, Effort, Rest, in the order the hero row renders them.
     static let all = [charge, effort, rest]
+}
+
+extension CoachCardContext {
+    /// The purposes behind a Today dashboard row's one-line summary. Stress has its own switch in Data
+    /// access; every other row there states a core biometric. Beside `TabRoute`, so `CoachCardContext` itself
+    /// needs no app navigation type.
+    static func purposes(forDashboard route: TabRoute) -> Set<CoachPurpose> {
+        if case .stress = route { return [.coreBiometrics, .stress] }
+        return [.coreBiometrics]
+    }
 }

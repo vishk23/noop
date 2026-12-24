@@ -117,6 +117,9 @@ private struct CompareSeries: Identifiable {
 
 struct CompareView: View {
     @EnvironmentObject var repo: Repository
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
 
     // Effort display scale (#268) — routes the Effort metric's min/max + hover read-outs onto WHOOP's
     // 0–21 axis; display-only, the normalized overlay shape is untouched. Every other metric is
@@ -165,13 +168,23 @@ struct CompareView: View {
     /// when the windowed series content actually changes (see `correlationKey`).
     @State private var pairCache: [PairResult] = []
     @State private var pairCacheKey: String = ""
+    /// Analysis migration required: no. This only collapses already-computed relationship cards.
+    @State private var showsAllRelationships = false
+    /// How many days later the second measure of each pair is read (0, 1 or 2), so a delayed relation can be
+    /// looked at. A UI preference like the range, persisted the same way.
+    @AppStorage("compare.shiftDays") private var savedShiftDays = 0
+    private var shift: CompareReading.Shift { CompareReading.Shift(rawValue: savedShiftDays) ?? .sameDay }
+    private var shiftBinding: Binding<CompareReading.Shift> {
+        Binding(get: { CompareReading.Shift(rawValue: savedShiftDays) ?? .sameDay },
+                set: { savedShiftDays = $0.rawValue })
+    }
 
     private let maxSelection = 4
     private let minSelection = 2
     private var loadTaskID: String { "\(selectionKey)|\(repo.refreshSeq)" }
 
     var body: some View {
-        ScreenScaffold(title: "Compare", subtitle: "Overlay signals, draw conclusions.",
+        ScreenScaffold(title: "Compare", subtitle: classicOnlySubtitle("Overlay signals, draw conclusions."),
                        // PERF (scroll): lazy column — byte-identical layout (LazyVStack == eager VStack
                        // alignment/spacing/header). The content is one inner eager VStack; no staggered
                        // reveals, and the only GeometryReaders are chart-local (.chartOverlay plot rects),
@@ -180,17 +193,27 @@ struct CompareView: View {
                        // Liquid finish: the day-of-sky backdrop carries the liquid atmosphere across the
                        // analysis tabs, exactly like Today and the batch-1 screens.
                        topBackground: liquidScaffoldSky()) {
-            VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
-                metricSection
+            VStack(alignment: .leading, spacing: NoopVisualStyle.skin == .forge ? NoopMetrics.gap : NoopMetrics.sectionGap) {
+                if NoopVisualStyle.skin == .forge {
+                    forgeMetricSection
+                } else {
+                    metricSection
+                }
 
                 if selected.count < minSelection {
-                    ComingSoon(what: "Compare needs at least two metrics with history. Import your WHOOP export in Data Sources first.")
+                    ComingSoon(what: "Compare needs at least two metrics with history. Import your WHOOP export in Data Sources first.",
+                               action: ("Open Data Sources", { router.openDataSources() }))
                 } else {
                     let series = activeSeries
                     if series.allSatisfy({ $0.rows.isEmpty }) {
-                        ComingSoon(what: loadedOnce
-                            ? "No data for these metrics in \(range.phrase). Widen the range or pick metrics you've logged."
-                            : "Reading your history…")
+                        if loadedOnce {
+                            ComingSoon(what: "No data for these metrics in \(range.phrase). Widen the range or pick metrics you've logged.")
+                        } else {
+                            ComingSoon.loading("Reading your history…", title: "Reading your history")
+                        }
+                    } else if NoopVisualStyle.skin == .forge {
+                        forgeOverlay(series)
+                        forgeRelationships(series)
                     } else {
                         overlaySection(series)
                         correlationSection(series)
@@ -198,6 +221,7 @@ struct CompareView: View {
                 }
             }
         }
+        .pagePicture("arrow.left.arrow.right", accent: "chart.line.uptrend.xyaxis", tint: .blue)
         .task(id: loadTaskID) {
             await loadSelected()
             refreshPairCache(activeSeries)
@@ -341,6 +365,220 @@ struct CompareView: View {
         loadedOnce = true
     }
 
+    // MARK: - New design
+
+    /// The chosen metrics as filled chips, then the range on its own.
+    private var forgeMetricSection: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.gap) {
+            NoopCard {
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Metrics").font(StrandFont.title2).foregroundStyle(StrandPalette.textPrimary)
+                        Spacer()
+                        Text("up to 4").font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    }
+                    if selected.isEmpty {
+                        Text("Nothing selected yet.")
+                            .font(StrandFont.subhead)
+                            .foregroundStyle(StrandPalette.textTertiary)
+                    }
+                    ForgeFlowLayout { forgeChips }
+                    addMenu.frame(minHeight: 44)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            SegmentedPillControl(CompareRange.allCases, selection: rangeBinding) { $0.label }
+                .accessibilityLabel("Time range")
+            if selected.count >= minSelection, anyWidened {
+                Text(rangeCaption)
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
+            }
+        }
+    }
+
+    private var forgeChips: some View {
+        ForEach(selected) { metric in
+            ForgeFilterChip(title: metric.title, symbol: metric.icon, isSelected: true, showsRemove: true) { remove(metric) }
+                .accessibilityLabel("Remove \(metric.title)")
+        }
+    }
+
+    private func forgeOverlay(_ series: [CompareSeries]) -> some View {
+        let nonEmpty = series.filter { !$0.rows.isEmpty }
+        return NoopCard {
+            VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Overlay").font(StrandFont.title2).foregroundStyle(StrandPalette.textPrimary)
+                    Spacer()
+                    Text("each on its own scale").font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                }
+                if let shared = sharedDaysLine(nonEmpty) {
+                    Text(shared)
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
+                OverlayChart(series: nonEmpty, effortScale: effortScale, height: 180)
+                    .accessibilityLabel(Text(overlaySummary(nonEmpty)))
+                if nonEmpty.contains(where: { (CompareReading.runs(days: $0.rows.map(\.day)).last ?? 0) > 0 }) {
+                    Text("Lines break where three or more days have no reading.")
+                        .font(StrandFont.caption)
+                        .foregroundStyle(StrandPalette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: NoopMetrics.space3) {
+                    ForEach(nonEmpty) { s in
+                        HStack(spacing: NoopMetrics.space1) {
+                            Capsule().fill(s.color).frame(width: 14, height: 3).accessibilityHidden(true)
+                            Text(s.metric.title).lineLimit(1)
+                        }
+                    }
+                }
+                .font(StrandFont.caption)
+                .foregroundStyle(StrandPalette.textSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// How many days the shown measures share, said once above the overlay: a line drawn from a handful of
+    /// shared days should not read like one drawn from a year. Nil with fewer than two measures.
+    private func sharedDaysLine(_ series: [CompareSeries]) -> String? {
+        guard series.count >= 2 else { return nil }
+        let n = CompareReading.sharedDayCount(series.map { $0.rows.map(\.day) })
+        if series.count == 2 {
+            return n == 1 ? String(localized: "1 day with both values")
+                : String(localized: "\(n) days with both values")
+        }
+        return n == 1 ? String(localized: "1 day with all values")
+            : String(localized: "\(n) days with all values")
+    }
+
+    /// The overlay's one spoken summary: which measures it draws and on how many days they meet.
+    private func overlaySummary(_ series: [CompareSeries]) -> String {
+        let names = series.map(\.metric.title).formatted(.list(type: .and))
+        guard let shared = sharedDaysLine(series) else { return String(localized: "Overlay of \(names)") }
+        return String(localized: "Overlay of \(names), \(shared)")
+    }
+
+    private static func shiftLabel(_ s: CompareReading.Shift) -> String {
+        switch s {
+        case .sameDay: return String(localized: "Same day")
+        case .oneDay: return String(localized: "+1 day")
+        case .twoDays: return String(localized: "+2 days")
+        }
+    }
+
+    /// The day shift between the two measures of each pair: the second one read on the same day, a day later or
+    /// two days later, so a delayed relation (a hard day, then the next morning) can be seen.
+    private var shiftPicker: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            Text("Read the second measure")
+                .font(StrandFont.subhead)
+                .foregroundStyle(StrandPalette.textSecondary)
+            SegmentedPillControl(CompareReading.Shift.allCases, selection: shiftBinding, fillsAvailableWidth: true) {
+                Self.shiftLabel($0)
+            }
+            .accessibilityLabel("Day shift between the two measures")
+        }
+        .padding(.horizontal, NoopMetrics.space1)
+    }
+
+    /// The strongest pair drawn day by day and said in a sentence. The other pairs stay one tap away.
+    @ViewBuilder
+    private func forgeRelationships(_ series: [CompareSeries]) -> some View {
+        let pairs = pairResults(series)
+        if series.filter({ !$0.rows.isEmpty }).count >= 2 {
+            shiftPicker
+        }
+        if let first = pairs.first {
+            forgePairCard(first)
+            if pairs.count > 1 {
+                DisclosureGroup(isExpanded: $showsAllRelationships) {
+                    VStack(spacing: NoopMetrics.gap) {
+                        ForEach(Array(pairs.dropFirst())) { forgePairCard($0) }
+                    }
+                    .padding(.top, NoopMetrics.space2)
+                } label: {
+                    Text("All relationships (\(pairs.count))")
+                        .font(StrandFont.subhead)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
+                .padding(.horizontal, NoopMetrics.space1)
+            }
+        } else {
+            NoopCard {
+                Text(shift == .sameDay
+                     ? String(localized: "Not enough overlapping days between these metrics in \(range.phrase). Widen the range.")
+                     : String(localized: "No days line up with this shift in \(range.phrase). Try the same day or widen the range."))
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func forgePairCard(_ p: PairResult) -> some View {
+        NoopCard {
+            VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("How they move together").font(StrandFont.title2).foregroundStyle(StrandPalette.textPrimary)
+                    Spacer(minLength: NoopMetrics.space2)
+                    Text("one dot per day").font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                }
+                if p.days.count >= 2 {
+                    ForgePairScatter(points: p.days.map { (a: $0.a, b: $0.b) }, tint: StrandPalette.chargeColor,
+                                     showsFitLine: p.reading.showsFitLine)
+                        .frame(height: 170)
+                        .accessibilityHidden(true)
+                }
+                Text(forgeSentence(p))
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(pairCaption(p))
+                    .font(StrandFont.caption)
+                    .foregroundStyle(StrandPalette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Which measure is read when, and on how many days the two meet.
+    private func pairCaption(_ p: PairResult) -> String {
+        let a = p.a.metric.title, b = p.b.metric.title
+        switch p.shift {
+        case .sameDay:
+            return p.n == 1 ? String(localized: "\(a), \(b) · 1 day together")
+                : String(localized: "\(a), \(b) · \(p.n) days together")
+        case .oneDay:
+            return p.n == 1 ? String(localized: "\(b) the day after \(a) · 1 day together")
+                : String(localized: "\(b) the day after \(a) · \(p.n) days together")
+        case .twoDays:
+            return p.n == 1 ? String(localized: "\(b) two days after \(a) · 1 day together")
+                : String(localized: "\(b) two days after \(a) · \(p.n) days together")
+        }
+    }
+
+    /// The pair in one sentence. Without a clear relation the card draws no line and says why: too few days
+    /// together, or days enough but nothing that holds up.
+    private func forgeSentence(_ p: PairResult) -> String {
+        let a = p.a.metric.title, b = p.b.metric.title
+        switch p.reading.verdict {
+        case .tooFew: return String(localized: "Too few days together to draw a line.")
+        case .unclear: return String(localized: "No clear relation in these days.")
+        case .clear: break
+        }
+        switch (abs(p.r), p.r >= 0) {
+        case (..<0.5, true): return String(localized: "When \(a) rises, \(b) tends to rise a little. A link, not proof of cause.")
+        case (..<0.5, false): return String(localized: "When \(a) rises, \(b) tends to fall a little. A link, not proof of cause.")
+        case (_, true): return String(localized: "When \(a) rises, \(b) tends to rise. A clear link, not proof of cause.")
+        case (_, false): return String(localized: "When \(a) rises, \(b) tends to fall. A clear link, not proof of cause.")
+        }
+    }
+
     // MARK: - Metric picker section (chips + range control)
 
     private var metricSection: some View {
@@ -367,7 +605,7 @@ struct CompareView: View {
                     if selected.count >= minSelection {
                         Text(rangeCaption)
                             .font(StrandFont.footnote)
-                            .foregroundStyle(anyWidened ? StrandPalette.statusWarning : StrandPalette.textTertiary)
+                            .foregroundStyle(anyWidened ? StrandPalette.statusWarningForeground : StrandPalette.textTertiary)
                             .accessibilityLabel(rangeCaption)
                     }
 
@@ -506,8 +744,16 @@ struct CompareView: View {
         let id: String
         let a: CompareSeries
         let b: CompareSeries
-        let r: Double
-        let n: Int
+        /// The shared days, the second series read `shift` days later (`CompareReading.paired`).
+        let days: [CompareReading.PairedDay]
+        /// The core's reading of this pair within the screen's family (`CompareReading.read`).
+        let reading: CompareReading.PairReading
+        let shift: CompareReading.Shift
+        var r: Double { reading.correlation?.r ?? 0 }
+        var n: Int { reading.n }
+        /// Whether the link is clear under the app's one rule (`SignificanceRule`): every pair the screen scans is
+        /// one family.
+        var clear: Bool { reading.verdict == .clear }
     }
 
     /// A stable fingerprint of the inputs the correlation scan depends on: the
@@ -518,7 +764,7 @@ struct CompareView: View {
         series
             .filter { !$0.rows.isEmpty }
             .map { s in "\(s.id):\(s.rows.count):\(s.rows.first?.day ?? "")>\(s.rows.last?.day ?? "")" }
-            .joined(separator: "|")
+            .joined(separator: "|") + "|shift:\(shift.rawValue)"
     }
 
     /// Cached accessor used by the body. Returns the memoized scan when the inputs
@@ -530,23 +776,34 @@ struct CompareView: View {
         correlationKey(series) == pairCacheKey ? pairCache : computePairResults(series)
     }
 
-    /// The actual (expensive) pairwise scan. Pure — no view state read/written.
+    /// The actual (expensive) pairwise scan. Pure — no view state read/written. The pairing (with the chosen
+    /// day shift) and the strong-or-weak verdict are the core's (`CompareReading`); every pair this screen
+    /// scans is one family under the app's significance rule (Q53). A pair that shares no day at all is left
+    /// out; one with a few days stays, so its card can say there are too few to draw a line.
     private func computePairResults(_ series: [CompareSeries]) -> [PairResult] {
-        var out: [PairResult] = []
         let s = series.filter { !$0.rows.isEmpty }
-        guard s.count >= 2 else { return out }
+        guard s.count >= 2 else { return [] }
+        let shift = self.shift
+        var found: [(a: CompareSeries, b: CompareSeries, days: [CompareReading.PairedDay])] = []
         for i in 0..<(s.count - 1) {
             for j in (i + 1)..<s.count {
-                let pairs = CorrelationEngine.alignByDay(s[i].rows, s[j].rows)
-                guard pairs.count >= 3, let c = CorrelationEngine.pearson(pairs) else { continue }
-                out.append(PairResult(
-                    id: "\(s[i].id)~\(s[j].id)",
-                    a: s[i], b: s[j], r: c.r, n: c.n
-                ))
+                let days = CompareReading.paired(s[i].rows, s[j].rows, shiftDays: shift.rawValue)
+                guard !days.isEmpty else { continue }
+                found.append((s[i], s[j], days))
             }
         }
-        // Strongest relationships first.
-        out.sort { abs($0.r) > abs($1.r) }
+        let readings = CompareReading.read(family: found.map(\.days))
+        var out = zip(found, readings).map { pair, reading in
+            PairResult(id: "\(pair.a.id)~\(pair.b.id)", a: pair.a, b: pair.b, days: pair.days,
+                       reading: reading, shift: shift)
+        }
+        // Clear relationships first, then the strongest; pairs with too few days last.
+        out.sort { lhs, rhs in
+            let l = lhs.reading.verdict == .tooFew, r = rhs.reading.verdict == .tooFew
+            if l != r { return r }
+            if lhs.clear != rhs.clear { return lhs.clear }
+            return abs(lhs.r) > abs(rhs.r)
+        }
         return out
     }
 
@@ -560,7 +817,8 @@ struct CompareView: View {
 
     @ViewBuilder
     private func correlationSection(_ series: [CompareSeries]) -> some View {
-        let pairs = pairResults(series)
+        // The classic cards print r, so they keep to pairs where one exists.
+        let pairs = pairResults(series).filter { $0.reading.correlation != nil }
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             SectionHeader("How They Move Together",
                           overline: "Pearson r · \(range.phrase)",
@@ -577,8 +835,25 @@ struct CompareView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                ForEach(pairs) { p in
-                    pairCard(p)
+                // Lead with the strongest conclusion. The remaining pair matrix stays available without
+                // making the first useful answer compete with a wall of near-identical cards.
+                pairCard(pairs[0])
+                if pairs.count > 1 {
+                    DisclosureGroup(isExpanded: $showsAllRelationships) {
+                        VStack(spacing: NoopMetrics.gap) {
+                            ForEach(Array(pairs.dropFirst())) { p in pairCard(p) }
+                        }
+                        .padding(.top, NoopMetrics.space2)
+                    } label: {
+                        Label("All relationships (\(pairs.count))",
+                              systemImage: "point.3.connected.trianglepath.dotted")
+                            .font(StrandFont.subhead)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                    }
+                    .padding(NoopMetrics.space3)
+                    .background(StrandPalette.surfaceInset,
+                                in: RoundedRectangle(cornerRadius: NoopMetrics.cardRadius,
+                                                     style: .continuous))
                 }
             }
         }
@@ -630,7 +905,7 @@ struct CompareView: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(p.a.metric.title) versus \(p.b.metric.title), r equals \(String(format: "%.2f", p.r)), \(p.n) days")
+        .accessibilityLabel("\(p.a.metric.title) versus \(p.b.metric.title), r equals \(UnitFormatter.localizedMark(String(format: "%.2f", p.r))), \(p.n) days")
     }
 
     // MARK: - Insight language
@@ -639,7 +914,7 @@ struct CompareView: View {
     /// conclusion when |r| is notable.
     private func insightSentence(_ p: PairResult) -> String {
         let head = String(localized: "\(p.a.metric.title) ↔ \(p.b.metric.title): r = \(signedR(p.r)) (\(strengthWord(p.r)) \(directionWord(p.r))) over \(p.n) shared days.")
-        guard abs(p.r) >= 0.3 else {
+        guard p.clear else {
             return String(localized: "\(head) No clear relationship. They move largely independently.")
         }
         let aT = p.a.metric.title.lowercased()
@@ -651,7 +926,7 @@ struct CompareView: View {
     }
 
     private func signedR(_ r: Double) -> String {
-        (r >= 0 ? "+" : "−") + String(format: "%.2f", abs(r))
+        (r >= 0 ? "+" : "−") + UnitFormatter.localizedMark(String(format: "%.2f", abs(r)))
     }
 
     private func strengthWord(_ r: Double) -> String {
@@ -672,6 +947,39 @@ struct CompareView: View {
     private func correlationColor(_ r: Double) -> Color {
         let base = r >= 0 ? StrandPalette.statusPositive : StrandPalette.statusCritical
         return base.opacity(0.55 + 0.45 * min(abs(r), 1.0))
+    }
+}
+
+/// One dot per shared day, each axis scaled to its own values, with the line through the cloud.
+private struct ForgePairScatter: View {
+    let points: [(a: Double, b: Double)]
+    let tint: Color
+    /// The fit line is drawn only through a relation the core calls clear; a weak pairing keeps its dots.
+    var showsFitLine = true
+
+    var body: some View {
+        Canvas { context, size in
+            guard let loA = points.map(\.a).min(), let hiA = points.map(\.a).max(),
+                  let loB = points.map(\.b).min(), let hiB = points.map(\.b).max(),
+                  hiA > loA, hiB > loB else { return }
+            let inset: CGFloat = 8
+            let x = { (v: Double) in inset + CGFloat((v - loA) / (hiA - loA)) * (size.width - inset * 2) }
+            let y = { (v: Double) in size.height - inset - CGFloat((v - loB) / (hiB - loB)) * (size.height - inset * 2) }
+            let n = Double(points.count)
+            let meanA = points.map(\.a).reduce(0, +) / n, meanB = points.map(\.b).reduce(0, +) / n
+            let spread = points.reduce(0) { $0 + pow($1.a - meanA, 2) }
+            if showsFitLine, spread > 0 {
+                let slope = points.reduce(0) { $0 + ($1.a - meanA) * ($1.b - meanB) } / spread
+                var line = Path()
+                line.move(to: CGPoint(x: x(loA), y: y(meanB + slope * (loA - meanA))))
+                line.addLine(to: CGPoint(x: x(hiA), y: y(meanB + slope * (hiA - meanA))))
+                context.stroke(line, with: .color(StrandPalette.textTertiary), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+            }
+            for p in points {
+                let rect = CGRect(x: x(p.a) - 4, y: y(p.b) - 4, width: 8, height: 8)
+                context.fill(Path(ellipseIn: rect), with: .color(tint.opacity(0.75)))
+            }
+        }
     }
 }
 
@@ -750,6 +1058,13 @@ private struct OverlayChart: View {
         let title: String
         let date: Date
         let norm: Double
+        /// The unbroken stretch this point belongs to (`CompareReading.runs`): a line joins only points of one
+        /// run, so a month without readings shows as a gap instead of a straight line that reads as data.
+        var run = 0
+        /// A run of a single reading draws no line; it is marked with a dot instead so it does not vanish.
+        var isolated = false
+        /// The Charts series identity of the stretch: metric and run together.
+        var runKey: String { "\(title)#\(run)" }
     }
 
     /// Everything `body` derives from `series`, computed ONCE per data change instead
@@ -797,9 +1112,12 @@ private struct OverlayChart: View {
 
             for s in series {
                 densest = max(densest, s.rows.count)
+                // Runs come from the full-resolution days, before any downsampling, so thinning a long
+                // series can never open a false gap.
+                let runs = CompareReading.runs(days: s.rows.map(\.day))
                 var pts: [Plot] = []
                 pts.reserveCapacity(s.rows.count)
-                for row in s.rows {
+                for (index, row) in s.rows.enumerated() {
                     byDay[row.day, default: [:]][s.id] = row.value
                     let d: Date
                     if let cached = dateCache[row.day] {
@@ -810,12 +1128,12 @@ private struct OverlayChart: View {
                     } else {
                         continue // unparseable day: not plottable (as before)
                     }
-                    pts.append(Plot(title: s.metric.title, date: d, norm: s.normalized(row.value)))
+                    pts.append(Plot(title: s.metric.title, date: d, norm: s.normalized(row.value), run: runs[index]))
                 }
                 if let row = s.rows.last, let d = dateCache[row.day] ?? parseCompareDay(row.day) {
                     caps.append(Plot(title: s.metric.title, date: d, norm: s.normalized(row.value)))
                 }
-                drawn.append(contentsOf: Model.minMaxBucketed(pts))
+                drawn.append(contentsOf: Model.drawnRuns(pts))
             }
 
             plots = drawn
@@ -825,21 +1143,53 @@ private struct OverlayChart: View {
             showsPointMarks = densest <= Model.pointMarkGate
         }
 
-        /// Min/max-per-bucket downsample of ONE series' plot points, mirroring
+        /// One series' points split into its runs, each downsampled on its own with a share of the vertex budget
+        /// in proportion to its length, so no bucket ever spans a gap and every run keeps its first and last
+        /// day. A run of one reading is flagged `isolated` so the chart can mark it with a dot.
+        static func drawnRuns(_ points: [Plot]) -> [Plot] {
+            guard !points.isEmpty else { return [] }
+            var groups: [[Plot]] = []
+            for p in points {
+                if let last = groups.last?.last, last.run == p.run {
+                    groups[groups.count - 1].append(p)
+                } else {
+                    groups.append([p])
+                }
+            }
+            let total = points.count
+            var out: [Plot] = []
+            out.reserveCapacity(min(total, targetVertices + groups.count * 2))
+            for group in groups {
+                if group.count == 1 {
+                    var single = group[0]
+                    single.isolated = true
+                    out.append(single)
+                } else if total <= markThreshold {
+                    out.append(contentsOf: group)
+                } else {
+                    let share = max(4, targetVertices * group.count / total)
+                    out.append(contentsOf: minMaxBucketed(group, threshold: share, target: share))
+                }
+            }
+            return out
+        }
+
+        /// Min/max-per-bucket downsample of ONE run's plot points, mirroring
         /// `ChartDownsample.minMaxBucketed` in StrandDesign: each interior bucket
         /// contributes its lowest and highest sample in time order, so every visible
         /// peak and trough survives and the line silhouette is unchanged at normal
         /// chart widths; first and last points are always kept. Pure + deterministic.
-        static func minMaxBucketed(_ points: [Plot]) -> [Plot] {
+        static func minMaxBucketed(_ points: [Plot], threshold: Int = markThreshold,
+                                   target: Int = targetVertices) -> [Plot] {
             let n = points.count
-            guard n > markThreshold, n > 2 else { return points }
+            guard n > threshold, n > 2 else { return points }
 
             // Reserve the first and last; bucket the interior. Each bucket yields up
-            // to 2 vertices (min+max), so aim for ~targetVertices/2 buckets.
+            // to 2 vertices (min+max), so aim for ~target/2 buckets.
             let first = points[0]
             let last = points[n - 1]
             let interior = n - 2
-            let bucketCount = max(1, (targetVertices - 2) / 2)
+            let bucketCount = max(1, (target - 2) / 2)
             guard bucketCount < interior else { return points }
 
             var out: [Plot] = []
@@ -908,29 +1258,51 @@ private struct OverlayChart: View {
         series.first(where: { $0.metric.title == title })?.color
     }
 
+    /// The overlay's ONLY encoding is colour: four lines, four hues, a legend naming them. For a
+    /// reader who cannot separate those hues that is no encoding at all, so when the system switch is
+    /// on each line also takes a distinct dash pattern (`ChartDifferentiation`). Off — the default —
+    /// nothing changes.
+    @Environment(\.noopDifferentiateWithoutColor) private var differentiateWithoutColor
+
+    /// This metric's position in the selection, which is what picks its dash. Falls back to 0 (solid)
+    /// for a title not in the current selection, which cannot happen while the plots and the series
+    /// come from the same model.
+    private func seriesIndex(_ title: String) -> Int {
+        series.firstIndex(where: { $0.metric.title == title }) ?? 0
+    }
+
     var body: some View {
         let model = currentModel
         // Computed once so the marks and their label format agree about which days are shown.
         let axisDays = ChartAxisDays.spanning(model.plots.map(\.date))
         Chart(model.plots) { p in
+            // One Charts series per unbroken run, so the line stops at a gap of more than two days.
             LineMark(
                 x: .value("Date", p.date),
-                y: .value("Normalized", p.norm)
+                y: .value("Normalized", p.norm),
+                series: .value("Run", p.runKey)
             )
             .interpolationMethod(.catmullRom)
-            .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
+            .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round,
+                                   dash: differentiateWithoutColor
+                                       ? ChartDifferentiation.dashPattern(seriesIndex: seriesIndex(p.title))
+                                       : []))
             .foregroundStyle(by: .value("Metric", p.title))
 
             // Per-point dots are only legible on sparse series; on a dense window they
             // overlap into the line while still costing a mark each (same gate as
             // TrendChart). The line carries the data past the gate.
-            if model.showsPointMarks {
+            if model.showsPointMarks || p.isolated {
                 PointMark(
                     x: .value("Date", p.date),
                     y: .value("Normalized", p.norm)
                 )
                 .symbolSize(10)
                 .foregroundStyle(by: .value("Metric", p.title))
+                // A second redundant encoding on the dots, for the same reason as the dashes above.
+                // Only when the switch is on: `symbol(by:)` adds a shape scale, and on a dense window
+                // that is a mark cost the default look has no reason to pay.
+                .symbol(by: .value("Metric", differentiateWithoutColor ? p.title : ""))
             }
         }
         // Bevel "now" end-caps — a soft halo + bright core on each series' latest point, drawn on top.
@@ -954,6 +1326,8 @@ private struct OverlayChart: View {
             .accessibilityHidden(true)
         }
         .chartForegroundStyleScale(range: series.map(\.color))
+        // The plot draws in from the left, as every trend line in the new design does.
+        .chartPlotStyle { plot in plot.modifier(ChartDrawIn()) }
         .chartYScale(domain: 0...1)
         .chartYAxis {
             // Normalized axis — label endpoints as low/high rather than raw numbers.

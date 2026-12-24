@@ -371,8 +371,8 @@ themselves and risk diverging on the offsets.
 | `rr_count` | int | number of beat-to-beat (R-R) intervals decoded in this second; NULL when none |
 | `rr_mean_ms` | ms | mean R-R interval (≈ 60000/`hr`) |
 | `rmssd` | ms | root-mean-square of successive R-R differences — standard short-window **HRV**; NULL when `rr_count` < 2 |
-| `spo2_red`, `spo2_ir` | raw ADC counts | red & IR optical channel intensities. **Not a blood-oxygen %** — the red/IR ratio underlies SpO₂, but we store raw counts (no calibration invented). WHOOP 4 (v24) only |
-| `skin_temp_raw` | raw ADC | skin-temperature sensor reading. **Not °C** — absolute raw count (the app derives a personal-baseline deviation; we keep the raw value). WHOOP 4 (v24) only |
+| `spo2_red`, `spo2_ir` | raw u16 | Misnamed: on a WHOOP 4.0 (41.17.6.0) these are slow reference words, **not** red & IR optical intensities, so their ratio is not an SpO₂ signal either (see `docs/BLE_REVERSE_ENGINEERING.md`). WHOOP 4 (v24) only |
+| `skin_temp_raw` | 0.1 °C (v24) | skin-temperature register at v24 frame @76, decidegrees; `skin_temp_c` = raw/10. Absolute accuracy not checked against a thermometer. WHOOP 4 (v24) only |
 | `resp_raw` | raw ADC | respiration-related raw reading. WHOOP 4 (v24) only |
 | `record_version` | int | source record layout: **24** = WHOOP 4; **18 / 26** = WHOOP 5. Tells the consumer which columns are real vs NULL for this row |
 

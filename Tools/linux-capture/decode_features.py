@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS feat_event (
 def apply_schema(conn):
     """Create the value tables + indices on `conn` if absent (idempotent)."""
     conn.executescript(FEATURE_SCHEMA)
-    # Idempotent migration for pre-existing DBs: add skin_temp_c (°C = skin_temp_raw / 128, the AS6221
-    # sensor's native 7.8125 m°C/LSB scale) if an older feat_second lacks it.
+    # Idempotent migration for pre-existing DBs: add skin_temp_c (°C; skin_temp_raw / 10 for a WHOOP 4 v24
+    # record, / 128 otherwise — see feature_to_rows) if an older feat_second lacks it.
     cols = {r[1] for r in conn.execute("PRAGMA table_info(feat_second)")}
     if "skin_temp_c" not in cols:
         conn.execute("ALTER TABLE feat_second ADD COLUMN skin_temp_c REAL")
@@ -104,9 +104,15 @@ def feature_to_rows(rec):
             hr = None
         rr = [x for x in (p.get("rr_intervals") or []) if isinstance(x, int)]
         n, mean, rmssd = rr_stats(rr)
-        # Skin temperature: the decoder emits the raw AS6221 register; °C is its native raw/128.
+        # Skin temperature. WHOOP 4 v24 (and v12, same layout): the decoder emits the decidegree register at
+        # frame @76, so °C = raw/10. Other layouts keep the earlier raw/128 (AS6221 native scale) reading.
         st_raw = p.get("skin_temp_raw")
-        st_c = (st_raw / 128.0) if isinstance(st_raw, (int, float)) else None
+        if not isinstance(st_raw, (int, float)):
+            st_c = None
+        elif rec.get("version") in (24, 12):
+            st_c = st_raw / 10.0
+        else:
+            st_c = st_raw / 128.0
         out["second"] = {
             "unix": unix, "hr": hr,
             "gx": p.get("gravity_x"), "gy": p.get("gravity_y"), "gz": p.get("gravity_z"),

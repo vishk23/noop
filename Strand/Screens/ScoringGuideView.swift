@@ -76,6 +76,7 @@ struct ScoringGuideView: View {
 
     /// Drives the brief highlight pulse on the deep-linked section.
     @State private var highlighted: ScoreSection? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -94,8 +95,8 @@ struct ScoringGuideView: View {
                                   vsWhoop: String(localized: "Same core idea as WHOOP's Recovery % (HRV-led recovery), but our weighting and baseline maths are our own, and openly documented."))
                         scoreCard(.effort,
                                   headline: String(localized: "Effort: how hard did your heart work?"),
-                                  body: String(localized: "Your cardiovascular load. NOOP turns every second of heart rate into a training-impulse using heart-rate-reserve zones (Karvonen), weights time in harder zones more heavily (Edwards / Banister), and places it on a logarithmic 0-100 scale, so easy days sit low and an all-out day approaches 100, which stays genuinely rare. A long walk with little cardio still counts, through a steps / active-energy floor."),
-                                  vsWhoop: String(localized: "Same cardiovascular-load idea as WHOOP's Day Strain (0-21). We rescaled the top of the ladder from 21 to 100 so all three scores share one scale. The rungs didn't move, so a 100 is as rare as a 21.0 was."))
+                                  body: String(localized: "Your cardiovascular load. Every minute of heart rate counts for more the closer it sits to your maximum, measured on your heart-rate reserve (Karvonen) between your resting heart rate at night and the maximum NOOP learns from your workouts (or the one you enter). The day's load lands on a 0-100 curve fitted on 3,760 workouts, with a soft cap near the top, so easy days sit low and 100 stays out of reach. Heart rate below half your reserve does not count toward the day, so hours of standing and walking around do not add up to a hard day. A workout still counts its lighter minutes; the day never reads less than its strongest workout."),
+                                  vsWhoop: String(localized: "Same cardiovascular-load idea as WHOOP's Day Strain (0-21). The curve is fitted on WHOOP's own Strain for 3,760 workouts that people shared, and its top is rescaled from 21 to 100 so all three scores share one scale."))
                         scoreCard(.rest,
                                   headline: String(localized: "Rest: how restorative was your sleep?"),
                                   body: String(localized: "A blend of how long you slept versus your personal need (the biggest factor), how efficiently (asleep versus in bed), how much was restorative (deep + REM sleep), and how consistent your sleep and wake timing is."),
@@ -109,7 +110,9 @@ struct ScoringGuideView: View {
                 // #697/#horizontal-swipe parity, see ScreenScaffold.
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 #endif
-                .onAppear { jump(to: initialSection, using: proxy) }
+                .task(id: initialSection) {
+                    await jump(to: initialSection, using: proxy)
+                }
             }
             Divider().overlay(StrandPalette.hairline)
             footerBar
@@ -131,10 +134,12 @@ struct ScoringGuideView: View {
     private var header: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("YOUR DAILY SCORES").font(StrandFont.overline)
-                    .tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textTertiary)
-                Text("How your scores work").font(StrandFont.rounded(26, weight: .bold))
+                if NoopVisualStyle.skin != .forge {
+                    Text("YOUR DAILY SCORES").font(StrandFont.overline)
+                        .tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textTertiary)
+                }
+                Text("How your scores work").font(NoopVisualStyle.skin == .forge ? StrandFont.title1 : StrandFont.rounded(26, weight: .bold))
                     .foregroundStyle(StrandPalette.textPrimary)
                 Text("Charge · Effort · Rest").font(StrandFont.caption)
                     .foregroundStyle(StrandPalette.textSecondary)
@@ -157,8 +162,8 @@ struct ScoringGuideView: View {
             Button(action: onClose) {
                 Text("Got it").frame(minWidth: 120).padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(StrandPalette.accent)
+            .buttonStyle(.noopProminent)
+            .appleInspiredTint("intelligence")
             .keyboardShortcut(.defaultAction)
         }
         .padding(16)
@@ -169,9 +174,11 @@ struct ScoringGuideView: View {
     private var introCard: some View {
         NoopCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("THE THREE SCORES").font(StrandFont.overline)
-                    .tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                if NoopVisualStyle.skin != .forge {
+                    Text("THE THREE SCORES").font(StrandFont.overline)
+                        .tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
                 Text("NOOP gives you three daily scores (Charge, Effort and Rest), each on a 0-100 scale. They're built from your strap's raw signals using published, peer-reviewed sport science, and computed entirely on your device. They are NOT WHOOP's scores: we don't have WHOOP's private algorithms and don't pretend to. They aim at the same three questions using open science, so they'll usually track WHOOP's in direction, but won't match number-for-number. And that's the point.")
                     .font(StrandFont.subhead)
                     .foregroundStyle(StrandPalette.textSecondary)
@@ -206,10 +213,19 @@ struct ScoringGuideView: View {
     private func scoreCard(_ section: ScoreSection, headline: String, body: String, vsWhoop: String) -> some View {
         NoopCard(tint: section.accent) {
             VStack(alignment: .leading, spacing: 14) {
+                if NoopVisualStyle.skin == .forge {
+                    switch section {
+                    case .charge: ExplainerScoreInputs.charge
+                    case .effort: ExplainerScoreInputs.effort
+                    case .rest: ExplainerScoreInputs.rest
+                    }
+                }
                 // Header row — the flat sample ring sits beside the accent icon + headline.
                 HStack(alignment: .center, spacing: 14) {
-                    sampleRing(section)
-                        .accessibilityHidden(true)
+                    if NoopVisualStyle.skin != .forge {
+                        sampleRing(section)
+                            .accessibilityHidden(true)
+                    }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: section.icon)
@@ -254,7 +270,7 @@ struct ScoringGuideView: View {
                 .strokeBorder(section.accent, lineWidth: 2)
                 .opacity(highlighted == section ? 1 : 0)
         )
-        .animation(.easeOut(duration: 0.35), value: highlighted)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: highlighted)
         .id(section.id)
     }
 
@@ -314,17 +330,25 @@ struct ScoringGuideView: View {
     // MARK: - Deep-link
 
     /// Scroll to the requested section and pulse its highlight, then fade it.
-    private func jump(to section: ScoreSection?, using proxy: ScrollViewProxy) {
+    @MainActor
+    private func jump(to section: ScoreSection?, using proxy: ScrollViewProxy) async {
         guard let section else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        await Task.yield()
+        if reduceMotion {
+            proxy.scrollTo(section.id, anchor: .top)
+        } else {
             withAnimation(.easeInOut(duration: 0.35)) {
                 proxy.scrollTo(section.id, anchor: .top)
             }
-            highlighted = section
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                if highlighted == section { highlighted = nil }
-            }
         }
+        highlighted = section
+        guard !reduceMotion else {
+            highlighted = nil
+            return
+        }
+        try? await Task.sleep(for: .seconds(1.6))
+        guard !Task.isCancelled else { return }
+        if highlighted == section { highlighted = nil }
     }
 }
 

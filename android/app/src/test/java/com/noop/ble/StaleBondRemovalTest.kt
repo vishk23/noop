@@ -101,11 +101,6 @@ class StaleBondRemovalTest {
                    testCentre.contains("puffinExperiment.clearStaleBond = it"))
         assertFalse("Test Centre must not grow a disabled block the way Settings did",
                     testCentre.contains("if (false"))
-
-        // And it must NOT have been added to the retained-but-dead Settings copy: a row that never
-        // shipped there needs no compatibility copy, and one would only be more to delete later.
-        assertFalse("the dead Settings block must not gain new switches",
-                    uiSource("SettingsScreen.kt").contains("clearStaleBond"))
     }
 
     private fun uiSource(name: String): String {

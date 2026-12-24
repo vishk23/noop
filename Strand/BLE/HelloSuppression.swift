@@ -1,5 +1,6 @@
 import Foundation
 import WhoopProtocol
+import StrandCore
 
 /// Whether to send the WHOOP 5/MG CLIENT_HELLO at all on this connect.
 ///
@@ -124,15 +125,46 @@ enum HelloSuppressionStore {
         return UserDefaults.standard.bool(forKey: key)
     }
 
-    static func setSuppressed(_ peripheralId: String?, _ suppressed: Bool) {
+    static func setSuppressed(_ peripheralId: String?, _ suppressed: Bool, now: Date = Date()) {
         guard let key = helloSuppressionPrefKey(peripheralId) else { return }
+        let defaults = UserDefaults.standard
         if suppressed {
-            UserDefaults.standard.set(true, forKey: key)
+            // The first latch starts the retry clock (`HelloRetrySchedule`); a latch that is already set keeps
+            // the clock and the count it has, so a give-up re-earned after a retry does not reset the backoff.
+            if !defaults.bool(forKey: key) {
+                defaults.set(now.timeIntervalSince1970, forKey: key + ".at")
+                defaults.removeObject(forKey: key + ".retries")
+            }
+            defaults.set(true, forKey: key)
         } else {
             // Remove rather than store false: an absent key and a false one mean the same thing, and this
             // keeps a strap that never latched from leaving a permanent entry behind.
-            UserDefaults.standard.removeObject(forKey: key)
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: key + ".at")
+            defaults.removeObject(forKey: key + ".retries")
         }
+    }
+
+    /// Whether this connect may try the switched-off handshake once more (`HelloRetrySchedule`). A latch from
+    /// before the schedule has no time stamp and is due at once.
+    static func retryDue(_ peripheralId: String?, now: Date = Date()) -> Bool {
+        guard suppressed(peripheralId), let key = helloSuppressionPrefKey(peripheralId) else { return false }
+        let defaults = UserDefaults.standard
+        let at = defaults.object(forKey: key + ".at") as? Double
+        return HelloRetrySchedule.isDue(latchedAt: at.map { Date(timeIntervalSince1970: $0) },
+                                        retries: defaults.integer(forKey: key + ".retries"), now: now)
+    }
+
+    /// Charges one retry before its handshake is written and restarts the wait, so a retry the strap still
+    /// refuses costs one dropped link and the next waits longer. A genuine bond clears it all. Returns the count.
+    @discardableResult
+    static func chargeRetry(_ peripheralId: String?, now: Date = Date()) -> Int {
+        guard let key = helloSuppressionPrefKey(peripheralId) else { return 0 }
+        let defaults = UserDefaults.standard
+        let retries = defaults.integer(forKey: key + ".retries") + 1
+        defaults.set(retries, forKey: key + ".retries")
+        defaults.set(now.timeIntervalSince1970, forKey: key + ".at")
+        return retries
     }
 }
 

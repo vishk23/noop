@@ -19,7 +19,7 @@ import StrandAnalytics
 /// This pins the presentation decision on top of them. Pure, so it needs no strap, no clock and no view.
 final class LiquidChargeCarryTests: XCTestCase {
 
-    private typealias Display = LiquidTodayView.ChargeDisplay
+    private typealias Display = ChargeDisplay
 
     private func day(_ key: String, recovery: Double?) -> DailyMetric {
         DailyMetric(day: key, totalSleepMin: nil, efficiency: nil, deepMin: nil, remMin: nil,
@@ -141,5 +141,78 @@ final class LiquidChargeCarryTests: XCTestCase {
         XCTAssertNil(Display.scored(pct: 61).calibrationDetail)
         XCTAssertNil(Display.carried(pct: 82.3, caption: "Last night · 4 Jul").calibrationDetail)
         XCTAssertNil(Display.noData.calibrationDetail)
+    }
+}
+
+final class LiquidHeroChromeTests: XCTestCase {
+    func testSolidLightHeroHasNoVisibleGreyRim() {
+        XCTAssertEqual(LiquidHeroChrome.rimOpacity(
+            isDark: false, cardOpacity: 1, hasBackdrop: false,
+            reduceTransparency: false, increasedContrast: false
+        ), 0)
+    }
+
+    func testTransparentLightHeroKeepsAnIndependentEdge() {
+        let solid = LiquidHeroChrome.rimOpacity(
+            isDark: false, cardOpacity: 1, hasBackdrop: false,
+            reduceTransparency: false, increasedContrast: false
+        )
+        let transparent = LiquidHeroChrome.rimOpacity(
+            isDark: false, cardOpacity: 0.70, hasBackdrop: true,
+            reduceTransparency: false, increasedContrast: false
+        )
+        XCTAssertGreaterThan(transparent, solid)
+    }
+
+    func testDarkAndIncreasedContrastKeepSeparation() {
+        let dark = LiquidHeroChrome.rimOpacity(
+            isDark: true, cardOpacity: 1, hasBackdrop: false,
+            reduceTransparency: false, increasedContrast: false
+        )
+        let increased = LiquidHeroChrome.rimOpacity(
+            isDark: true, cardOpacity: 1, hasBackdrop: false,
+            reduceTransparency: false, increasedContrast: true
+        )
+        XCTAssertGreaterThan(dark, 0)
+        XCTAssertGreaterThan(increased, dark)
+    }
+
+    func testReduceTransparencyReturnsMinimalOpaqueLightEdge() {
+        XCTAssertEqual(LiquidHeroChrome.rimOpacity(
+            isDark: false, cardOpacity: 0.20, hasBackdrop: true,
+            reduceTransparency: true, increasedContrast: false
+        ), 0.04, accuracy: 0.0001)
+    }
+
+    func testLightHeroFillKeepsAReadableFloor() {
+        XCTAssertEqual(LiquidHeroChrome.lightFillOpacity(cardOpacity: 0), 0.72, accuracy: 0.0001)
+        XCTAssertEqual(LiquidHeroChrome.lightFillOpacity(cardOpacity: 0.5), 0.72, accuracy: 0.0001)
+        XCTAssertEqual(LiquidHeroChrome.lightFillOpacity(cardOpacity: 0.9), 0.9, accuracy: 0.0001)
+        XCTAssertEqual(LiquidHeroChrome.lightFillOpacity(cardOpacity: 3), 1, accuracy: 0.0001)
+    }
+}
+
+/// The hero rings follow the phone's width instead of a fixed 108pt (2026-10-02, on request: bigger rings
+/// that still fit narrow phones). Pins the clamp, the growth with width, and that taps never overlap.
+final class LiquidHeroRingLayoutTests: XCTestCase {
+    func testRingsGrowWithTheRowAndStayClamped() {
+        let se = LiquidHeroRingLayout.diameter(rowWidth: 375 - 32 - 16)
+        let pro = LiquidHeroRingLayout.diameter(rowWidth: 402 - 32 - 16)
+        let proMax = LiquidHeroRingLayout.diameter(rowWidth: 440 - 32 - 16)
+        XCTAssertGreaterThan(pro, 108)
+        XCTAssertLessThan(se, pro)
+        XCTAssertLessThan(pro, proMax)
+        XCTAssertEqual(LiquidHeroRingLayout.diameter(rowWidth: 200), LiquidHeroRingLayout.minDiameter)
+        XCTAssertEqual(LiquidHeroRingLayout.diameter(rowWidth: 1400), LiquidHeroRingLayout.maxDiameter)
+        XCTAssertEqual(LiquidHeroRingLayout.diameter(rowWidth: 0), LiquidHeroRingLayout.fallbackDiameter)
+    }
+
+    func testTapTargetsNeverOverlapNeighbours() {
+        for width in stride(from: CGFloat(240), through: 1400, by: 20) {
+            let slot = LiquidHeroRingLayout.slotWidth(rowWidth: width)
+            let hit = LiquidHeroRingLayout.hitDiameter(rowWidth: width)
+            XCTAssertLessThanOrEqual(hit, slot + 0.001)
+            XCTAssertLessThanOrEqual(hit, LiquidHeroRingLayout.diameter(rowWidth: width))
+        }
     }
 }

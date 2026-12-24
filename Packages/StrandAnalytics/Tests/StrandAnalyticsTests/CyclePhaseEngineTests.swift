@@ -33,6 +33,9 @@ final class CyclePhaseEngineTests: XCTestCase {
         XCTAssertEqual(r.phase, .luteal)
         XCTAssertNotEqual(r.confidence, .learning)
         XCTAssertFalse(r.shiftMarkers.isEmpty)
+        // Every classified night carries its fused index, the series the shift rule reads (`CycleShiftRule`).
+        XCTAssertEqual(r.nights.count, nights.count)
+        XCTAssertEqual(r.nights.first?.day, nights.first?.day)
     }
 
     func testFollicularNightClassifiesFollicular() {
@@ -47,20 +50,36 @@ final class CyclePhaseEngineTests: XCTestCase {
         XCTAssertEqual(r.phase, .follicular)
     }
 
-    func testDetectsPlausibleCycleLength() {
+    /// The cycle length comes from the logged period starts only (decision 2026-12-10). It used to be the median gap
+    /// between elevation edges, which this test pinned on a clean synthetic series; on a real wrist noise opens an edge
+    /// almost every night, so that length was found in none of the research runs and the test asserted a case that
+    /// does not occur.
+    func testCycleLengthComesFromLoggedStartsOnly() {
         let nights = biphasic(cycles: 4, cycleLen: 28)
-        let r = CyclePhaseEngine.classify(nights, baselineUsable: true)
-        XCTAssertNotNil(r.cycleLengthDays)
-        if let len = r.cycleLengthDays {
-            XCTAssertTrue((CyclePhaseEngine.minCycleDays...CyclePhaseEngine.maxCycleDays).contains(len))
-            XCTAssertEqual(len, 28, accuracy: 2)
-        }
-        XCTAssertEqual(r.confidence, .solid)
+        let unlogged = CyclePhaseEngine.classify(nights, baselineUsable: true)
+        XCTAssertNil(unlogged.cycleLengthDays, "temperature edges never give a length")
+        XCTAssertEqual(unlogged.confidence, .building)
+
+        let starts = (0..<4).map { CyclePhaseEngine.shiftDay(nights[0].day, by: $0 * 28)! }
+        let logged = CyclePhaseEngine.classify(nights, baselineUsable: true, loggedPeriodStarts: starts)
+        XCTAssertEqual(logged.cycleLengthDays, 28)
+        XCTAssertEqual(logged.confidence, .solid)
+        XCTAssertEqual(CyclePhaseEngine.loggedCycleLength(starts), 28)
+    }
+
+    func testLoggedCycleLengthIsTheMedianPlausibleGap() {
+        XCTAssertNil(CyclePhaseEngine.loggedCycleLength([]))
+        XCTAssertNil(CyclePhaseEngine.loggedCycleLength(["2026-01-01"]))
+        // 10 days (a second log in one period) and 60 days (a missed log) are left out.
+        XCTAssertEqual(CyclePhaseEngine.loggedCycleLength(["2026-01-01", "2026-01-11", "2026-02-09", "2026-04-10",
+                                                           "2026-05-10"]), 30)
+        XCTAssertEqual(CyclePhaseEngine.loggedCycleLength(["2026-03-01", "2026-01-01", "2026-01-30"]), 30)
     }
 
     func testCycleDayEstimateIsARangeNotAPoint() {
         let nights = biphasic(cycles: 3)
-        let r = CyclePhaseEngine.classify(nights, baselineUsable: true)
+        let r = CyclePhaseEngine.classify(nights, baselineUsable: true,
+                                          loggedPeriodStarts: [CyclePhaseEngine.shiftDay(nights[0].day, by: 56)!])
         XCTAssertNotNil(r.cycleDayLow)
         XCTAssertNotNil(r.cycleDayHigh)
         if let lo = r.cycleDayLow, let hi = r.cycleDayHigh {
@@ -70,13 +89,26 @@ final class CyclePhaseEngineTests: XCTestCase {
 
     // MARK: - Next-period output is a WINDOW, never a single date
 
-    func testNextPeriodIsAWindow() {
-        let nights = biphasic(cycles: 4)
-        let r = CyclePhaseEngine.classify(nights, baselineUsable: true)
-        if let w = r.nextPeriodWindow {
-            XCTAssertLessThanOrEqual(w.earliestDay, w.latestDay)
-            XCTAssertNotEqual(w.earliestDay, w.latestDay)   // a range, not a hard date
-        }
+    func testNextPeriodIsAWindowOneLoggedCycleOn() throws {
+        let nights = Array(biphasic(cycles: 4).dropLast(5))     // the last night lies before the window opens
+        let starts = (0..<4).map { CyclePhaseEngine.shiftDay(nights[0].day, by: $0 * 28)! }
+        let r = CyclePhaseEngine.classify(nights, baselineUsable: true, loggedPeriodStarts: starts)
+        let w = try XCTUnwrap(r.nextPeriodWindow)
+        XCTAssertLessThan(w.earliestDay, w.latestDay)       // a range, not a hard date
+        let trueNextStart = try XCTUnwrap(CyclePhaseEngine.shiftDay(starts.last!, by: 28))
+        XCTAssertEqual(CyclePhaseEngine.daysBetween(trueNextStart, w.earliestDay), -2)
+        XCTAssertEqual(CyclePhaseEngine.daysBetween(trueNextStart, w.latestDay), 2)
+    }
+
+    /// Without a logged start there is no cycle day and no next-period window (decision 2026-12-10). The old
+    /// temperature-only window counted one luteal phase on from the last elevation edge, which this test pinned on a
+    /// clean series; on a real wrist that edge is a single warm night, so the window moved almost nightly.
+    func testWithoutALoggedStartThereIsNoCycleDayOrWindow() {
+        let r = CyclePhaseEngine.classify(biphasic(cycles: 4), baselineUsable: true)
+        XCTAssertNil(r.nextPeriodWindow)
+        XCTAssertNil(r.cycleDayLow)
+        XCTAssertNil(r.cycleDayHigh)
+        XCTAssertNotEqual(r.phase, .learning)
     }
 
     // MARK: - Flat / irregular → "no clear pattern", never a fabricated phase

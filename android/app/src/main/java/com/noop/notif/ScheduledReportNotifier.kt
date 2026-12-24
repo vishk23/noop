@@ -1,5 +1,6 @@
 package com.noop.notif
 
+import com.noop.notif.NotificationOpen.opensVoice
 import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,7 +24,7 @@ import kotlin.math.roundToInt
 // report lands when the next sync + pass completes — NOT the instant you wake or finish a session. The copy
 // is honest about that timing ("after your strap synced"). Everything is on-device.
 //
-// The pure [ScheduledReportPolicy] + the copy builders are JVM-testable (the CallAlertPolicy idiom); the
+// The pure [ScheduledReportPolicy] + the copy builders are JVM-testable; the
 // notifier wires them to a real channel + the persisted dedupe markers in NoopPrefs. Call sites:
 //   - morning recap: the AppViewModel days collector, when a new local-day row with a banked night appears.
 //   - post-workout: after loadWorkouts(), when the newest workout start-ts is newer than the last fired.
@@ -89,15 +90,13 @@ object ScheduledReportPolicy {
     /** Title + body for the morning recap. Charge and Rest are each optional (a night can produce one
      *  without the other); absent ones are simply omitted — never shown as 0 or a guess. Returns null when
      *  neither is present (the caller shouldn't have been asked to build copy, but stay honest). */
-    fun morningCopy(chargePct: Int?, restPct: Int?): Pair<String, String>? {
+    fun morningCopy(chargePct: Int?, restPct: Int?, text: NotifText): Pair<String, String>? {
         val parts = ArrayList<String>(2)
-        chargePct?.let { parts.add("Charge $it") }
-        restPct?.let { parts.add("Rest $it") }
+        chargePct?.let { parts.add(text.get(R.string.notif_morning_charge) + " $it") }
+        restPct?.let { parts.add(text.get(R.string.notif_morning_rest) + " $it") }
         if (parts.isEmpty()) return null
-        val title = "Good morning: last night's recap"
-        val body = parts.joinToString(" · ") +
-            ". Recovery from your strap, scored after it synced this morning."
-        return title to body
+        val body = parts.joinToString(" · ") + ". " + text.get(R.string.notif_morning_suffix)
+        return text.get(R.string.notif_morning_title) to body
     }
 
     /** Title + body for the post-workout summary. [effortDisplay] is already formatted on the user's
@@ -105,32 +104,33 @@ object ScheduledReportPolicy {
      *  with no usable HR omits it rather than inventing one. */
     fun workoutCopy(
         sportLabel: String,
-        effortDisplay: String,
+        effortDisplay: String?,
         effortMaxLabel: String,
         durationLabel: String,
         avgHr: Int?,
+        text: NotifText,
     ): Pair<String, String> {
-        val title = "Workout logged: $sportLabel"
         val pieces = ArrayList<String>(3)
-        pieces.add("Effort $effortDisplay/$effortMaxLabel")
+        // A session with no scored Effort still gets its summary, without the Effort piece.
+        effortDisplay?.let { pieces.add(text.get(R.string.notif_workout_effort) + " $it/$effortMaxLabel") }
         pieces.add(durationLabel)
-        avgHr?.let { pieces.add("avg $it bpm") }
-        val body = pieces.joinToString(" · ") + ". Summarised after your strap synced."
-        return title to body
+        avgHr?.let { pieces.add(text.get(R.string.notif_avg_bpm, it)) }
+        val body = pieces.joinToString(" · ") + ". " + text.get(R.string.notif_workout_suffix)
+        return text.get(R.string.notif_workout_title, sportLabel) to body
     }
 
     /** "42 min" / "1 h 8 min" from a whole-minute duration; clamps a 0/negative span to "under a minute"
      *  so a mis-timed session never reads as "0 min". */
-    fun durationLabel(minutes: Int): String = when {
-        minutes <= 0 -> "under a minute"
-        minutes < 60 -> "$minutes min"
-        minutes % 60 == 0 -> "${minutes / 60} h"
-        else -> "${minutes / 60} h ${minutes % 60} min"
+    fun durationLabel(minutes: Int, text: NotifText): String = when {
+        minutes <= 0 -> text.get(R.string.notif_duration_under_minute)
+        minutes < 60 -> text.get(R.string.notif_duration_minutes, minutes)
+        minutes % 60 == 0 -> text.get(R.string.notif_duration_hours, minutes / 60)
+        else -> text.get(R.string.notif_duration_hours_minutes, minutes / 60, minutes % 60)
     }
 }
 
 object ScheduledReportNotifier {
-    private const val CHANNEL_ID = "noop_scheduled_reports"
+    internal const val CHANNEL_ID = "noop_scheduled_reports"
     // #297: distinct ids so a report never silently replaces another notifier's (tagless notify()).
     // Map: 4201 connection, 4202 illness, 4203 inactivity, 4204 smart alarm, 4205/4206/4207 battery.
     private const val MORNING_NOTIF_ID = 4208
@@ -156,11 +156,19 @@ object ScheduledReportNotifier {
                 nowMinuteOfDay = java.time.LocalTime.now().let { it.hour * 60 + it.minute },
             )
         ) return
-        val copy = ScheduledReportPolicy.morningCopy(chargePct, restPct) ?: return
+        val copy = ScheduledReportPolicy.morningCopy(chargePct, restPct, NotifText.of(context)) ?: return
         runCatching {
             if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+            // One voice says the morning, and the dial governs it (decision 3, `ConversationGate`): a morning the
+            // letter, the brief or the advice holds is done for the summary.
+            val answer = if (ConversationGate.holdsTheMorning(context, "morning-report"))
+                ConversationGate.voice("morning-report", "morning-report.$reportDay") else null
+            if (answer == null || !answer.speak) {
+                NoopPrefs.setReportMorningDay(context, reportDay)
+                return
+            }
             ensureChannel(context)
-            post(context, MORNING_NOTIF_ID, copy.first, copy.second)
+            post(context, MORNING_NOTIF_ID, copy.first, copy.second, answer, "morning-report")
             // Mark fired only after a successful post, so a notifications-disabled night still notifies
             // once they're re-enabled while the same night's row is showing.
             NoopPrefs.setReportMorningDay(context, reportDay)
@@ -187,8 +195,14 @@ object ScheduledReportNotifier {
         ) return
         runCatching {
             if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+            // A glance under the day's budget (decision 3); the after-workout moment stays the rating question's.
+            val answer = ConversationGate.voice("workout-summary", "workout-summary.${newestWorkoutTs ?: 0}")
+            if (!answer.speak) {
+                newestWorkoutTs?.let { NoopPrefs.setReportLastWorkoutTs(context, it) }
+                return
+            }
             ensureChannel(context)
-            post(context, WORKOUT_NOTIF_ID, title, body)
+            post(context, WORKOUT_NOTIF_ID, title, body, answer, "workout-summary")
             newestWorkoutTs?.let { NoopPrefs.setReportLastWorkoutTs(context, it) }
         }
     }
@@ -205,10 +219,11 @@ object ScheduledReportNotifier {
     }
 
     @SuppressLint("MissingPermission")
-    private fun post(context: Context, id: Int, title: String, body: String) {
+    private fun post(context: Context, id: Int, title: String, body: String, answer: ConversationGate.Answer,
+                     voice: String) {
         val openApp = PendingIntent.getActivity(
             context, 3,
-            appLaunchIntent(context),
+            appLaunchIntent(context).opensVoice(voice),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -219,22 +234,22 @@ object ScheduledReportNotifier {
             .setContentIntent(openApp)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .stage(answer)
             .build()
-        NotificationManagerCompat.from(context).notify(id, n)
+        WristNotifications.post(context, id, n)
     }
 
     private fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
+            // Set every time, so a channel made in English earlier takes the wearer's language.
             mgr.createNotificationChannel(
                 NotificationChannel(
-                    CHANNEL_ID, "Daily reports",
+                    CHANNEL_ID, context.getString(R.string.notif_reports_channel_name),
                     NotificationManager.IMPORTANCE_LOW,
                 ).apply {
-                    description = "A morning recap and post-workout summary, after your strap syncs."
+                    description = context.getString(R.string.notif_reports_channel_desc)
                 },
             )
         }

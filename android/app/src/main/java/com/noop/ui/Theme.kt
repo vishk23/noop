@@ -4,7 +4,6 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -14,6 +13,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import android.app.Activity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.RememberObserver
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,14 +46,20 @@ object Palette {
 
     // The active scheme's tokens — snapshot state, so a flip re-resolves every read below (in
     // composables AND Canvas DrawScopes) with no call-site changes. Set by NoopTheme.
-    internal var active by mutableStateOf(DarkTokens)
+    internal var scheme by mutableStateOf(DarkTokens)
+    /** Fork (DX23876): tokens a Forge host lays over the scheme while a classic screen is drawn inside it. */
+    internal var host: PaletteTokens? by mutableStateOf(null)
+    internal var hostDark by mutableStateOf(true)
+    internal val active: PaletteTokens get() = host ?: scheme
     /** True when the light scheme is active (surface code uses this for the per-scheme idiom). */
-    val isLight: Boolean get() = active === LightTokens
+    val isLight: Boolean get() = if (host != null) !hostDark else scheme === LightTokens
 
     // Chart style — when CLASSIC, the DATA accessors below return the throwback red→green ramps
     // (light/dark tuned). Reads ChartStylePrefs.style (snapshot state) so a flip re-colours live.
     val isClassic: Boolean get() = ChartStylePrefs.style == ChartStyle.CLASSIC
-    private val classic: ClassicRamp get() = if (isLight) ClassicLight else ClassicDark
+    /** The chosen chart style's data colours in this appearance, generated from the Swift palette (2026-11-30), so
+     *  every style colours the data exactly as iOS does. */
+    private val ramp: ChartStyleRamp get() = ChartStyleTable.of(ChartStylePrefs.style, isLight)
 
     // Surfaces.
     val surfaceBase get() = active.surfaceBase
@@ -82,17 +89,17 @@ object Palette {
     // Accent — user-selectable chrome anchor (mint default / WHOOP blue / custom). Chrome ONLY; the
     // recovery/strain/sleep DATA worlds are never themed by this. Reads AccentPrefs snapshot state so a
     // change is live. Twin of macOS StrandPalette.accent* branching on AccentColor.
-    val accent get() = when (AccentPrefs.color) {
+    val accent get() = host?.accent ?: when (AccentPrefs.color) {
         AccentColor.MINT -> active.accent
         AccentColor.WHOOP_BLUE -> if (isLight) Color(0xFF234F9E) else Color(0xFF60A0E0)
         AccentColor.CUSTOM -> AccentColor.parseHex(AccentPrefs.customHex, active.accent)
     }
-    val accentHover get() = when (AccentPrefs.color) {
+    val accentHover get() = host?.accentHover ?: when (AccentPrefs.color) {
         AccentColor.MINT -> active.accentHover
         AccentColor.WHOOP_BLUE -> if (isLight) Color(0xFF3A6FC0) else Color(0xFF8FBEEC)
         AccentColor.CUSTOM -> AccentColor.lighten(AccentPrefs.customHex)
     }
-    val accentMuted get() = when (AccentPrefs.color) {
+    val accentMuted get() = host?.accentMuted ?: when (AccentPrefs.color) {
         AccentColor.MINT -> active.accentMuted
         AccentColor.WHOOP_BLUE -> (if (isLight) Color(0xFF234F9E) else Color(0xFF60A0E0)).copy(alpha = 0.18f)
         AccentColor.CUSTOM -> AccentColor.parseHex(AccentPrefs.customHex, active.accent).copy(alpha = 0.18f)
@@ -109,8 +116,7 @@ object Palette {
 
     /** Ordered gradient stops for the recovery scale (Titanium gold, or Classic red→green). */
     val recoveryStops: List<Pair<Float, Color>>
-        get() = if (isClassic) classic.recovery
-                else listOf(0.00f to recovery000, 0.30f to recovery030, 0.55f to recovery055, 0.78f to recovery078, 1.00f to recovery100)
+        get() = ramp.recoveryStops
 
     // Strain / Effort ramp.
     val strain000 get() = active.strain000
@@ -119,51 +125,57 @@ object Palette {
     val strain100 get() = active.strain100
 
     val strainStops: List<Pair<Float, Color>>
-        get() = if (isClassic) classic.strain
-                else listOf(0.00f to strain000, 0.33f to strain033, 0.66f to strain066, 1.00f to strain100)
+        get() = ramp.strainStops
 
     // Sleep stages (Classic adds a purple REM).
-    val sleepAwake get() = if (isClassic) classic.sleepAwake else active.sleepAwake
-    val sleepLight get() = if (isClassic) classic.sleepLight else active.sleepLight
-    val sleepDeep get() = if (isClassic) classic.sleepDeep else active.sleepDeep
-    val sleepREM get() = if (isClassic) classic.sleepREM else active.sleepREM
+    val sleepAwake get() = ramp.sleepAwake
+    val sleepLight get() = ramp.sleepLight
+    val sleepDeep get() = ramp.sleepDeep
+    val sleepREM get() = ramp.sleepREM
 
     // HR zones (Classic = grey→green→yellow→orange→red).
-    val zone1 get() = if (isClassic) classic.zone1 else active.zone1
-    val zone2 get() = if (isClassic) classic.zone2 else active.zone2
-    val zone3 get() = if (isClassic) classic.zone3 else active.zone3
-    val zone4 get() = if (isClassic) classic.zone4 else active.zone4
-    val zone5 get() = if (isClassic) classic.zone5 else active.zone5
+    val zone1 get() = ramp.zone1
+    val zone2 get() = ramp.zone2
+    val zone3 get() = ramp.zone3
+    val zone4 get() = ramp.zone4
+    val zone5 get() = ramp.zone5
 
     /** HR zones indexed 1..5; index 0 mirrors zone1 for convenience. */
     val hrZones: List<Color> get() = listOf(zone1, zone1, zone2, zone3, zone4, zone5)
 
+    // OpenAI's own colours for the "Continue with ChatGPT" button (Sign in with ChatGPT UI guidelines), the twin of
+    // StrandPalette.chatGPTButtonInk / Paper: black with the white mark or white with the black mark, never themed.
+    val chatGptButtonInk = Color(0xFF000000)
+    val chatGptButtonPaper = Color(0xFFFFFFFF)
+
     // Status (Classic = green/amber/red).
-    val statusPositive get() = if (isClassic) classic.statusPositive else active.statusPositive
-    val statusWarning get() = if (isClassic) classic.statusWarning else active.statusWarning
-    val statusCritical get() = if (isClassic) classic.statusCritical else active.statusCritical
+    val statusPositive get() = ramp.statusPositive
+    val statusWarning get() = ramp.statusWarning
+    /** The warning colour for words; [statusWarning] is for fills, symbols and charts. */
+    val statusWarningForeground get() = active.statusWarningForeground
+    val statusCritical get() = ramp.statusCritical
 
     // Per-metric accents (Classic = purple HRV, red risk).
-    val metricCyan get() = if (isClassic) classic.metricCyan else active.metricCyan
-    val metricPurple get() = if (isClassic) classic.metricPurple else active.metricPurple
-    val metricAmber get() = if (isClassic) classic.metricAmber else active.metricAmber
-    val metricRose get() = if (isClassic) classic.metricRose else active.metricRose
+    val metricCyan get() = ramp.metricCyan
+    val metricPurple get() = ramp.metricPurple
+    val metricAmber get() = ramp.metricAmber
+    val metricRose get() = ramp.metricRose
 
     // Domain "colour worlds" (Classic: Charge green, Effort blue, Rest indigo, Stress amber).
-    val chargeColor get() = if (isClassic) classic.chargeColor else active.chargeColor
-    val chargeDeep get() = if (isClassic) classic.chargeDeep else active.chargeDeep
-    val chargeBright get() = if (isClassic) classic.chargeBright else active.chargeBright
-    val chargeGlow get() = if (isClassic) classic.chargeColor else active.chargeGlow
+    val chargeColor get() = ramp.chargeColor
+    val chargeDeep get() = ramp.chargeDeep
+    val chargeBright get() = ramp.chargeBright
+    val chargeGlow get() = ramp.chargeColor
 
-    val effortColor get() = if (isClassic) classic.effortColor else active.effortColor
-    val effortDeep get() = if (isClassic) classic.effortDeep else active.effortDeep
-    val effortBright get() = if (isClassic) classic.effortBright else active.effortBright
-    val effortGlow get() = if (isClassic) classic.effortColor else active.effortGlow
+    val effortColor get() = ramp.effortColor
+    val effortDeep get() = ramp.effortDeep
+    val effortBright get() = ramp.effortBright
+    val effortGlow get() = ramp.effortColor
 
-    val restColor get() = if (isClassic) classic.restColor else active.restColor
-    val restDeep get() = if (isClassic) classic.restDeep else active.restDeep
-    val restBright get() = if (isClassic) classic.restBright else active.restBright
-    val restGlow get() = if (isClassic) classic.restColor else active.restGlow
+    val restColor get() = ramp.restColor
+    val restDeep get() = ramp.restDeep
+    val restBright get() = ramp.restBright
+    val restGlow get() = ramp.restGlow
 
     /**
      * The Rest family's most legible LINE colour — for strokes that must read on a busy or translucent
@@ -176,10 +188,10 @@ object Palette {
      */
     val restLine get() = if (isClassic) restColor else restBright
 
-    val stressColor get() = if (isClassic) classic.stressColor else active.stressColor
-    val stressDeep get() = if (isClassic) classic.stressDeep else active.stressDeep
-    val stressBright get() = if (isClassic) classic.stressBright else active.stressBright
-    val stressGlow get() = if (isClassic) classic.stressColor else active.stressGlow
+    val stressColor get() = ramp.stressColor
+    val stressDeep get() = ramp.stressDeep
+    val stressBright get() = ramp.stressBright
+    val stressGlow get() = ramp.stressColor
 
     /** Deep → bright accent pairs (gauge stroke + diagonal card wash) per domain. */
     val chargeGradientStops: List<Pair<Float, Color>> get() = listOf(0.0f to chargeDeep, 1.0f to chargeBright)
@@ -187,7 +199,7 @@ object Palette {
     val restGradientStops: List<Pair<Float, Color>> get() = listOf(0.0f to restDeep, 1.0f to restBright)
     // Stress ramp: Titanium calm-blue→gold→orange, or Classic green→amber→red.
     val stressGradientStops: List<Pair<Float, Color>>
-        get() = if (isClassic) classic.stress else listOf(0.0f to stressDeep, 0.5f to stressColor, 1.0f to stressBright)
+        get() = listOf(0.0f to stressDeep, 0.5f to stressColor, 1.0f to stressBright)
 
     // Scenic background.
     val scenicCenter get() = active.scenicCenter
@@ -577,13 +589,11 @@ private val NoopShapes = Shapes(
  */
 @Composable
 fun NoopTheme(content: @Composable () -> Unit) {
-    val dark = when (AppearancePrefs.mode) {
-        AppearanceMode.LIGHT -> false
-        AppearanceMode.DARK -> true
-        AppearanceMode.SYSTEM -> isSystemInDarkTheme()
-    }
+    // The one decision ([forgeDark]), also for the bars: a colour profile that is light only kept its light pages on a
+    // dark phone while the status bar turned its icons white, unreadable on them.
+    val dark = com.noop.ui.forge.forgeDark()
     val tokens = if (dark) DarkTokens else LightTokens
-    if (Palette.active !== tokens) Palette.active = tokens
+    if (Palette.scheme !== tokens) Palette.scheme = tokens
 
     // Status-/nav-bar icon appearance: light icons on the dark theme, dark icons on the warm-paper
     // light theme (otherwise the icons are invisible). Edge-to-edge keeps the bars transparent.
@@ -604,4 +614,50 @@ fun NoopTheme(content: @Composable () -> Unit) {
         shapes = NoopShapes,
         content = content,
     )
+}
+
+/**
+ * Fork (DX23876): draws [content] with [tokens] laid over the scheme, for a classic screen shown inside the Forge
+ * Settings, so it takes the Forge colours instead of its own. Palette is global, so the override lasts while the
+ * host is in the composition.
+ *
+ * Hosts are kept as a stack and the newest one still present wins. The older rule ("clear the override if it is
+ * still mine") lost the race when one host replaced another in a single frame: the new host set its tokens while
+ * composing, the old one was disposed afterwards and could still see its own value, and cleared the override. The
+ * onboarding then showed the classic warm-paper beige right after the terms gate (2026-11-14).
+ */
+@Composable
+fun HostedPalette(tokens: PaletteTokens, dark: Boolean, content: @Composable () -> Unit) {
+    remember(tokens, dark) { PaletteHost(tokens, dark) }
+    MaterialTheme(
+        colorScheme = noopColorScheme(tokens, dark),
+        typography = NoopMaterialTypography,
+        shapes = NoopShapes,
+        content = content,
+    )
+}
+
+/** One [HostedPalette] while it is composed. Pushed while composing, so its content reads the tokens at once. */
+private class PaletteHost(val tokens: PaletteTokens, val dark: Boolean) : RememberObserver {
+    init {
+        stack.add(this)
+        Palette.host = tokens
+        Palette.hostDark = dark
+    }
+
+    private fun pop() {
+        stack.remove(this)
+        val top = stack.lastOrNull()
+        Palette.host = top?.tokens
+        if (top != null) Palette.hostDark = top.dark
+    }
+
+    override fun onRemembered() {}
+    override fun onForgotten() = pop()
+    override fun onAbandoned() = pop()
+
+    companion object {
+        // Main-thread only, like every composition that creates one.
+        private val stack = ArrayList<PaletteHost>()
+    }
 }

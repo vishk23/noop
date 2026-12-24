@@ -1,19 +1,14 @@
 package com.noop.notif
 
-import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
 import android.os.Build
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
 import com.noop.R
 import com.noop.data.DailyMetric
 import com.noop.ui.NoopPrefs
-import com.noop.ui.appLaunchIntent
 
-/** Small pure policy so the once-per-day gate is JVM-testable (CallAlertPolicy idiom). */
+/** Small pure policy so the once-per-day gate is JVM-testable. */
 internal object IllnessAlertPolicy {
     /**
      * Notify only on a genuine clear-to-raised transition, at most once a day.
@@ -39,7 +34,7 @@ internal object IllnessAlertPolicy {
  * The message is the on-device APPROXIMATE summary — informational, not a diagnosis.
  */
 object IllnessAlertNotifier {
-    private const val CHANNEL_ID = "noop_illness_watch"
+    internal const val CHANNEL_ID = "noop_illness_watch"
     private const val NOTIF_ID = 4202   // 4201 is the ongoing connection notification
 
     /** The watch averages the last two stored wake-days, so name both while either can keep it raised. */
@@ -49,7 +44,7 @@ object IllnessAlertNotifier {
         return "$alert\n${context.getString(R.string.illness_alert_window, recent[0].day, recent[1].day)}"
     }
 
-    @SuppressLint("MissingPermission") // guarded by areNotificationsEnabled() + runCatching
+    /** Blocking when it notifies (the messages list and the core's budget): call it off the main thread. */
     fun onEvaluated(context: Context, alert: String?) {
         val today = java.time.LocalDate.now().toString()
         val wasRaised = NoopPrefs.illnessWasRaised(context)
@@ -67,44 +62,32 @@ object IllnessAlertNotifier {
         if (wasRaised == null || wasRaised != (alert != null))
             NoopPrefs.setIllnessWasRaised(context, alert != null)
         if (!notify) return
-        // Defensive: never let a notify() throw (revoked POST_NOTIFICATIONS, OEM quirk) crash a collector.
+        // One list and one budget (messages page plan B2): the page shows it, and as an urgent message it may notify
+        // outside the day's three, on this watch's own channel. Defensive: never let it throw into a collector.
         runCatching {
-            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
-            ensureChannel(context)
-            val openApp = PendingIntent.getActivity(
-                context, 2,
-                appLaunchIntent(context),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val n = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_stat_heart)
-                .setContentTitle(context.getString(R.string.illness_alert_title))
-                .setContentText(alert)
-                .setStyle(
-                    NotificationCompat.BigTextStyle()
-                        .bigText("$alert\nOn-device estimate (approximate), not a diagnosis."),
-                )
-                .setContentIntent(openApp)
-                .setAutoCancel(true)
-                .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
-                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                .build()
-            NotificationManagerCompat.from(context).notify(NOTIF_ID, n)
+            AppMessageNotifier.raise(context, "illness", emptyMap(), NOTIF_ID,
+                                     title = context.getString(R.string.illness_alert_title), body = alert)
             NoopPrefs.setIllnessLastNotifiedDay(context, today)
         }
+    }
+
+    /** The illness watch's channel, named in the wearer's language. */
+    internal fun channel(context: Context): String {
+        ensureChannel(context)
+        return CHANNEL_ID
     }
 
     private fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         runCatching {
             val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
+            // Set every time, so a channel made in English earlier takes the wearer's language.
             mgr.createNotificationChannel(
                 NotificationChannel(
-                    CHANNEL_ID, "Illness early-warning",
+                    CHANNEL_ID, context.getString(R.string.notif_illness_channel_name),
                     NotificationManager.IMPORTANCE_DEFAULT,
                 ).apply {
-                    description = "A heads-up when resting HR, HRV, skin temp or respiration drift together vs your baseline."
+                    description = context.getString(R.string.notif_illness_channel_desc)
                 },
             )
         }

@@ -13,7 +13,7 @@ import WhoopProtocol
 /// Pure + deterministic (no store, no I/O) so it's unit-tested directly. The caller (the post-sync
 /// scoring pass) decides which workouts to feed it — under-scored `manual` ones — reads the window's
 /// HR, and only persists when the result is a genuine improvement. The scoring formulas mirror the
-/// app's `endWorkout` exactly (same `StrainScorer` + `Calories.estimateBoutCalories`).
+/// app's `endWorkout` exactly (same `StrainScorer` + `WorkoutEnergyEstimate.boutKcal`).
 public enum ManualWorkoutRescore {
 
     public struct Scored: Equatable {
@@ -49,17 +49,27 @@ public enum ManualWorkoutRescore {
     /// measured resting yet), so existing callers are byte-identical until they thread one.
     public static func scored(windowSamples: [HRSample], profile: UserProfile, hrMax: Double,
                               restingHR: Double? = nil,
-                              // #1545: see WorkoutDetector.detect — Edwards by default, threaded by the app.
-                              effortMethod: StrainScorer.Method = .edwards) -> Scored? {
+                              // The resting HR the strain is scored against (`EffortRestingHR`); nil
+                              // takes `restingHR`'s value. Calories keep `restingHR`.
+                              effortRestingHR: Double? = nil,
+                              // The row's sport, which picks its curve and its table MET
+                              // (`WorkoutEnergyEstimate.boutKcal`).
+                              sport: String = "",
+                              // A session on foot with a measured distance is priced by its pace.
+                              distanceM: Double? = nil,
+                              // The aerobic ceiling the day's energy model used, so a session rescored
+                              // here lands on the same curve as its buckets. Nil takes the table MET.
+                              peakMET: Double? = nil) -> Scored? {
         guard windowSamples.count >= 2 else { return nil }
         let bpms = windowSamples.map(\.bpm)
         let avg = Int((Double(bpms.reduce(0, +)) / Double(bpms.count)).rounded())
         let peak = bpms.max() ?? 0
         let strain = StrainScorer.strain(windowSamples, maxHR: hrMax,
-                                         restingHR: restingHR ?? StrainScorer.defaultRestingHR,
-                                         method: effortMethod, sex: profile.sex)
-        let kcalRaw = Calories.estimateBoutCalories(windowSamples, profile: profile,
-                                                    hrmax: hrMax, restingHR: restingHR).0
+                                         restingHR: effortRestingHR ?? restingHR ?? StrainScorer.defaultRestingHR,
+                                         lowIntensity: .counted)
+        let kcalRaw = WorkoutEnergyEstimate.boutKcal(windowSamples, sport: sport, profile: profile,
+                                                     hrMax: hrMax, restingHR: restingHR,
+                                                     peakMET: peakMET, distanceM: distanceM)
         return Scored(avgHr: avg, maxHr: peak, strain: strain, kcal: kcalRaw > 0 ? kcalRaw : nil)
     }
 

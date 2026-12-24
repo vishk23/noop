@@ -1,0 +1,36 @@
+{
+  "all": {
+    "advanced_pattern": 134,
+    "boilerplate_step": 1090,
+    "equipment_named_not_listed": 478,
+    "instructions_over_120_words": 24,
+    "jargon": 19,
+    "no_media": 0,
+    "steps_outside_3_to_8": 20,
+    "title_artefacts": 77,
+    "title_duplicates": 6,
+    "title_gendered": 33,
+    "title_non_ascii": 6,
+    "title_over_30": 414,
+    "title_over_40": 132,
+    "title_translated": 12,
+    "titles": 1324
+  },
+  "reachable": {
+    "advanced_pattern": 0,
+    "boilerplate_step": 0,
+    "equipment_named_not_listed": 0,
+    "instructions_over_120_words": 0,
+    "jargon": 0,
+    "no_media": 0,
+    "steps_outside_3_to_8": 0,
+    "title_artefacts": 0,
+    "title_duplicates": 0,
+    "title_gendered": 0,
+    "title_non_ascii": 0,
+    "title_over_30": 0,
+    "title_over_40": 0,
+    "title_translated": 37,
+    "titles": 37
+  }
+}

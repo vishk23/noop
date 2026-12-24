@@ -1,6 +1,11 @@
 package com.noop.ui
 
+import com.noop.core.StudioText
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.ui.text.style.TextAlign
 import com.noop.R
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import android.content.Context
 import androidx.compose.foundation.Canvas
@@ -52,6 +57,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,6 +96,7 @@ import kotlin.math.sqrt
 /** One interrogable metric: how to fetch it (key+source), how to label/format it. */
 data class CompareMetric(
     val key: String,
+    /** The iPhone's catalogue key; [shownTitle] is what the screen prints. */
     val title: String,
     val category: String,
     val unit: String,
@@ -216,7 +224,7 @@ private object CompareCatalog {
         "spo2" -> { d -> d.spo2Pct }
         "skin_temp" -> { d -> d.skinTempDevC }
         "sleep_total_min" -> { d -> d.totalSleepMin }
-        "sleep_efficiency" -> { d -> d.efficiency }
+        "sleep_efficiency" -> { d -> efficiencyPercent(d.efficiency) }
         "sleep_deep_min" -> { d -> d.deepMin }
         "sleep_rem_min" -> { d -> d.remMin }
         "sleep_light_min" -> { d -> d.lightMin }
@@ -226,14 +234,21 @@ private object CompareCatalog {
 
 // MARK: - Range control (shared spec — W / M / 3M / 6M / 1Y / ALL)
 
+/** The metric's name as the iPhone words it (its title is the catalogue key). */
+internal val CompareMetric.shownTitle: String get() = StudioText.t(title)
+
 /** The canonical Strand range window. [days] == null means ALL of history. */
-private enum class CompareRange(val label: String, val days: Int?, val phrase: String) {
+private enum class CompareRange(private val labelKey: String, val days: Int?, private val phraseKey: String) {
     Week("W", 7, "the last 7 days"),
     Month("M", 30, "30 days"),
     Quarter("3M", 90, "3 months"),
     Half("6M", 180, "6 months"),
     Year("1Y", 365, "1 year"),
     All("ALL", null, "all history");
+
+    /** The picker label and the sentence phrase, in the iPhone's words. */
+    val label: String get() = StudioText.t(labelKey)
+    val phrase: String get() = StudioText.t(phraseKey)
 
     /** This range plus every LARGER range, ascending — the auto-expand search order. */
     val widening: List<CompareRange>
@@ -338,52 +353,6 @@ private fun dayOrdinal(day: String): Long? {
     return era.toLong() * 146097L + doe - 719468L
 }
 
-// MARK: - Correlation engine (ported from StrandAnalytics/CorrelationEngine.swift)
-
-private data class Correlation(val r: Double, val n: Int)
-
-private object CorrelationEngine {
-    /** Inner-join two day-keyed series on the day key → (x, y) pairs sorted by day. */
-    fun alignByDay(
-        a: List<Pair<String, Double>>,
-        b: List<Pair<String, Double>>,
-    ): List<Pair<Double, Double>> {
-        val mapA = HashMap<String, Double>()
-        for ((day, v) in a) mapA[day] = v
-        val mapB = HashMap<String, Double>()
-        for ((day, v) in b) mapB[day] = v
-        val common = mapA.keys.filter { mapB.containsKey(it) }.sorted()
-        return common.map { mapA[it]!! to mapB[it]!! }
-    }
-
-    /** Pearson r over the pairs. Null when <3 pairs or either variable has zero variance. */
-    fun pearson(xy: List<Pair<Double, Double>>): Correlation? {
-        val n = xy.size
-        if (n < 3) return null
-        val nD = n.toDouble()
-        var sumX = 0.0
-        var sumY = 0.0
-        for (p in xy) { sumX += p.first; sumY += p.second }
-        val meanX = sumX / nD
-        val meanY = sumY / nD
-        var sxx = 0.0
-        var syy = 0.0
-        var sxy = 0.0
-        for (p in xy) {
-            val dx = p.first - meanX
-            val dy = p.second - meanY
-            sxx += dx * dx
-            syy += dy * dy
-            sxy += dx * dy
-        }
-        if (sxx <= 0.0 || syy <= 0.0) return null
-        var r = sxy / (sqrt(sxx) * sqrt(syy))
-        if (r > 1.0) r = 1.0
-        if (r < -1.0) r = -1.0
-        return Correlation(r = r, n = n)
-    }
-}
-
 // MARK: - Root
 
 /**
@@ -462,6 +431,18 @@ fun CompareScreen(vm: AppViewModel) {
         )
     }
 
+    // How many days later the second measure of each pair is read (iOS `compare.shiftDays`), kept like the range.
+    var shiftDays by remember { mutableStateOf(NoopPrefs.of(context).getInt(COMPARE_SHIFT_KEY, 0).coerceIn(0, 2)) }
+    // The core's reading of what is on screen: line breaks, shared days, the shifted pairs and their words.
+    val readingKey = activeSeries.joinToString("|") { s ->
+        "${s.id}:${s.rows.size}:${s.rows.firstOrNull()?.first ?: ""}>${s.rows.lastOrNull()?.first ?: ""}"
+    } + "|shift:$shiftDays|${range.phrase}"
+    val reading by androidx.compose.runtime.produceState<CoreCompare.Reading?>(null, readingKey) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            runCatching { CoreCompare.read(activeSeries.map { it.metric.shownTitle to it.rows }, shiftDays, range.phrase) }.getOrNull()
+        }
+    }
+
     val anyWidened = selected.any { metric ->
         val full = fullSeries[metric.id] ?: emptyList()
         full.isNotEmpty() && effectiveRange(full) != range
@@ -469,14 +450,18 @@ fun CompareScreen(vm: AppViewModel) {
 
     val rangeCaption: String = run {
         val total = activeSeries.sumOf { it.rows.size }
-        val unit = if (total == 1) "reading" else "readings"
-        val base = "$total $unit across ${activeSeries.size} · ${range.phrase}"
-        if (anyWidened) "$base · sparse widened" else base
+        val t = com.noop.core.StudioText
+        when {
+            total == 1 && anyWidened -> t.t("1 reading across %lld · %@ · sparse widened", activeSeries.size, range.phrase)
+            total == 1 -> t.t("1 reading across %lld · %@", activeSeries.size, range.phrase)
+            anyWidened -> t.t("%lld readings across %lld · %@ · sparse widened", total, activeSeries.size, range.phrase)
+            else -> t.t("%lld readings across %lld · %@", total, activeSeries.size, range.phrase)
+        }
     }
 
     LazyScreenScaffold(
         title = uiString(R.string.l10n_compare_screen_compare_8d105cf4),
-        subtitle = "Overlay signals, draw conclusions.",
+        // iOS shows this line only in the classic look (`classicOnlySubtitle`); the Forge page has none.
         // Liquid sky backdrop (LiquidScreenSky.kt) in the scaffold's topBackground slot, gated on the
         // day-cycle preference — the same pilot plumbing the liquid Today uses.
         topBackground = screenBackdropSlot(showDayCycleBackground, skyBehindCards),
@@ -488,51 +473,15 @@ fun CompareScreen(vm: AppViewModel) {
         // ── Metric picker section (chips + range control)
         item {
         Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-            SectionHeader("Metrics", overline = "Overlay 2-4 signals")
+            // iOS `forgeMetricSection`: the chosen metrics as chips in one card headed "Metrics · up to 4", the add
+            // menu under them, then the range on its own below the card.
             NoopCard {
-                Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-                    SegmentedPillControl(
-                        items = CompareRange.entries.toList(),
-                        selection = range,
-                        label = { it.label },
-                        onSelect = {
-                            range = it
-                            ComparePrefs.writeRange(context, it)
-                        },
-                    )
-
-                    // #492: this used to share a row with the segmented range picker. On narrow
-                    // screens the picker consumed the width and collapsed "Add metric" into a
-                    // one-character-wide column. Give the action its own trailing-aligned row so
-                    // both controls retain their intended intrinsic width.
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        AddMetricMenu(
-                            selectedCount = selected.size,
-                            maxSelection = maxSelection,
-                            isSelected = { m -> selected.any { it.id == m.id } },
-                            onToggle = { m ->
-                                val existing = selected.firstOrNull { it.id == m.id }
-                                if (existing != null) {
-                                    selected.remove(existing)
-                                } else if (selected.size < maxSelection) {
-                                    selected.add(m)
-                                }
-                                ComparePrefs.writeSelection(context, selected)
-                            },
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(Metrics.space2)) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(StudioText.t("Metrics"), style = NoopType.title2, color = Palette.textPrimary,
+                             modifier = Modifier.weight(1f))
+                        Text(StudioText.t("up to 4"), style = NoopType.caption, color = Palette.textTertiary)
                     }
-
-                    if (selected.size >= minSelection) {
-                        Text(
-                            rangeCaption,
-                            style = NoopType.footnote,
-                            color = if (anyWidened) Palette.statusWarning else Palette.textTertiary,
-                        )
-                    }
-
                     if (selected.isEmpty()) {
                         Text(
                             uiString(R.string.l10n_compare_screen_nothing_selected_yet_60968db6),
@@ -552,14 +501,41 @@ fun CompareScreen(vm: AppViewModel) {
                             },
                         )
                     }
+                    AddMetricMenu(
+                        selectedCount = selected.size,
+                        maxSelection = maxSelection,
+                        isSelected = { m -> selected.any { it.id == m.id } },
+                        onToggle = { m ->
+                            val existing = selected.firstOrNull { it.id == m.id }
+                            if (existing != null) {
+                                selected.remove(existing)
+                            } else if (selected.size < maxSelection) {
+                                selected.add(m)
+                            }
+                            ComparePrefs.writeSelection(context, selected)
+                        },
+                    )
                 }
+            }
+            SegmentedPillControl(
+                items = CompareRange.entries.toList(),
+                selection = range,
+                label = { it.label },
+                onSelect = {
+                    range = it
+                    ComparePrefs.writeRange(context, it)
+                },
+            )
+            // Only a widened range says so, as on iOS; the reading count is not repeated here.
+            if (selected.size >= minSelection && anyWidened) {
+                Text(rangeCaption, style = NoopType.footnote, color = Palette.statusWarningForeground)
             }
         }
         }
 
         if (selected.size < minSelection) {
             item {
-                EmptyNote("Pick at least two metrics above to overlay them and read how they move together.")
+                EmptyNote(StudioText.t("Compare needs at least two metrics with history. Import your WHOOP export in Data Sources first."))
             }
         } else {
             val nonEmpty = activeSeries.filter { it.rows.isNotEmpty() }
@@ -568,16 +544,32 @@ fun CompareScreen(vm: AppViewModel) {
                     item {
                         DataPendingNote(
                             title = uiString(R.string.l10n_compare_screen_compare_needs_at_least_two_metrics_2bfe1fad),
-                            body = "Compare needs at least two metrics with history. Import your " +
-                                "WHOOP export in Data Sources first.",
+                            body = StudioText.t("Compare needs at least two metrics with history. Import your WHOOP export in Data Sources first."),
                         )
                     }
                 } else {
-                    item { EmptyNote("Reading your history…") }
+                    item { EmptyNote(StudioText.t("Reading your history…")) }
                 }
             } else {
-                item { OverlaySection(nonEmpty, range, anyWidened) }
-                item { CorrelationSection(activeSeries, range) }
+                // The core's runs are per active series; the overlay draws only the non-empty ones.
+                val runsById = reading?.let { rd -> activeSeries.mapIndexed { i, s -> s.id to rd.runs.getOrNull(i).orEmpty() }.toMap() }
+                item { OverlaySection(nonEmpty, range, anyWidened, reading, runsById) }
+                if (reading?.offersShift == true) item {
+                    val rd = reading!!
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
+                        Text(rd.shiftTitle, style = NoopType.subhead, color = Palette.textSecondary)
+                        SegmentedPillControl(
+                            items = listOf(0, 1, 2),
+                            selection = shiftDays,
+                            label = { rd.shiftLabels.getOrElse(it) { "" } },
+                            onSelect = {
+                                shiftDays = it
+                                NoopPrefs.of(context).edit().putInt(COMPARE_SHIFT_KEY, it).apply()
+                            },
+                        )
+                    }
+                }
+                item { CorrelationSection(activeSeries, range, reading) }
             }
         }
     }
@@ -645,7 +637,7 @@ private fun AddMetricMenu(
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                if (atMax) "Max 4" else "Add metric",
+                if (atMax) stringResource(R.string.cx_compare_max_four) else stringResource(R.string.cx_compare_add_metric),
                 style = NoopType.subhead,
                 color = tint,
                 maxLines = 1,
@@ -661,7 +653,7 @@ private fun AddMetricMenu(
                 val metrics = CompareCatalog.inCategory(category)
                 if (metrics.isNotEmpty()) {
                     Text(
-                        category.uppercase(),
+                        StudioText.t(category).uppercase(),
                         style = NoopType.overline,
                         color = Palette.textTertiary,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -687,7 +679,7 @@ private fun AddMetricMenu(
                             text = {
                                 Column {
                                     Text(
-                                        metric.title,
+                                        metric.shownTitle,
                                         style = NoopType.body,
                                         color = if (enabled) Palette.textPrimary else Palette.textTertiary,
                                     )
@@ -724,7 +716,7 @@ private fun FlowChips(
                 rowChips.forEach { metric ->
                     MetricChip(
                         modifier = Modifier.weight(1f),
-                        title = metric.title,
+                        title = metric.shownTitle,
                         color = colorFor(metric),
                         onRemove = { onRemove(metric) },
                     )
@@ -795,43 +787,62 @@ private fun OverlaySection(
     series: List<CompareSeries>,
     range: CompareRange,
     anyWidened: Boolean,
+    reading: CoreCompare.Reading? = null,
+    runsById: Map<String, List<Int>>? = null,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-        SectionHeader("Overlay", overline = range.phrase, trailing = "${series.size} series")
-        // Anchor the overlay card to the brand-green chrome world; each line keeps its own categorical
-        // series colour so the overlaid lines stay distinguishable against the wash.
-        NoopCard(tint = Palette.accent) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Overline("Normalized overlay")
-                Text(
-                    if (anyWidened) {
-                        "Each line min-max normalized · sparse series widened past ${range.phrase}"
-                    } else {
-                        "Each line min-max normalized within ${range.phrase}"
-                    },
-                    style = NoopType.footnote,
-                    color = Palette.textTertiary,
-                )
-
-                OverlayChart(
-                    series = series,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(Metrics.chartHeight),
-                )
-
-                // Endpoint axis labels (low / high), mirroring the normalized macOS y-axis.
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    Text("low", style = NoopType.footnote, color = Palette.textTertiary)
-                    Spacer(Modifier.weight(1f))
-                    Text("high", style = NoopType.footnote, color = Palette.textTertiary)
-                }
-
-                HorizontalDivider(color = Palette.hairline)
-
-                // Legend with real per-series min/max.
-                Legend(series)
+    // iOS `forgeOverlay`: one card headed "Overlay", each line on its own scale, the shared days said once, the
+    // dates under the chart, the gap note and a legend of the measures.
+    NoopCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(StudioText.t("Overlay"), style = NoopType.title2, color = Palette.textPrimary, modifier = Modifier.weight(1f))
+                Text(StudioText.t("each on its own scale"), style = NoopType.caption, color = Palette.textTertiary)
             }
+            reading?.shared?.let { Text(it, style = NoopType.footnote, color = Palette.textSecondary) }
+            OverlayChart(
+                series = series,
+                runsById = runsById,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .semantics { reading?.overlaySummary?.let { contentDescription = it } },
+            )
+            OverlayDateAxis(series)
+            reading?.gapNote?.let { Text(it, style = NoopType.caption, color = Palette.textTertiary) }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                series.forEach { s ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f, fill = false)) {
+                        Box(Modifier.size(width = 14.dp, height = 3.dp).clip(RoundedCornerShape(50)).background(s.color))
+                        Spacer(Modifier.width(4.dp))
+                        Text(s.metric.shownTitle, style = NoopType.caption, color = Palette.textSecondary, maxLines = 1,
+                             overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The dates under the overlay (iOS `OverlayChart`'s x axis): four days spread over the union of the measures' days,
+ * the span the chart draws, in the reader's own short date form.
+ */
+@Composable
+private fun OverlayDateAxis(series: List<CompareSeries>) {
+    val days = series.flatMap { s -> s.rows.map { it.first } }
+    val first = days.minOrNull()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() } ?: return
+    val last = days.maxOrNull()?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() } ?: return
+    val span = java.time.temporal.ChronoUnit.DAYS.between(first, last)
+    if (span < 1) return
+    val locale = java.util.Locale.getDefault()
+    val f = java.time.format.DateTimeFormatter.ofPattern(
+        android.text.format.DateFormat.getBestDateTimePattern(locale, if (span > 330) "MMMyyyy" else "dMMM"), locale)
+    val marks = (0..3).map { first.plusDays(span * it / 3) }.distinct()
+    Row(Modifier.fillMaxWidth()) {
+        marks.forEachIndexed { i, d ->
+            Text(d.format(f), style = NoopType.caption, color = Palette.textTertiary, maxLines = 1,
+                 textAlign = when (i) { 0 -> TextAlign.Start; marks.lastIndex -> TextAlign.End; else -> TextAlign.Center },
+                 modifier = Modifier.weight(1f))
         }
     }
 }
@@ -842,23 +853,26 @@ private fun OverlaySection(
  * the union of all days present, so different units share one chart.
  */
 @Composable
-private fun OverlayChart(series: List<CompareSeries>, modifier: Modifier) {
+private fun OverlayChart(series: List<CompareSeries>, modifier: Modifier, runsById: Map<String, List<Int>>? = null) {
     // PERF (#scroll-jank — drawing-bound): the old draw lambda re-parsed every day string (dayOrdinal)
     // and re-normalised every value on EVERY frame, then rebuilt each series' Path. Precompute the
     // expensive, size-INDEPENDENT part once per `series` change: the parsed (ordinal, normalized) pairs
     // and the shared x-domain. The math is byte-identical to the old per-point computation; only its
     // timing moves out of the hot draw loop.
-    val prepared = remember(series) {
+    val prepared = remember(series, runsById) {
         // Per series: its rows reduced to (ordinal, norm0to1) pairs, dropping unparseable days exactly
         // as the old `mapNotNull { dayOrdinal(...) }` did — same order, same drop rule, same normalize.
         val perSeries = series.map { s ->
-            val points = s.rows.mapNotNull { (day, value) ->
-                val ord = dayOrdinal(day) ?: return@mapNotNull null
+            // The core's stretch of each row (`CompareReading.runs`): a line joins only points of one run.
+            val runs = runsById?.get(s.id)
+            val points = s.rows.mapIndexedNotNull { index, (day, value) ->
+                val ord = dayOrdinal(day) ?: return@mapIndexedNotNull null
                 OverlayPreparedPoint(
                     day = day,
                     ordinal = ord,
                     normalized = s.normalized(value).toFloat().coerceIn(0f, 1f),
                     value = value,
+                    run = runs?.getOrNull(index) ?: 0,
                 )
             }
             OverlayPreparedSeries(color = s.color, points = points, source = s)
@@ -924,7 +938,8 @@ private fun OverlayChart(series: List<CompareSeries>, modifier: Modifier) {
 
                     // Pre-place each series' pixel points + Path once (size-dependent, so it lives here, keyed
                     // on size by drawWithCache). x/y formulas are identical to the old per-frame computation.
-                    data class Built(val color: Color, val path: Path?, val singleDot: Offset?, val last: Offset?)
+                    data class Built(val color: Color, val path: Path?, val singleDot: Offset?, val last: Offset?,
+                                     val isolated: List<Offset> = emptyList())
                     val built = if (minOrd != null && maxOrd != null) {
                         val span = (maxOrd - minOrd).coerceAtLeast(1L).toFloat()
                         prepared.perSeries.map { preparedSeries ->
@@ -940,11 +955,19 @@ private fun OverlayChart(series: List<CompareSeries>, modifier: Modifier) {
                             when {
                                 pts.size < 2 -> Built(preparedSeries.color, null, pts.firstOrNull(), null)
                                 else -> {
+                                    // A new run starts a new stroke, so a gap of more than two days stays a gap;
+                                    // a run of one reading gets a dot instead so it does not vanish.
+                                    val runOf = preparedSeries.points.map { it.run }
+                                    val isolated = ArrayList<Offset>()
                                     val path = Path().apply {
-                                        moveTo(pts.first().x, pts.first().y)
-                                        for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
+                                        for (i in pts.indices) {
+                                            val starts = i == 0 || runOf[i] != runOf[i - 1]
+                                            if (starts) moveTo(pts[i].x, pts[i].y) else lineTo(pts[i].x, pts[i].y)
+                                            val alone = starts && (i == pts.lastIndex || runOf[i + 1] != runOf[i])
+                                            if (alone) isolated.add(pts[i])
+                                        }
                                     }
-                                    Built(preparedSeries.color, path, null, pts.last())
+                                    Built(preparedSeries.color, path, null, pts.last(), isolated)
                                 }
                             }
                         }
@@ -977,6 +1000,7 @@ private fun OverlayChart(series: List<CompareSeries>, modifier: Modifier) {
                                 drawCircle(b.color, radius = 3.5f, center = b.singleDot)
                                 return@forEach
                             }
+                            b.isolated.forEach { drawCircle(b.color, radius = 3.5f, center = it) }
                             if (b.path != null) {
                                 drawPath(
                                     path = b.path,
@@ -1067,6 +1091,8 @@ private data class OverlayPreparedPoint(
     val ordinal: Long,
     val normalized: Float,
     val value: Double,
+    /** The unbroken stretch this point belongs to (`CompareReading.runs`). */
+    val run: Int = 0,
 )
 
 private data class OverlayPreparedSeries(
@@ -1147,7 +1173,7 @@ private fun CompareChartTooltip(
                         .background(preparedSeries.color),
                 )
                 Text(
-                    source.metric.title,
+                    source.metric.shownTitle,
                     style = NoopType.caption,
                     color = Palette.textSecondary,
                     maxLines = 1,
@@ -1175,45 +1201,43 @@ private val compareTooltipDateFormatter: DateTimeFormatter =
 private fun prettyCompareDay(day: String): String =
     runCatching { LocalDate.parse(day).format(compareTooltipDateFormatter) }.getOrDefault(day)
 
-@Composable
-private fun Legend(series: List<CompareSeries>) {
-    // Imperial/Metric display preference (D#103). Only weight/lean mass (kg) and skin temp (°C) in the
-    // catalog carry a convertible unit; the min–max labels re-label under the toggle. Display-only.
-    val context = LocalContext.current
-    val unitSystem = UnitPrefs.system(context)
-    val tempUnit = UnitPrefs.temperature(context)
-    Column {
-        series.forEachIndexed { idx, s ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(14.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(s.color),
-                )
-                Text(
-                    s.metric.title,
-                    style = NoopType.subhead,
-                    color = Palette.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    uiString(R.string.l10n_compare_screen_s_metric_format_s_realmin_unitsystem_0da2a1f2, s.metric.format(s.realMin, unitSystem, tempUnit), s.metric.format(s.realMax, unitSystem, tempUnit)),
-                    style = NoopType.captionNumber,
-                    color = Palette.textSecondary,
-                )
-            }
-            if (idx < series.size - 1) HorizontalDivider(color = Palette.hairline)
-        }
+// MARK: - The core's reading
+
+/** Where the day shift is kept, the key the iPhone uses (`compare.shiftDays`). */
+private const val COMPARE_SHIFT_KEY = "compare.shiftDays"
+
+/** The Compare screen's reading from the core (`compare.read`, iOS `CompareView` over `CompareReading`). */
+internal object CoreCompare {
+    data class Pair(val a: Int, val b: Int, val n: Int, val r: Double?, val verdict: String, val caption: String,
+                    val sentence: String, val points: List<kotlin.Pair<Double, Double>> = emptyList(),
+                    val fit: List<Double>? = null)
+    data class Reading(val runs: List<List<Int>>, val shared: String?, val gapNote: String?, val overlaySummary: String,
+                       val shiftTitle: String, val shiftLabels: List<String>, val offersShift: Boolean, val empty: String,
+                       val pairs: List<Pair>)
+
+    fun read(series: List<kotlin.Pair<String, List<kotlin.Pair<String, Double>>>>, shift: Int, phrase: String): Reading? {
+        val args = org.json.JSONObject().put("shift", shift).put("phrase", phrase).put("series", org.json.JSONArray(series.map { (title, rows) ->
+            org.json.JSONObject().put("title", title)
+                .put("rows", org.json.JSONArray(rows.map { (d, v) -> org.json.JSONArray().put(d).put(v) }))
+        }))
+        val o = com.noop.core.SwiftCore.call("compare.read", args.toString())
+            ?.let { runCatching { org.json.JSONObject(it) }.getOrNull() } ?: return null
+        fun org.json.JSONObject.s(k: String) = if (!has(k) || isNull(k)) null else optString(k)
+        val runs = o.optJSONArray("runs")
+        val labels = o.optJSONArray("shiftLabels")
+        val pairs = o.optJSONArray("pairs")
+        return Reading(
+            (0 until (runs?.length() ?: 0)).map { i -> runs!!.getJSONArray(i).let { a -> (0 until a.length()).map { a.getInt(it) } } },
+            o.s("shared"), o.s("gapNote"), o.optString("overlaySummary"), o.optString("shiftTitle"),
+            (0 until (labels?.length() ?: 0)).map { labels!!.getString(it) }, o.optBoolean("offersShift"), o.optString("empty"),
+            (0 until (pairs?.length() ?: 0)).map { pairs!!.getJSONObject(it) }.map {
+                Pair(it.optInt("a"), it.optInt("b"), it.optInt("n"), if (it.isNull("r") || !it.has("r")) null else it.optDouble("r"),
+                     it.optString("verdict"), it.optString("caption"), it.optString("sentence"),
+                     it.optJSONArray("points")?.let { pts -> (0 until pts.length()).map { k ->
+                         pts.getJSONArray(k).let { p -> p.getDouble(0) to p.getDouble(1) } } }.orEmpty(),
+                     it.optJSONArray("fit")?.takeIf { f -> f.length() == 4 }?.let { f -> (0 until 4).map { k -> f.getDouble(k) } })
+            },
+        )
     }
 }
 
@@ -1224,6 +1248,16 @@ private data class PairResult(
     val b: CompareSeries,
     val r: Double,
     val n: Int,
+    /** Clear under the app's one significance rule (Q53, `CoreStats`): every pair of the scan is one family. */
+    val clear: Boolean = false,
+    /** The core's words for the pair (`CompareReading`, with the day shift), when read through it. */
+    val caption: String? = null,
+    val sentence: String? = null,
+    /** False for a pair with too few days to compute a relation: its card shows no r. */
+    val hasR: Boolean = true,
+    /** The paired days as (a, b), one dot each on the scatter, and the core's fit line where one is drawn. */
+    val points: List<kotlin.Pair<Double, Double>> = emptyList(),
+    val fit: List<Double>? = null,
 ) {
     val id: String get() = "${a.id}~${b.id}"
 }
@@ -1232,104 +1266,110 @@ private data class PairResult(
 private fun computePairResults(series: List<CompareSeries>): List<PairResult> {
     val s = series.filter { it.rows.isNotEmpty() }
     if (s.size < 2) return emptyList()
+    // The core's one correlation and significance rule (`CoreStats`), the whole scan as one family.
+    val pairs = (0 until s.size - 1).flatMap { i -> (i + 1 until s.size).map { j -> i to j } }
+    val results = com.noop.core.CoreStats.correlate(pairs.map { (i, j) -> com.noop.core.CoreStats.Item.Series(s[i].rows, s[j].rows) })
     val out = ArrayList<PairResult>()
-    for (i in 0 until s.size - 1) {
-        for (j in i + 1 until s.size) {
-            val pairs = CorrelationEngine.alignByDay(s[i].rows, s[j].rows)
-            if (pairs.size < 3) continue
-            val c = CorrelationEngine.pearson(pairs) ?: continue
-            out.add(PairResult(a = s[i], b = s[j], r = c.r, n = c.n))
-        }
+    pairs.zip(results).forEach { (ij, c) ->
+        if (c != null) out.add(PairResult(a = s[ij.first], b = s[ij.second], r = c.r, n = c.n, clear = c.clear))
     }
     out.sortByDescending { abs(it.r) }
     return out
 }
 
 @Composable
-private fun CorrelationSection(series: List<CompareSeries>, range: CompareRange) {
+private fun CorrelationSection(series: List<CompareSeries>, range: CompareRange, reading: CoreCompare.Reading? = null) {
     // A stable fingerprint of the windowed series content; the scan recomputes only when
     // that content changes (selection / range / data updates), never on unrelated recompose.
     val key = series.joinToString("|") { s ->
         "${s.id}:${s.rows.size}:${s.rows.firstOrNull()?.first ?: ""}>${s.rows.lastOrNull()?.first ?: ""}"
     }
-    val pairs = remember(key) { computePairResults(series) }
+    // The core computes the family off the main thread (`CoreStats`).
+    val scanned by androidx.compose.runtime.produceState(emptyList<PairResult>(), key) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { computePairResults(series) }
+    }
+    // The core's shifted reading when it is in (iOS `pairResults` with `CompareReading`), the plain scan until then.
+    val pairs = reading?.pairs?.mapNotNull { p ->
+        val a = series.getOrNull(p.a) ?: return@mapNotNull null
+        val b = series.getOrNull(p.b) ?: return@mapNotNull null
+        PairResult(a, b, p.r ?: 0.0, p.n, clear = p.verdict == "clear", caption = p.caption, sentence = p.sentence,
+                   hasR = p.r != null, points = p.points, fit = p.fit)
+    } ?: scanned
 
+    // iOS `forgeRelationships`: the strongest pair drawn day by day and said in a sentence, the others one tap away.
+    var showsAll by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Metrics.gap)) {
-        SectionHeader(
-            "How They Move Together",
-            overline = "Pearson r · ${range.phrase}",
-            trailing = if (pairs.isEmpty()) null else "${pairs.size} pairs",
-        )
-
         if (pairs.isEmpty()) {
             NoopCard {
                 Text(
-                    uiString(R.string.l10n_compare_screen_not_enough_overlapping_days_between_these_44563110, range.phrase),
+                    reading?.empty
+                        ?: uiString(R.string.l10n_compare_screen_not_enough_overlapping_days_between_these_44563110, range.phrase),
                     style = NoopType.subhead,
                     color = Palette.textTertiary,
                 )
             }
         } else {
-            pairs.forEach { PairCard(it) }
+            PairCard(pairs.first())
+            if (pairs.size > 1) {
+                Row(Modifier.fillMaxWidth().clickable { showsAll = !showsAll }.padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(StudioText.t("All relationships (%lld)", pairs.size), style = NoopType.subhead,
+                         color = Palette.textSecondary, modifier = Modifier.weight(1f))
+                    Icon(if (showsAll) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = Palette.textTertiary)
+                }
+                if (showsAll) pairs.drop(1).forEach { PairCard(it) }
+            }
         }
     }
 }
 
 @Composable
 private fun PairCard(p: PairResult) {
-    val tint = correlationColor(p.r)
-    // Frosted card washed by the relationship's own colour (green positive / rose negative), with a
-    // TrendChip surfacing the signed direction at a glance — Today's delta idiom, applied to r.
-    NoopCard(tint = tint) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(p.a.color))
-                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(p.b.color))
-                }
-                Text(
-                    uiString(R.string.l10n_compare_screen_p_a_metric_title_p_b_06c36e56, p.a.metric.title, p.b.metric.title),
-                    style = NoopType.headline,
-                    color = Palette.textPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                TrendChip(text = signedR(p.r), color = tint)
-                // Small liquid vessel accent for the headline single value: |r| fills the vessel in the
-                // relationship's own tint, with the signed r rolled up over it (white, tabular, hit-
-                // transparent so a tap falls through). Same r, same tint, same signedR formatting the plain
-                // "r = …" readout used — just visualised as a headline vessel. STATIC (animated = false):
-                // up to six of these render in a scrolling list, so they pose once (the pilot's small-gauge
-                // static-raster rule) rather than each running a live clock.
-                Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
-                    LiquidVessel(
-                        value = abs(p.r).coerceIn(0.0, 1.0),
-                        tint = tint,
-                        animated = false,
-                        modifier = Modifier.size(38.dp),
-                    )
-                    CountUpText(
-                        value = p.r,
-                        format = { signedR(it) },
-                        style = NoopType.number(12f, weight = FontWeight.Bold),
-                        color = Color.White,
-                        modifier = Modifier.clearAndSetSemantics {},
-                    )
-                }
+    // iOS `forgePairCard`: "How they move together", one dot per day with the fit line through a clear relation,
+    // the sentence and which measure is read when.
+    NoopCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.semantics(mergeDescendants = true) {}) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(StudioText.t("How they move together"), style = NoopType.title2, color = Palette.textPrimary,
+                     modifier = Modifier.weight(1f))
+                Text(StudioText.t("one dot per day"), style = NoopType.caption, color = Palette.textTertiary)
             }
-
-            Text(insightSentence(p), style = NoopType.subhead, color = Palette.textSecondary)
-
+            if (p.points.size >= 2) {
+                PairScatter(p.points, Palette.chargeColor, p.fit,
+                            Modifier.fillMaxWidth().height(170.dp).clearAndSetSemantics {})
+            }
+            Text(p.sentence ?: insightSentence(p), style = NoopType.subhead, color = Palette.textPrimary)
             Text(
-                uiString(R.string.l10n_compare_screen_p_n_overlapping_days_strengthword_p_8a8f56c7, p.n, strengthWord(p.r), directionWord(p.r))
+                p.caption ?: uiString(R.string.l10n_compare_screen_p_n_overlapping_days_strengthword_p_8a8f56c7, p.n, strengthWord(p.r), directionWord(p.r))
                     .replace("  ", " "),
-                style = NoopType.footnote,
+                style = NoopType.caption,
                 color = Palette.textTertiary,
             )
+        }
+    }
+}
+
+/**
+ * One dot per paired day, the fit line dashed through a relation the core calls clear (iOS `ForgePairScatter`). The
+ * line's two ends come from the core (`CoreCompare.fitLine`); this only draws.
+ */
+@Composable
+private fun PairScatter(points: List<kotlin.Pair<Double, Double>>, tint: Color, fit: List<Double>?, modifier: Modifier) {
+    val line = Palette.textTertiary
+    androidx.compose.foundation.Canvas(modifier) {
+        val loA = points.minOf { it.first }; val hiA = points.maxOf { it.first }
+        val loB = points.minOf { it.second }; val hiB = points.maxOf { it.second }
+        if (hiA <= loA || hiB <= loB) return@Canvas
+        val inset = 8.dp.toPx()
+        fun x(v: Double) = inset + ((v - loA) / (hiA - loA)).toFloat() * (size.width - inset * 2)
+        fun y(v: Double) = size.height - inset - ((v - loB) / (hiB - loB)).toFloat() * (size.height - inset * 2)
+        if (fit != null) {
+            drawLine(line, androidx.compose.ui.geometry.Offset(x(fit[0]), y(fit[1])),
+                     androidx.compose.ui.geometry.Offset(x(fit[2]), y(fit[3])), strokeWidth = 1.dp.toPx(),
+                     pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 4.dp.toPx())))
+        }
+        points.forEach { p ->
+            drawCircle(tint.copy(alpha = 0.75f), radius = 4.dp.toPx(), center = androidx.compose.ui.geometry.Offset(x(p.first), y(p.second)))
         }
     }
 }
@@ -1337,42 +1377,37 @@ private fun PairCard(p: PairResult) {
 // MARK: - Insight language (ported from CompareView)
 
 private fun insightSentence(p: PairResult): String {
-    val head = ("${p.a.metric.title} ↔ ${p.b.metric.title}: r = ${signedR(p.r)} " +
-        "(${strengthWord(p.r)} ${directionWord(p.r)}) over ${p.n} shared days.")
+    val head = StudioText.t("%@ ↔ %@: r = %@ (%@ %@) over %lld shared days.", p.a.metric.title, p.b.metric.title,
+        signedR(p.r), strengthWord(p.r), directionWord(p.r), p.n)
         .replace("  ", " ").replace(" )", ")")
-    if (abs(p.r) < 0.3) {
-        return "$head No clear relationship - they move largely independently."
+    if (!p.clear) {
+        return StudioText.t("%@ No clear relationship. They move largely independently.", head)
     }
     val aT = p.a.metric.title.lowercase()
     val bT = p.b.metric.title.lowercase()
-    val verb = if (p.r < 0) "tends to fall" else "tends to rise"
-    return "$head When $aT rises, $bT $verb - a ${strengthWord(p.r)} ${directionWord(p.r)} link."
+    return StudioText.t(if (p.r < 0) "%@ When %@ rises, %@ tends to fall, a %@ %@ link." else "%@ When %@ rises, %@ tends to rise, a %@ %@ link.",
+        head, aT, bT, strengthWord(p.r), directionWord(p.r))
 }
 
 private fun signedR(r: Double): String {
     val sign = if (r >= 0) "+" else "−"
-    return sign + java.lang.String.format(Locale.US, "%.2f", abs(r))
+    return sign + java.lang.String.format(Locale.getDefault(), "%.2f", abs(r))
 }
 
 private fun strengthWord(r: Double): String {
     val a = abs(r)
     return when {
-        a < 0.1 -> "negligible"
-        a < 0.3 -> "weak"
-        a < 0.5 -> "moderate"
-        a < 0.7 -> "strong"
-        else -> "very strong"
+        a < 0.1 -> StudioText.t("negligible")
+        a < 0.3 -> StudioText.t("weak")
+        a < 0.5 -> StudioText.t("moderate")
+        a < 0.7 -> StudioText.t("strong")
+        else -> StudioText.t("very strong")
     }
 }
 
 private fun directionWord(r: Double): String {
     if (abs(r) < 0.1) return ""
-    return if (r >= 0) "positive" else "negative"
-}
-
-private fun correlationColor(r: Double): Color {
-    val base = if (r >= 0) Palette.statusPositive else Palette.statusCritical
-    return base.copy(alpha = 0.55f + 0.45f * abs(r).coerceAtMost(1.0).toFloat())
+    return StudioText.t(if (r >= 0) "positive" else "negative")
 }
 
 // MARK: - Empty-state note (replaces the macOS ComingSoon placeholder inline)

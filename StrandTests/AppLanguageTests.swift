@@ -8,7 +8,7 @@ final class AppLanguageTests: XCTestCase {
 
     func testChineseCatalogTagIsSupported() {
         XCTAssertEqual(AppLanguage.resolve("zh"), .chinese)
-        XCTAssertEqual(AppLanguage.chinese.autonym, "中文")
+        XCTAssertEqual(AppLanguage.chinese.autonym, "简体中文")
     }
 
     func testItalianCatalogTagIsSupported() {
@@ -21,13 +21,23 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(AppLanguage.polish.autonym, "Polski")
     }
 
+    func testEveryCatalogLanguageCanBeSelected() {
+        XCTAssertEqual(AppLanguage.resolve("it"), .italian)
+        XCTAssertEqual(AppLanguage.resolve("ru"), .russian)
+        XCTAssertEqual(AppLanguage.resolve("zh-Hant"), .traditionalChinese)
+    }
+
     func testExplicitLanguageWritesAndSystemRemovesAppleOverride() throws {
         let suiteName = "AppLanguageTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         AppLanguage.apply(AppLanguage.german.rawValue, defaults: defaults)
-        XCTAssertEqual(defaults.stringArray(forKey: "AppleLanguages"), ["de"])
+        // Read the suite's OWN persisted domain here for the same reason the removal check below does,
+        // plus one specific to this fork: the Strand test scheme pins `language: en` (project.yml), so
+        // the test host launches with `-AppleLanguages (en)` in NSArgumentDomain — which outranks any
+        // suite domain. `stringArray(forKey:)` would answer "en" no matter what `apply` wrote.
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String], ["de"])
 
         AppLanguage.apply(AppLanguage.system.rawValue, defaults: defaults)
         // Read the suite's OWN persisted domain, not object(forKey:): the latter falls through to

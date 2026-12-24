@@ -98,24 +98,28 @@ extension WhoopStore {
     }
 
     /// The statement `dayStreamFingerprint` ran before the one-walk change, verbatim, composed the same way.
+    /// This fork witnesses R-R over whole five-minute segments, as `rrIntervals` selects per segment.
     func referenceFingerprintInTest(deviceId: String, from: Int, to: Int) throws -> String {
-        try syncRead { db in
+        let segment = RRTransportReconciler.segmentSeconds
+        let rrFrom = from > Int.min + segment ? RRTransportReconciler.segmentStart(from) : from
+        let rrTo = to < Int.max - segment ? RRTransportReconciler.segmentEnd(to) : to
+        return try syncRead { db in
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT
                   (SELECT COUNT(*) FROM ppgHrSample WHERE deviceId = :d AND ts >= :f AND ts <= :t) AS pc,
                   (SELECT COALESCE(MAX(ts), 0) FROM ppgHrSample WHERE deviceId = :d AND ts >= :f AND ts <= :t) AS pm,
-                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                      AND (srcChannel IS NULL OR srcChannel <> :rrx)
                      AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS rc,
-                  (SELECT COALESCE(MAX(ts), 0) FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                  (SELECT COALESCE(MAX(ts), 0) FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                      AND (srcChannel IS NULL OR srcChannel <> :rrx)
                      AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS rm,
-                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                      AND srcChannel = 5 AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS w5,
-                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                      AND srcChannel = 7 AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS w7,
                   EXISTS(SELECT 1 FROM rrInterval WHERE deviceId = :d AND srcChannel IN (5, 6, 7)) AS w5owner,
-                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                  (SELECT COUNT(*) FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                      AND srcChannel = :whoop4Historical AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS w4h,
                   COALESCE((SELECT QUOTE(brand) || ':' || QUOTE(model) FROM pairedDevice
                             WHERE id = :d), 'absent') AS registry,
@@ -133,7 +137,8 @@ extension WhoopStore {
                   (SELECT COALESCE(MAX(ts), 0) FROM sleepStateSample WHERE deviceId = :d AND ts >= :f AND ts <= :t) AS bm,
                   (SELECT COUNT(*) FROM event WHERE deviceId = :d AND ts >= :f AND ts <= :t) AS ec,
                   (SELECT COALESCE(MAX(ts), 0) FROM event WHERE deviceId = :d AND ts >= :f AND ts <= :t) AS em
-                """, arguments: ["d": deviceId, "f": from, "t": to, "rrx": 2, "whoop4Historical": 8]) else { return "" }
+                """, arguments: ["d": deviceId, "f": from, "t": to, "rrx": 2, "whoop4Historical": 8,
+                                 "rf": rrFrom, "rt": rrTo]) else { return "" }
             let keys = ["p", "r", "x", "o", "g", "z", "t", "b", "e"]
             let parts = keys.map { key -> String in
                 let count: Int = row[key + "c"], maxTs: Int = row[key + "m"]
@@ -142,7 +147,7 @@ extension WhoopStore {
             let historyCount: Int = row["w5"]
             let registry: String = row["registry"]
             let strictRR = try Self.isWhoop5RRSource(db: db, deviceId: deviceId)
-            return "s4|" + parts.joined(separator: "|") + "|w5\(historyCount)|w7\(row["w7"] as Int)"
+            return "s5|" + parts.joined(separator: "|") + "|w5\(historyCount)|w7\(row["w7"] as Int)"
                 + "|w4h\(row["w4h"] as Int)|ownerTagged\(row["w5owner"] as Int)|registry\(registry)|rr5=\(strictRR)"
         }
     }

@@ -81,12 +81,14 @@ extension StepsEstimateEngine {
     /// SAME value the daily `steps_est` carries (byte-identical math), so the trace can never diverge.
     ///
     /// - Parameters mirror the analyzeDay step block exactly: the day's step samples (any order), the local
-    ///   day key, the tz offset, and the user's ticks-per-step. `daySteps` is the calendar-day stream the
+    ///   day key, the tz offset, the user's ticks-per-step and the day's sessions without footfalls
+    ///   (`excluding`, analyzeDay's `stepExclusions`). `daySteps` is the calendar-day stream the
     ///   production total prefers. The Kotlin twin is `StepsEstimateEngineTrace.rawCounterTrace`.
     public static func rawCounterTrace(daySteps: [StepSample],
                                        dayKey: String,
                                        tzOffsetSeconds: Int,
-                                       ticksPerStep: Double) -> [String] {
+                                       ticksPerStep: Double,
+                                       excluding windows: [Range<Int>] = []) -> [String] {
         // The SAME maxStepDelta gate AnalyticsEngine.analyzeDay uses for the daily steps total.
         let maxStepDelta = 512
 
@@ -119,15 +121,22 @@ extension StepsEstimateEngine {
             return lines
         }
 
-        // Walk the wrap-aware deltas exactly as the production sum does.
+        // Walk the wrap-aware deltas exactly as the production sum does (`StepsCounter`): only walking or
+        // running ticks when the strap classes them, no increment faster than the counter can climb, none
+        // inside a session without footfalls. Summing every delta under 512 reported more than steps_est.
         var rawTotal = 0
         var keptDeltas = 0
         var droppedDeltas = 0
         var minDelta = Int.max
         var maxDelta = Int.min
+        let hasActivityClasses = StepsCounter.hasActivityClasses(sorted)
         for i in 1..<sorted.count {
             let delta = (sorted[i].counter - sorted[i - 1].counter) & 0xFFFF  // wrap-aware u16 increment
-            if delta >= 1 && delta < maxStepDelta {
+            let counted = StepsCounter.shouldCountDelta(activityClass: sorted[i].activityClass,
+                                                        hasActivityClasses: hasActivityClasses)
+                && !StepsCounter.isExcluded(sorted[i].ts, by: windows)
+                && StepsCounter.isPlausibleDelta(previousTs: sorted[i - 1].ts, currentTs: sorted[i].ts, delta: delta)
+            if counted {
                 rawTotal += delta
                 keptDeltas += 1
                 minDelta = Swift.min(minDelta, delta)

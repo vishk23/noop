@@ -1,0 +1,211 @@
+# Persona climber
+engine 4
+Climbs Tuesday and Friday at the wall, three free days, a full gym.
+
+## primaryFirst: 59 min a week, 12 weeks
+phases base×6 build×6
+coverage climbing 0.92
+week 1: 59 min
+  1 walking easy 20' Easy walk | steady s(1200)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 2: 61 min
+  1 walking easy 22' Easy walk | steady s(1296)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 3: 62 min
+  1 walking easy 23' Easy walk | steady s(1400)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 4: 49 min
+  1 walking easy 16' Easy walk | steady s(960)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 5: 64 min
+  1 walking easy 25' Easy walk | steady s(1512)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 6: 66 min
+  1 walking easy 27' Easy walk | steady s(1633)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 7: 68 min
+  1 walking easy 29' Easy walk | steady s(1740)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 8: 70 min
+  1 walking easy 31' Easy walk | steady s(1879)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 9: 73 min
+  1 walking easy 34' Easy walk | steady s(2030)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 10: 56 min
+  1 walking easy 23' Easy walk | steady s(1392)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 11: 76 min
+  1 walking easy 37' Easy walk | steady s(2192)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 12: 78 min
+  1 walking easy 39' Easy walk | steady s(2367)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+content a2a7d0c7bab71e36
+
+## balanced: 76 min a week, 12 weeks
+phases base×6 build×6
+coverage climbing 0.92
+week 1: 76 min
+  1 walking easy 37' Easy walk | steady s(2220)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 2: 78 min
+  1 walking easy 39' Easy walk | steady s(2331)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 3: 80 min
+  1 walking easy 41' Easy walk | steady s(2448)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 4: 63 min
+  1 walking easy 30' Easy walk | steady s(1776)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 5: 82 min
+  1 walking easy 43' Easy walk | steady s(2571)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 6: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 7: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 8: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 9: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 10: 69 min
+  1 walking easy 36' Easy walk | steady s(2160)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 11: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+week 12: 84 min
+  1 walking easy 45' Easy walk | steady s(2700)
+  1 mobility recovery 9' Mobility | 6 drills
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 30' Full body A | noop:back-squat 2×5-8@3, noop:barbell-bench-press 2×5-8@3, exdb:0651 2×8-12@3, exdb:2133 1×40s@3, exdb:0027 2×5-8@3
+content 3859497129867ba1
+
+## minimal: 24 min a week, 12 weeks
+phases base×6 build×6
+coverage climbing 0.58
+gives up climbing
+week 1: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 2: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 3: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 4: 19 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 19' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 5: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 6: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 7: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 8: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 9: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 10: 19 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 19' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 11: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+week 12: 24 min
+  2 other steady 120' Climbing
+  5 other steady 120' Climbing
+  6 strength hard 24' Full body A | noop:back-squat 1×5-8@3, noop:barbell-bench-press 1×5-8@3, exdb:0651 2×8-12@3, exdb:2133 2×40s@3, exdb:0027 1×5-8@3
+content 83e7ff476095619b

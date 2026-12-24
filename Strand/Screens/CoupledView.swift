@@ -48,6 +48,8 @@ struct CoupledView: View {
 
     /// Today's all-source workout count materialized onto the same physiological cycle as the other cards.
     @State private var workoutsToday: Int = 0
+    /// Today's active energy from the energy model (`Repository.activeEnergyByDay`).
+    @State private var activeKcalToday: Double?
 
     /// The day the coupled read describes, today's resolved row (the same `resolveToday` #304/#144 boundary
     /// Today anchors on), never a second store read.
@@ -59,8 +61,8 @@ struct CoupledView: View {
     /// Recovery cold-start: nights banked so far while the HRV baseline still seeds, nil once recovery
     /// exists. The SAME pure helper Today's ring reads, so the two screens can't disagree.
     private var calibrationNights: Int? {
-        RecoveryScorer.calibrationNights(nightlyHrv: repo.chargeBaselines?.hrvHistory.values ?? [],
-                                         dayKeys: repo.chargeBaselines?.hrvHistory.dayKeys ?? [],
+        RecoveryScorer.calibrationNights(nightlyHrv: repo.chargeBaselines(forDay: todayKey)?.hrvHistory.values ?? [],
+                                         dayKeys: repo.chargeBaselines(forDay: todayKey)?.hrvHistory.dayKeys ?? [],
                                          hasRecovery: day?.recovery != nil)
     }
 
@@ -102,7 +104,7 @@ struct CoupledView: View {
     private var sleepPerformance: Double? {
         guard let d = day else { return nil }
         if let p = repo.importedSleep[d.day]?.performancePct { return p }
-        return AnalyticsEngine.Rest.composite(daily: d)
+        return AnalyticsEngine.Rest.composite(daily: d, inputs: repo.restTraits.inputs(forDay: d.day))
     }
 
     /// On-device readiness, computed EXACTLY as Today does (ReadinessEngine.evaluate over the same rows,
@@ -111,7 +113,7 @@ struct CoupledView: View {
     /// scored day today's own key wins, so Coupled's pill can't diverge from Today's onto yesterday (#787).
     private var readinessLevel: ReadinessEngine.Level {
         let anchor = (isCarryingRecovery ? carriedRecoveryDay?.day : day?.day) ?? Repository.logicalDayKey(Date())
-        return ReadinessEngine.evaluate(days: repo.days, today: anchor).level
+        return ReadinessEngine.evaluate(days: repo.days, today: anchor, loadContext: repo.readinessLoadContext).level
     }
 
     var body: some View {
@@ -155,9 +157,12 @@ struct CoupledView: View {
         .sheet(isPresented: $showChargeBreakdown) { chargeBreakdownSheet }
         // Loads the SAME learned habitual the Sleep tab hero threads into its main-night pick, so the
         // bed→wake span below resolves identically (#294). Re-runs on a sync/import refresh.
-        .task(id: repo.refreshSeq) {
+        .task(id: "\(repo.refreshSeq)|\(repo.energyPresentationRevision)") {
             habitualMidsleepSec = await repo.habitualMidsleepSec()
             workoutsToday = day?.exerciseCount ?? 0
+            if let key = day?.day {
+                activeKcalToday = await repo.activeEnergyByDay(days: 2)[key]
+            }
         }
     }
 
@@ -218,7 +223,7 @@ struct CoupledView: View {
         VStack(spacing: 4) {
             if let r = recovery {
                 CountUpText(value: r,
-                            format: { "\(Int($0.rounded()))%" },
+                            format: { UnitFormatter.percent($0) },
                             font: StrandFont.number(48),
                             color: .white)
                     .shadow(color: .black.opacity(0.5), radius: 6, y: 1)
@@ -286,7 +291,7 @@ struct CoupledView: View {
         case .primed:       return StrandPalette.accent
         case .balanced:     return StrandPalette.statusPositive
         case .strained:     return StrandPalette.statusWarning
-        case .rundown:      return StrandPalette.metricRose
+        case .rundown:      return StrandPalette.statusCritical
         case .insufficient: return StrandPalette.textTertiary
         }
     }
@@ -307,7 +312,7 @@ struct CoupledView: View {
                         Group {
                             if let s = dayStrain21 {
                                 CountUpText(value: s,
-                                            format: { String(format: "%.1f", $0) },
+                                            format: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) },
                                             font: StrandFont.number(34),
                                             color: .white)
                             } else {
@@ -359,7 +364,7 @@ struct CoupledView: View {
             Text("OPTIMAL")
                 .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
                 .foregroundStyle(StrandPalette.textSecondary)
-            Text(Self.optimalStrainRangeText(recovery: recovery))
+            Text(Self.todayBand(recovery: recovery).map { String(localized: "\($0.lowerBound) to \($0.upperBound)") } ?? "—")
                 .font(StrandFont.number(20))
                 .foregroundStyle(StrandPalette.chargeColor)
                 .lineLimit(1).minimumScaleFactor(0.6)
@@ -371,8 +376,15 @@ struct CoupledView: View {
     /// The optimal band's upper bound as a 0–1 fraction of the 0–21 axis, for the tube fill. 0 (empty) when
     /// recovery is unknown so the tube never fabricates a band.
     private var optimalUpperFraction: Double {
-        guard let band = Self.optimalStrainRange(recovery: recovery) else { return 0 }
+        guard let band = Self.todayBand(recovery: recovery) else { return 0 }
         return max(0, min(1, Double(band.upperBound) / 21))
+    }
+
+    /// Today's optimal band: the morning advice's capped band once it was given (Training Load plan, Q14), so this
+    /// card, the ring and the target notification name one band; Charge's own band before that.
+    static func todayBand(recovery: Double?) -> ClosedRange<Int>? {
+        guard recovery != nil else { return nil }
+        return TrainingGuidanceAdviceStore.todayBand21() ?? optimalStrainRange(recovery: recovery)
     }
 
     /// The heroStat idiom (WorkoutsView.swift:500–509): an UPPERCASE tracked overline over a big tinted
@@ -388,10 +400,10 @@ struct CoupledView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Active calories for the day from the stored whole-day estimate. Never fabricated, a day with no
-    /// estimate reads a dash.
+    /// Active calories for the day from the energy model, the figure the Energy screen reads. Never
+    /// fabricated, a day with no estimate reads a dash.
     private var caloriesText: String {
-        guard let k = day?.activeKcalEst else { return "—" }
+        guard let k = activeKcalToday else { return "—" }
         return "\(Int(k.rounded())) kcal"
     }
 
@@ -470,18 +482,11 @@ struct CoupledView: View {
     }
 
     /// The night's need (minutes) for the slept-vs-needed read: the imported per-day figure when the
-    /// export carried one, else the shared ≥ 7.5h personal-mean floor (matches SleepView.sleepNeedMin).
+    /// export carried one, else the night's own stored need (AI-34), the one every sleep card names.
     private var sleepNeedForDay: Double {
         if let need = day.flatMap({ repo.importedSleep[$0.day]?.needMin }), need > 0 { return need }
-        return sleepNeedMin
-    }
-
-    /// The personal sleep need (minutes): the recent-mean total sleep, never below a 7.5h floor. Byte-for-byte
-    /// the same rule as SleepView.sleepNeedMin so the two screens agree.
-    private var sleepNeedMin: Double {
-        let banked = repo.days.compactMap { $0.totalSleepMin }.filter { $0 > 0 }
-        let mean = banked.isEmpty ? nil : banked.reduce(0, +) / Double(banked.count)
-        return Swift.max(450, mean ?? 450)   // 450 min = 7.5h
+        return day.map { SleepModel.needMin(forDay: $0.day, restTraits: repo.restTraits) }
+            ?? SleepModel.currentNeedMin(days: repo.days, restTraits: repo.restTraits)
     }
 
     /// Last night's bed → wake span, e.g. "23:41 – 07:23", from the day's bridged MAIN-night span
@@ -535,8 +540,7 @@ struct CoupledView: View {
     /// the open sheet folds nothing.
     private func chargeBreakdown() -> (drivers: [ChargeDriver], confidence: ScoreConfidence)? {
         guard let row = breakdownRow else { return nil }
-        guard let baselines = repo.chargeBaselines else { return nil }
-        return ChargeBreakdownWiring.breakdown(baselines: baselines, row: row, sleepPerfPercent: sleepPerformance)
+        return ChargeBreakdownFormat.compute(row: row, baselines: repo.chargeBaselines(forDay: row.day), restScore: sleepPerformance)
     }
 
     @ViewBuilder
@@ -712,12 +716,8 @@ struct CoupledView: View {
 
     /// The pure recovery→optimal-strain band. Returns nil when recovery is unknown. Bands per the doc above.
     static func optimalStrainRange(recovery: Double?) -> ClosedRange<Int>? {
-        guard let r = recovery else { return nil }
-        switch r {
-        case 67...:   return 14...18
-        case 34..<67: return 10...14
-        default:      return 4...10
-        }
+        // The rule lives in the core now (Training Load plan, phase 2, Q24), where the morning advice caps it.
+        EffortTargetBand.forCharge(recovery)
     }
 
     /// The optimal band as display text ("14 to 18" / "—"). Byte-identical formatting to Android.

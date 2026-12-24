@@ -3,6 +3,7 @@ import Foundation
 import WhoopProtocol
 import WhoopStore
 import StrandAnalytics
+import StrandCore
 @testable import Strand
 
 /// #1735/#2187: the analytics detector may enrich workouts the user already logged, but the opt-in
@@ -51,34 +52,29 @@ final class DetectedWorkoutReconciliationTests: XCTestCase {
         return (hr, gravity)
     }
 
-    func testCandidateSelectionHonorsBothLegacyDismissalStores() {
-        let older = DetectedWorkout(startSec: 1_000, endSec: 1_900,
-                                    avgBpm: 130, peakBpm: 155, durationMin: 15)
-        let newer = DetectedWorkout(startSec: 3_000, endSec: 3_900,
-                                    avgBpm: 140, peakBpm: 165, durationMin: 15)
+    /// Both dismissal stores the old Today card kept still hide a suggestion from activity detection's resolver:
+    /// the card's exact spans and the engine's overlap tombstones (decision 2026-10-31).
+    func testActivitySuggestionsHonorBothLegacyDismissalStores() async throws {
+        try await withPreferences {
+            let defaults = UserDefaults.standard
+            let cardKey = "workouts.autoDetectDismissed"
+            let savedCard = defaults.object(forKey: cardKey)
+            defer { if let savedCard { defaults.set(savedCard, forKey: cardKey) } else { defaults.removeObject(forKey: cardKey) } }
+            defaults.set(["3000:3900"], forKey: cardKey)
+            defaults.set(["990:1910"], forKey: WorkoutSource.dismissedDefaultsKey)
 
-        XCTAssertEqual(
-            Repository.selectAutoDetectCandidate(
-                [older, newer],
-                autoDismissedTokens: ["3000:3900"],
-                detectedDismissedTokens: []),
-            older,
-            "an exact dismissal from the confirmation-card store must still suppress its candidate")
-
-        XCTAssertEqual(
-            Repository.selectAutoDetectCandidate(
-                [older, newer],
-                autoDismissedTokens: [],
-                detectedDismissedTokens: ["2990:3910"]),
-            older,
-            "an overlapping legacy engine dismissal must suppress a boundary-shifted candidate")
-
-        XCTAssertNil(
-            Repository.selectAutoDetectCandidate(
-                [older, newer],
-                autoDismissedTokens: ["3000:3900"],
-                detectedDismissedTokens: ["990:1910"]),
-            "a candidate dismissed through either historical contract must never reappear")
+            let repo = Repository(deviceId: deviceId)
+            func row(_ start: Int) -> ActivityCandidateRow {
+                ActivityCandidateRow(deviceId: deviceId, track: "heartRate", startTs: start, endTs: start + 900,
+                                     ruleVersion: ActivityCandidates.ruleVersion, avgBpm: 135, peakBpm: 160, load: 120,
+                                     cadence: nil, locomotionShare: nil, kinds: ["strength"])
+            }
+            let resolved = ActivitySuggestions.resolve(
+                candidates: [row(1_000), row(3_000), row(6_000)], answers: [], workouts: [],
+                legacyDismissed: repo.legacyAutoDetectDismissedWindows, settings: .init())
+            XCTAssertEqual(resolved.map(\.start), [6_000],
+                           "a span dismissed through either historical store must never reappear")
+        }
     }
 
     func testLegacyRowsAreRemovedFromTheirArchivedComputedOwner() async throws {
@@ -164,42 +160,6 @@ final class DetectedWorkoutReconciliationTests: XCTestCase {
         XCTAssertEqual(rows, [merged], "a successful merge must leave only the durable replacement")
     }
 
-    func testOptInCandidatePublishesTwelveMinutesAndOnlyLogsTenFifteenMinuteShadows() async throws {
-        try await withPreferences {
-            UserDefaults.standard.set(true, forKey: PuffinExperiment.autoDetectWorkoutsKey)
-            let store = try await WhoopStore.inMemory()
-            let start = Int(Date().timeIntervalSince1970) - 2 * 3_600
-            let hr = (0...(13 * 60)).map { HRSample(ts: start + $0, bpm: 120) }
-            _ = try await store.insert(Streams(hr: hr), deviceId: deviceId)
-
-            let repo = Repository(deviceId: deviceId)
-            repo.setStoreForTesting(store)
-            var diagnostics: [String] = []
-            repo.workoutsLog = { diagnostics.append($0) }
-
-            let candidate = await repo.autoDetectCandidate(daysBack: 1)
-
-            XCTAssertEqual(candidate?.startSec, start)
-            XCTAssertEqual(candidate?.durationMin, 13,
-                           "the visible card must keep the published 12-minute policy")
-            XCTAssertTrue(diagnostics.contains { $0.contains("minSustainedMin=12.0") })
-            XCTAssertTrue(diagnostics.contains {
-                $0.contains("workout shadow policy=10min candidates=1")
-            }, "10-minute evaluation must remain a local diagnostic: \(diagnostics)")
-            XCTAssertTrue(diagnostics.contains {
-                $0.contains("workout shadow policy=15min candidates=0")
-            }, "15-minute evaluation must remain a local diagnostic: \(diagnostics)")
-
-            let importedRows = try await store.workouts(
-                deviceId: deviceId, from: start - 1, to: start + 86_400, limit: 100)
-            let computedRows = try await store.workouts(
-                deviceId: deviceId + "-noop", from: start - 1, to: start + 86_400, limit: 100)
-            XCTAssertTrue(importedRows.isEmpty)
-            XCTAssertTrue(computedRows.isEmpty,
-                          "published and shadow detection must stay read-only until Save")
-        }
-    }
-
     func testScoringPreservesLegacyDetectionsCreatesNoNewRowsAndBackfillsRealOverlap() async throws {
         try await withPreferences {
             let store = try await WhoopStore.inMemory()
@@ -233,9 +193,10 @@ final class DetectedWorkoutReconciliationTests: XCTestCase {
 
             let repo = Repository(deviceId: deviceId)
             repo.setStoreForTesting(store)
-            let engine = IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: deviceId)
+            let host = AppAnalysisHost()
+            let engine = IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: deviceId, host: host)
             var diagnostics: [String] = []
-            engine.diagnosticSink = { line, _ in diagnostics.append(line) }
+            host.diagnosticSink = { line, _ in diagnostics.append(line) }
 
             await engine.analyzeRecent(maxDays: 2, force: true)
 

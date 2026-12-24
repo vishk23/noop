@@ -1,0 +1,1 @@
+../../../../../Strand/Data/PatternSuggestionsText.swift

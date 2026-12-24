@@ -237,6 +237,8 @@ choices, not evidence that every alias has an equivalent producer on the strap:
 
 | Payload len | Kind | Contents |
 |---|---|---|
+| 1917 | IMU | Heart rate, R-R, then 100 samples per axis of accelerometer and gyroscope (i16 LE); see `whoop_protocol.json` variant `1917`. |
+| 1921 | Optical (R11) | Four slots at @17 + 425k (k = 0..3). Each slot is a 25-byte descriptor (not decoded), then lane A at slot + 25 and lane B at slot + 225: 50 samples each, signed 24-bit LE in a 4-byte container whose top byte is the sign extension. About 52 Hz per lane. Slot 1 carries the pulse at rest; slots 1 and 4 are active in most frames, all four in some (496 of 24,219 on one strap); every frame seen has record subtype 11 at @5; an inactive slot's lanes are all zero. @1717 to the CRC is a constant trailer. Decoded as `r11_slot{k}_{a,b}_mean`, `r11_slot{k}_desc` and `r11_active_slots`; `ppg_mean` is slot 1 lane A. |
 
 
 ### Why NOOP disables it on connect
@@ -304,17 +306,26 @@ record's **version is the `seq` byte** (`frame[5]`); the schema resolves it via 
 | Offset | Field | Sensor / meaning |
 |---|---|---|
 | 11 | `unix` (u32) | Real unix seconds — no clock offset needed. |
+| 19 | `coarse_temp` (u16) | Whole °C ×10 (200–490); tracks skin temperature (r 0.98) on a WHOOP 4.0. |
 | 21 | `heart_rate` (u8) | bpm. |
 | 22 | `rr_count` (u8) | Number of R-R intervals that follow. |
-| 33 / 35 | `ppg_green` / `ppg_red_ir` (u16) | Optical LED ADCs. |
+| 33 | `unknown_33` (u16; was `ppg_green`) | No optical information on a WHOOP 4.0 (|ρ| ≤ 0.018 vs 1,000 raw PPG positions per second). |
+| 35 | `beat_confidence` (u8; was the low byte of `ppg_red_ir`) | Per-record beat confidence 0–255 (255 = best); strap R-R > 100 ms off waveform beats: 2.8 % at 255, ~50 % below 150. |
+| 36 | `motion_intensity` (f32) | Per-second motion intensity; the strap's sleep detector counts records with this > 0.03. |
 | 40/44/48 | `gravity_x/y/z` (f32) | Accel-derived gravity vector (g). |
-| 55 | `skin_contact` (u8) | 0 = off-wrist (capacitive). |
-| 56/60/64 | `gravity2_x/y/z` (f32) | Second accel/gravity triplet. |
-| 68 / 70 | `spo2_red` / `spo2_ir` (u16) | Raw ADC; no calibrated SpO₂ % is established by these fields. |
-| 72 | `skin_temp_raw` (u16) | Raw ADC; physical calibration is separate. |
-| 74 / 76 / 78 | `ambient`, `led_drive_1/2` (u16) | Optical config. |
-| 80 | `resp_rate_raw` (u16) | Legacy raw respiration-related field; not independently a rate in breaths/min. |
-| 82 | `signal_quality` (u16) | DSP quality. |
+| 55 | `skin_contact` (u8) | **Not** a contact flag on a WHOOP 4.0: the top byte of the f32 at 52. Name kept for `ReTools`. |
+| 56/60/64 | `gravity2_x/y/z` (f32) | Byte-identical copy of 40/44/48 (120,145 / 120,145 WHOOP 4.0 records). |
+| 68 / 70 | `spo2_red` / `spo2_ir` (u16) | Misnamed: not red/IR ADC samples on a WHOOP 4.0 (41.17.6.0). Two slow words (470–623 and 558–634; they change in 3.3 % and 0.9 % of records, no more often in the SpO₂ windows) that barely track any R11 optical lane. @68 is the reference of the @18 bit-2 comparator. The names are kept for stored rows; the nightly `spo2Red`/`spo2Ir` means and the timeline ratio built from them are not an SpO₂ signal. |
+| 72 | `unknown_72` (u16) | Unidentified; not a temperature (read as skin temp before). |
+| 74 | `unknown_74` (u16; was `ambient`) | Not ambient light on a WHOOP 4.0. |
+| 76 | `skin_temp_raw` (u16) | Skin temperature in decidegrees (°C = raw/10); was labelled `led_drive_1`. Absolute accuracy unchecked. |
+| 78 | `unknown_78` (u16; was `led_drive_2`) | Optical slot-control word 1 of 3 (78/80/82). |
+| 79 | `optical_preset_next` (bits 0–3) / `optical_clip_a` (bit 4) / `optical_clip_b` (bit 6) / `optical_ctl_79` (u8) | The high byte of the @78 word. Bits 0–3: the optical preset of the *next* live R11 frame; preset 3/5/6/7/8/9/10/11 gives slot-1 drive (descriptor u16 @3) 600/900/1150/1400/1750/2200/2750/3350, units unknown (24,219/24,219 pairs); presets 2 and 4 occur in history but never next to a live R11 frame, so the table has no value for them. Bit 4 / bit 6: slot-1 lane A / B clipped high, i.e. more than 40 of its 50 samples at 2^19−1, in the same record (23 / 36 cases, 0 disagreements). Lane B pins the cutoff at 41 (a frame with 40 samples at the rail is unflagged); lane A only bounds it to 36–41. Bits 5/7 go with lane A/B running low: "at least 41 of 50 samples ≤ −131072" fits 24 / 27 cases with 0 errors (any count from 36 to 44 also fits), but the positives come from only 3 runs, so they are kept only in the raw byte. One strap, firmware 41.17.6.0; v24 only. |
+| 80 | `resp_rate_raw` (u16) | Misnamed: optical slot-control word 2 of 3 (78/80/82), not a breathing signal. The name is kept for stored rows and the decoder oracles; it is still banked raw as `respSample`, and since AI-40 never reaches the sleep stager. |
+| 82 | `unknown_82` (u16; was `signal_quality`) | Optical slot-control word 3 of 3. |
+| 84 | `sleep_state` (bits 4–5) / `sleep_state_byte` (u8) | The strap's own state: 0 wake, 1 still, 2 asleep, 3 up (not sleep stages). Same codes and bit position as the 5/MG v18 @81 byte, and fed to the same `sleep_state` key. Equals @34 bits 5–6 in every record measured (114,971), and matches the firmware's SLEEPFLAG transitions (15/15). The other bits are not interpreted. Version 24 only. |
+| 86 | `spo2_candidate_86` (u8) | Candidate, unvalidated: possibly the strap's own SpO₂ %. 77–100 only inside ~30 s measurement windows about every 19 min, 0 elsewhere. Inside a window it is not always a percentage: on one WHOOP 4.0 (41.17.6.0, 3,059 in-window records, drive pairs 11/6–11/11 in the @81/@83 low nibbles) it was 77–100 in 1,332 records and one of 23 status bytes (bit 0x40 clear) in 1,726; one record held 0x48. `spo2_byte_class` (`percent_like` / `status` / `unknown`) says which, and `spo2_status_bits` repeats a status byte; both appear only when @86 is non-zero, and the status bit meanings are not established. The strap's console printed "valid SPO2" four times, each just after the 22nd percent-like record of its window, and each in the first window of its recording run to reach 22. Of 103 windows, 39 reached 22, so 35 did so with no such line; counting only the first such window per run, 3 of 7 had none (console logs may be incomplete). All four lines followed the 22nd percent-like value; four observations cannot show that 22 is required, and reaching 22 is not enough. Two of the 103 windows directly overlap an Apple Watch reading (with 1 and 16 percent-like values); none with at least 22 does. Across 19 nearby comparisons (the nearest window start within 15 minutes, at least 3 percent-like values), the window's median differed from the Watch by -15 to +2 points, 13 within 2. These observations cannot establish accuracy. With the Lab switches on, a nightly mean is stored as the separate `spo2_candidate` metric: the Blood Oxygen tile shows it as an unverified strap estimate, and like any metric it can appear in Metric Explorer and in the CSV archive's `noop_metric_series.json` sidecar. It is never `spo2Pct` and never a score. |
+| 92 | `step_counter_92` (u32) | Candidate: a cumulative step-like counter that usually increases (on one strap, no decrease across 170,108 pairs of consecutive record counters; one across a multi-day capture gap). About 21 % above seven hand-counted walks, and it counts arm shaking. Logged only, not shown as steps. |
 
 Versions 5/7/9 are generic HR/R-R-only records with no DSP sensor block; version 12 shares the v24
 layout; **version 25** is a different WHOOP 4.0 firmware layout (84-byte, timestamp + gravity/motion,
@@ -368,7 +379,7 @@ range nor correlation with an export establishes calibrated SpO₂. Use the
 
 WHOOP 5/MG emits an **88-byte type-47 record with version byte 26**. Use the
 [canonical R26 optical-window layout](PROTOCOL_SENSORS.md#r26-compact-optical-window)
-for decoding: a u32 base at frame 23 followed by 24 signed adjacent deltas at
+for decoding: an i32 base at frame 23 followed by 24 signed adjacent deltas at
 frame 27 reconstructs **25 samples**, subject to delta clipping. These are not
 24 independent absolute samples, and the record alone does not establish 24 Hz.
 
@@ -495,11 +506,14 @@ simple events (wrist on/off, double-tap, boot, pairing, BLE up/down, bonded) dec
 A u16 **payload length** at frame[18] gives the size of the per-event body that starts at frame[20]
 (verified: it predicts the frame size exactly across every event class in the capture).
 
-`decodeWhoop5Event` adds the one per-event payload with on-device ground truth — **BATTERY_LEVEL** (3),
-again following the +4 rule (4.0 soc@17 / mv@21 / charge@26 → soc@21 / mv@25 / charge@30). Unlike the
+`decodeWhoop5Event` adds the one per-event payload with on-device ground truth — **BATTERY_LEVEL** (3):
+soc@21 / mv@25 follow the +4 rule from 4.0's soc@17 / mv@21, but the charger flag is at **29**, not at
+the +4 image of 4.0's charge@26. A 2026-10-31 MG capture (fw 50.41.1.0) holds 185 battery events, all
+taken on the charger; byte 29 is 1 and byte 30 is 0 in every one, so the earlier read of byte 30 reported
+"not charging" throughout. OpenStrap's protocol decoder reads the flag at the same byte. Unlike the
 COMMAND_RESPONSE battery above, the EVENT battery keeps 4.0's **deci-percent** (`soc / 10`), confirmed
-by a clean monotonic discharge across a real capture (49.9 → 47.7 %, mV ≈ 3.8 V). The same range guards
-as the 4.0 `event` post-hook fail closed.
+by a clean monotonic discharge across a real capture (49.9 → 47.7 %, mV ≈ 3.8 V). Voltage is accepted
+from 3000 to 4500 mV: on the charger the same MG reported up to 4472 mV, above the earlier 4300 cap.
 
 > **Enum-drift guard.** Event names come **only** from the shared `EventNumber` schema. This firmware
 > also emits numbers the schema does not name (61, 62, 110, 112, 116, 120, 123); they stay raw

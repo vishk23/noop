@@ -1,4 +1,5 @@
 import SwiftUI
+import StrandCore
 import StrandDesign
 import WhoopStore
 
@@ -22,11 +23,14 @@ import WhoopStore
 
 struct FullDayChartView: View {
     @EnvironmentObject var repo: Repository
+    @EnvironmentObject private var profile: ProfileStore
 
     /// The day this timeline is showing (its real calendar midnight). Defaults to the logical day so an
     /// after-midnight open still lands on the night the user is living, not an empty new calendar day (#144).
     /// Mutable so the user can step back through previous days (#597 — was today-only with no way back).
     @State private var dayStart: Date
+    /// The time zone `dayStart` is a midnight in.
+    @State private var zone = TimeZone.current
     /// True once we've done the one-shot "open on the most recent day with data" jump (or the caller pinned
     /// an explicit day, in which case we never override it). Stops the jump from fighting manual navigation.
     @State private var didLandOnLatest: Bool
@@ -53,7 +57,8 @@ struct FullDayChartView: View {
     /// the strap label this row shipped with. `nil` (no registry row) keeps the legacy "My WHOOP".
     @State private var sourceName: String? = nil
     /// #623: true when the current SpO2/respiration metric is genuinely unsupported on the active strap —
-    /// a 5.0-family strap that has NEVER produced it (4.0-only wire signals) — vs merely an empty window.
+    /// SpO₂ on a 5.0-family strap that has NEVER produced it, respiration on any WHOOP (none sends a
+    /// breathing stream) — vs merely an empty window.
     @State private var metricUnsupported = false
 
     @State private var series: Repository.TimelineSeries = .empty
@@ -66,10 +71,14 @@ struct FullDayChartView: View {
     /// The visible window the chart's gestures mutate. nil → full day (the chart falls back to `dayBounds`).
     @State private var zoomDomain: ClosedRange<Date>? = nil
     @State private var loading = true
+    /// The whole day's heart rate for the lane view, independent of the chart's zoom and chosen signal.
+    @State private var dayHeart: [TrendPoint] = []
+    /// Every sleep touching the shown day, the night and any nap, for the lane view.
+    @State private var daySleeps: [OverviewHRChart.SleepSpan] = []
 
     /// The full clamp the zoom window can never escape — the selected calendar day.
     private var dayBounds: ClosedRange<Date> {
-        dayStart...dayStart.addingTimeInterval(86_400)
+        dayStart...TimelineDay.start(dayStart, offset: 1)
     }
 
     /// #986: a continuous left-drag can scroll back to the shown day plus the two before it (a rolling
@@ -77,24 +86,38 @@ struct FullDayChartView: View {
     /// so one drag can't fling through weeks. The default view is still exactly one day (xRange: dayBounds);
     /// this only widens the pan clamp, and the data reload keys on the visible window so panned-to days load.
     private var panBounds: ClosedRange<Date> {
-        dayStart.addingTimeInterval(-2 * 86_400)...dayBounds.upperBound
+        TimelineDay.start(dayStart, offset: -2)...dayBounds.upperBound
     }
 
     /// The currently-visible window (zoomed or the whole day).
     private var visibleWindow: ClosedRange<Date> { zoomDomain ?? dayBounds }
 
     var body: some View {
-        ScreenScaffold(title: "Deep Timeline", subtitle: "Every second of your day, zoomable.") {
-            metricPills
-            dayNav
-            sourcePill
-            chartCard
+        ScreenScaffold(title: "Deep Timeline", subtitle: classicOnlySubtitle("Every second of your day, zoomable.")) {
+            if NoopVisualStyle.skin == .forge {
+                dayNav
+                wholeDayCard
+                metricPills
+                sourcePill
+                chartCard
+            } else {
+                metricPills
+                dayNav
+                sourcePill
+                chartCard
+            }
             zoomHint
+        }
+        .pagePicture("chart.xyaxis.line", accent: "clock.fill", tint: StrandPalette.metricPurple)
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: RunLoop.main)) { _ in
+            dayStart = TimelineDay.moved(dayStart, from: zone, today: Repository.logicalDayStart(Date()))
+            zoomDomain = nil
+            zone = .current
         }
         .task(id: taskKey) { await reload() }
         .task(id: annotationKey) { await reloadAnnotations() }
         .task { await landOnLatestDayIfNeeded() }
-        .task(id: metric) { await resolveMetricUnsupported() }   // #623
+        .task(id: "\(metric.rawValue)|\(repo.deviceId)") { await resolveMetricUnsupported() }   // #623
         .task(id: repo.deviceId) { sourceName = repo.activeDeviceDisplayName() }
     }
 
@@ -102,15 +125,18 @@ struct FullDayChartView: View {
     /// has never produced the metric — not merely an empty window (a 4.0-v24 banks SpO2, and the legacy
     /// bare-"WHOOP" model resolves to the 5.0 family). Re-resolves when the metric changes.
     ///
-    /// The family test must be a positive "is it a 5/MG" (#1086), never a coalesced one: the respiration
-    /// copy tells the reader their estimate is on the Health screen, which is true for a WHOOP 5 (the R-R
-    /// RSA estimate runs) and false for a non-WHOOP device whose banked stream that estimate refuses.
+    /// The family test must be a positive one (#1086), never a coalesced one. Respiration is unsupported on
+    /// every WHOOP: a 4.0's stored `@80` is an optical control word, not breathing (#2945), and its copy
+    /// points at the Health screen, where any WHOOP's R-R estimate runs. A non-WHOOP device is never told so.
     private func resolveMetricUnsupported() async {
-        guard repo.activeStrapIsWhoop5(), metric == .spo2 || metric == .respiration else {
+        switch metric {
+        case .spo2:
+            metricUnsupported = repo.activeStrapIsWhoop5() ? !(await repo.strapHasEverProduced(metric)) : false
+        case .respiration:
+            metricUnsupported = repo.activeStrapIsWhoop()
+        default:
             metricUnsupported = false
-            return
         }
-        metricUnsupported = !(await repo.strapHasEverProduced(metric))
     }
 
     /// Annotations re-read only when the shown day changes or fresh strap data lands — deliberately NOT
@@ -131,10 +157,11 @@ struct FullDayChartView: View {
     // MARK: Controls
 
     private var metricPills: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             SegmentedPillControl(Repository.TimelineMetric.allCases, selection: $metric) { $0.title }
                 .padding(.vertical, NoopMetrics.space1 / 2)
         }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder private var sourcePill: some View {
@@ -190,7 +217,7 @@ struct FullDayChartView: View {
     /// Step the shown day by `delta` days, clamped so you can never go past today, and drop any zoom so the
     /// new day opens at full-day scale.
     private func stepDay(_ delta: Int) {
-        let next = dayStart.addingTimeInterval(Double(delta) * 86_400)
+        let next = TimelineDay.start(dayStart, offset: delta)
         if delta > 0 && next > Repository.logicalDayStart(Date()) { return }
         withAnimation(StrandMotion.interactive) {
             dayStart = next
@@ -201,15 +228,36 @@ struct FullDayChartView: View {
     private var dayLabel: String {
         let today = Repository.logicalDayStart(Date())
         if Calendar.current.isDate(dayStart, inSameDayAs: today) { return String(localized: "Today") }
-        if Calendar.current.isDate(dayStart, inSameDayAs: today.addingTimeInterval(-86_400)) { return String(localized: "Yesterday") }
+        if Calendar.current.isDate(dayStart, inSameDayAs: TimelineDay.start(today, offset: -1)) { return String(localized: "Yesterday") }
+        Self.dayFmt.timeZone = .current   // a static formatter keeps the zone it was made in, also after a flight
         return Self.dayFmt.string(from: dayStart)
     }
 
     private static let dayFmt: DateFormatter = {
-        let f = DateFormatter(); f.dateFormat = "EEE d MMM"; f.locale = Locale(identifier: "en_US_POSIX"); return f
+        let f = DateFormatter(); f.setLocalizedDateFormatFromTemplate("EEEdMMM"); return f
     }()
 
     // MARK: Chart
+
+    /// Sleep, heart and sessions on one time axis, so a day reads at a glance before any one signal.
+    private var wholeDayCard: some View {
+        NoopCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("The whole day")
+                    .font(StrandFont.headline)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                WholeDayLanes(day: dayBounds, heart: dayHeart, sleeps: daySleeps.map { $0.start...$0.end },
+                              sessions: workoutSpans.map { (start: $0.start, end: $0.end, symbol: $0.symbol) })
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: annotationKey) {
+            let result = await repo.timelineSeries(metric: .hr, from: Int(dayBounds.lowerBound.timeIntervalSince1970),
+                                                   to: Int(dayBounds.upperBound.timeIntervalSince1970), targetPoints: 144)
+            guard !Task.isCancelled else { return }
+            dayHeart = result.points
+        }
+    }
 
     @ViewBuilder private var chartCard: some View {
         ChartCard(
@@ -253,6 +301,8 @@ struct FullDayChartView: View {
             sleep: sleepSpan,
             workouts: workoutSpans,
             gradient: gradientFor(metric),
+            // Heart rate on the one pulse scale (blue at rest to red in zone 5), like every pulse curve.
+            pulseLevel: metric == .hr ? PulseColorScale.level(profile: profile, days: repo.days) : nil,
             valueRange: valueRange(displayPoints),
             xRange: dayBounds,
             height: 280,
@@ -306,8 +356,8 @@ struct FullDayChartView: View {
         .padding(.horizontal, NoopMetrics.space6)
     }
 
-    /// #623: on a 5.0/MG the SpO2 + raw respiration tracks are PERMANENTLY empty (4.0-only wire signals),
-    /// so say that instead of a generic "nothing offloaded" that reads as broken, and point respiration at
+    /// #623: on a 5.0/MG the SpO2 track, and on any WHOOP the respiration track, is PERMANENTLY empty, so
+    /// say that instead of a generic "nothing offloaded" that reads as broken, and point respiration at
     /// the Health screen where the R-R/RSA estimate surfaces. Strap view only (ownedOnly). Twin of Android
     /// FullDayChartScreen.EmptyTimelineState.
     private var emptyReason: String {
@@ -409,6 +459,7 @@ struct FullDayChartView: View {
         guard !Task.isCancelled else { return }
         // The pure, headless-tested selection (StrandDesignTests) — window = the shown DAY, not the zoom.
         sleepSpan = OverviewHRChart.mainSleep(sleepCandidates, overlapping: dayBounds)
+        daySleeps = sleepCandidates.filter { $0.start < dayBounds.upperBound && $0.end > dayBounds.lowerBound }
         workoutSpans = OverviewHRChart.workouts(workoutCandidates, overlapping: dayBounds)
     }
 
@@ -437,7 +488,7 @@ struct FullDayChartView: View {
         switch metric {
         case .hr: return " bpm"
         case .skinTemp: return UnitFormatter.temperatureUnit(temperatureUnit)   // #101: °C / °F per preference
-        case .respiration: return ""
+        case .respiration: return " br/min"   // only breathing rates reach this track (`OuraRespScale`)
         case .hrv: return " ms"
         // Gravity-vector magnitude (#102): tag it "g" so the readout doesn't read as a bare, unexplained
         // number — spo2/bandSleepState stay unitless (unitless ratio / a named state, not a magnitude).
@@ -453,8 +504,8 @@ struct FullDayChartView: View {
         case .hr, .respiration, .hrv, .ouraMovement: return String(Int(v.rounded()))
         // `v` already arrives in the displayed unit — callers read from `displayPoints`, which converts
         // skin temp to °F upfront so the chart's own axis (plotted from the same points) agrees. (#101)
-        case .skinTemp: return String(format: "%.1f", v)
-        case .spo2, .motion: return String(format: "%.2f", v)
+        case .skinTemp: return UnitFormatter.localizedMark(String(format: "%.1f", v))
+        case .spo2, .motion: return UnitFormatter.localizedMark(String(format: "%.2f", v))
         // #175: name the band's own state at the nearest code so the readout reads "asleep", not "2.0".
         case .bandSleepState: return Self.bandStateLabel(v)
         }
@@ -547,3 +598,120 @@ private struct ScrollCatcher: NSViewRepresentable {
     }
 }
 #endif
+
+/// A day as lanes on one time axis: when the wearer slept, how the heart ran, when they trained.
+struct WholeDayLanes: View {
+    let day: ClosedRange<Date>
+    let heart: [TrendPoint]
+    let sleeps: [ClosedRange<Date>]
+    let sessions: [(start: Date, end: Date, symbol: String)]
+
+    private let labelWidth: CGFloat = 54
+    /// How far the day is drawn, 0 to 1: the heart line traces itself and the bars grow in when a day's
+    /// figures arrive, so moving between days reads as a new day drawing in rather than a cut.
+    @State private var drawn: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func fraction(_ date: Date) -> CGFloat {
+        let span = day.upperBound.timeIntervalSince(day.lowerBound)
+        guard span > 0 else { return 0 }
+        return CGFloat(min(max(date.timeIntervalSince(day.lowerBound) / span, 0), 1))
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            lane("Sleep", height: 22) { width in
+                ForEach(sleeps.indices, id: \.self) { i in
+                    let sleep = sleeps[i]
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(StrandPalette.restColor)
+                        .frame(width: max((fraction(sleep.upperBound) - fraction(sleep.lowerBound)) * width, 4))
+                        .scaleEffect(x: max(drawn, 0.001), anchor: .leading)
+                        .offset(x: fraction(sleep.lowerBound) * width)
+                }
+            }
+            lane("Heart", height: 58) { width in
+                heartLine(width: width)
+            }
+            lane("Workouts", height: 26) { width in
+                ForEach(sessions.indices, id: \.self) { i in
+                    let s = sessions[i]
+                    let span = max((fraction(s.end) - fraction(s.start)) * width, 22)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(StrandPalette.effortColor.opacity(0.85))
+                        .overlay {
+                            Image(systemName: s.symbol)
+                                .font(.system(.caption2, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: span, height: 24)
+                        .scaleEffect(max(drawn, 0.001))
+                        .opacity(Double(drawn))
+                        .offset(x: min(fraction(s.start) * width, width - span))
+                }
+            }
+            hourAxis
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("The whole day"))
+        .task(id: heart.count + sleeps.count * 1_000 + sessions.count * 100_000) {
+            guard !reduceMotion else { drawn = 1; return }
+            drawn = 0
+            withAnimation(.easeOut(duration: 0.9)) { drawn = 1 }
+        }
+    }
+
+    private func lane<Content: View>(_ name: LocalizedStringKey, height: CGFloat,
+                                     @ViewBuilder content: @escaping (CGFloat) -> Content) -> some View {
+        HStack(spacing: 8) {
+            Text(name)
+                .font(StrandFont.caption)
+                .foregroundStyle(StrandPalette.textSecondary)
+                .lineLimit(1).minimumScaleFactor(0.7)
+                .frame(width: labelWidth, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) { content(geo.size.width) }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            }
+            .frame(height: height)
+        }
+    }
+
+    private func heartLine(width: CGFloat) -> some View {
+        let values = heart.map(\.value)
+        let low = (values.min() ?? 40) - 3
+        let high = max((values.max() ?? 100) + 3, low + 1)
+        return GeometryReader { geo in
+            Path { path in
+                var last: Date?
+                for point in heart {
+                    let at = CGPoint(x: fraction(point.date) * width,
+                                     y: geo.size.height * (1 - CGFloat((point.value - low) / (high - low))))
+                    // A gap of more than half an hour is the strap off the wrist, not a straight line.
+                    if let last, point.date.timeIntervalSince(last) < 1800 {
+                        path.addLine(to: at)
+                    } else {
+                        path.move(to: at)
+                    }
+                    last = point.date
+                }
+            }
+            .trim(from: 0, to: drawn)
+            .stroke(StrandPalette.metricRose, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    private var hourAxis: some View {
+        HStack(spacing: 8) {
+            Color.clear.frame(width: labelWidth, height: 1)
+            HStack(spacing: 0) {
+                ForEach(["00", "06", "12", "18", "24"], id: \.self) { hour in
+                    Text(verbatim: hour)
+                        .font(Font.caption2.monospacedDigit())
+                        .foregroundStyle(StrandPalette.textTertiary)
+                    if hour != "24" { Spacer(minLength: 0) }
+                }
+            }
+        }
+    }
+}

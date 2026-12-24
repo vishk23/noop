@@ -73,12 +73,17 @@ fun JournalReminderCard(
     // Which of those days have any journal entry. null = still loading / read error → render nothing.
     var loggedDays by remember { mutableStateOf<Set<String>?>(null) }
     // Re-query whenever Today's data refreshes (a resume/sync bumps `days`) so the strip and the "logged
-    // today" state stay current after the user logs the journal and comes back. Mirrors AutoWorkoutNudge.
+    // today" state stay current after the user logs the journal and comes back. Mirrors the old auto-detect card.
     LaunchedEffect(days) {
-        loggedDays = runCatching {
-            viewModel.repo.journal(JOURNAL_DEVICE_ID, dayKeys.first(), todayKey)
-                .map { it.day }.toSet()
-        }.getOrNull()
+        // The core's journal (journal plan 2026-12-07) together with answers the old question journal stored.
+        loggedDays = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val core = runCatching { com.noop.core.CoreJournal.loggedDays(context.applicationContext, dayKeys.first(), todayKey) }
+                .getOrNull()
+            val old = runCatching {
+                viewModel.repo.journal(JOURNAL_DEVICE_ID, dayKeys.first(), todayKey).map { it.day }.toSet()
+            }.getOrNull()
+            if (core == null && old == null) null else (core.orEmpty() + old.orEmpty())
+        }
     }
 
     val logged = loggedDays ?: return
@@ -128,6 +133,7 @@ fun JournalReminderCard(
                     val off = (JOURNAL_STRIP_DAYS - 1 - i).toLong()   // dayKeys[0] = 6 days ago … [last] = today
                     val isLogged = key in logged
                     val isToday = off == 0L
+                    val dayLabel = journalDayLabel(off.toInt())
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -139,7 +145,7 @@ fun JournalReminderCard(
                             // Each bar is otherwise an identical sliver to a screen reader; name its day
                             // (from the shared label helper — not a literal, so no i18n regression) so the
                             // deep-link target is announced (#656). Logged state is conveyed visually.
-                            .semantics { contentDescription = journalDayChipLabel(off) },
+                            .semantics { contentDescription = dayLabel },
                         contentAlignment = Alignment.Center,
                     ) {
                         var bar = Modifier
@@ -156,7 +162,8 @@ fun JournalReminderCard(
             }
             // A recent PAST day with no entry — surfaces the (otherwise invisible) tap-a-bar-to-backfill
             // interaction once today is done. #656.
-            val hasMissed = dayKeys.any { it != todayKey && it !in logged }
+            // Only the days the journal still lets the wearer fill in.
+            val hasMissed = dayKeys.takeLast(JournalBookState.DAYS_BACK + 1).any { it != todayKey && it !in logged }
             Text(
                 when {
                     !todayLogged -> uiString(R.string.l10n_journal_reminder_log_today_s_journal_cb33be3e)

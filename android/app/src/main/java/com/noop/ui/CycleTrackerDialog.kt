@@ -32,7 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import com.noop.analytics.CyclePhaseEngine
+import com.noop.core.CycleTypes
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -42,7 +42,7 @@ import java.util.Locale
 /** Local-only cycle-day-1 logger and editable history. It never presents fertility or safe-day claims. */
 @Composable
 fun CycleTrackerDialog(
-    result: CyclePhaseEngine.Result,
+    result: CycleTypes.Result,
     starts: List<String>,
     onLog: (String) -> Unit,
     onDelete: (String) -> Unit,
@@ -137,7 +137,7 @@ fun CycleTrackerDialog(
                 }
 
                 HorizontalDivider(color = Palette.hairline)
-                Text(CyclePhaseEngine.awarenessLine, style = NoopType.footnote, color = Palette.textTertiary)
+                Text(CycleTypes.awarenessLine, style = NoopType.footnote, color = Palette.textTertiary)
                 Row(horizontalArrangement = Arrangement.spacedBy(Metrics.space8), verticalAlignment = Alignment.Top) {
                     Icon(Icons.Filled.Lock, contentDescription = null, tint = Palette.textTertiary, modifier = Modifier.size(Metrics.iconTiny))
                     Text(uiString(com.noop.R.string.cycle_tracker_privacy), style = NoopType.footnote, color = Palette.textTertiary)
@@ -167,7 +167,7 @@ fun CycleTrackerDialog(
 @Composable
 fun MenstrualCycleHomeCard(
     enabled: Boolean,
-    result: CyclePhaseEngine.Result?,
+    result: CycleTypes.Result?,
     starts: List<String>,
     onSetUp: () -> Unit,
     onOpen: () -> Unit,
@@ -248,15 +248,16 @@ fun MenstrualCycleHomeCard(
     }
 }
 
-private fun cycleTrackerPhase(phase: CyclePhaseEngine.Phase): String = when (phase) {
-    CyclePhaseEngine.Phase.FOLLICULAR -> uiString(com.noop.R.string.cycle_phase_follicular)
-    CyclePhaseEngine.Phase.PERI_OVULATORY -> uiString(com.noop.R.string.cycle_phase_mid_cycle)
-    CyclePhaseEngine.Phase.LUTEAL -> uiString(com.noop.R.string.cycle_phase_luteal)
-    CyclePhaseEngine.Phase.UNKNOWN -> uiString(com.noop.R.string.cycle_phase_unclear)
-    CyclePhaseEngine.Phase.LEARNING -> uiString(com.noop.R.string.cycle_phase_learning)
+private fun cycleTrackerPhase(phase: CycleTypes.Phase): String = when (phase) {
+    CycleTypes.Phase.FOLLICULAR -> uiString(com.noop.R.string.cycle_phase_follicular)
+    CycleTypes.Phase.PERI_OVULATORY -> uiString(com.noop.R.string.cycle_phase_mid_cycle)
+    CycleTypes.Phase.LUTEAL -> uiString(com.noop.R.string.cycle_phase_luteal)
+    CycleTypes.Phase.UNKNOWN -> uiString(com.noop.R.string.cycle_phase_unclear)
+    CycleTypes.Phase.LEARNING -> uiString(com.noop.R.string.cycle_phase_learning)
+    CycleTypes.Phase.UNAVAILABLE -> uiString(com.noop.R.string.cycle_phase_unavailable)
 }
 
-private fun cycleTrackerDay(result: CyclePhaseEngine.Result): String? {
+private fun cycleTrackerDay(result: CycleTypes.Result): String? {
     val lo = result.cycleDayLow ?: return null
     val hi = result.cycleDayHigh ?: return null
     return if (lo == hi) uiString(com.noop.R.string.cycle_tracker_day_single, lo)

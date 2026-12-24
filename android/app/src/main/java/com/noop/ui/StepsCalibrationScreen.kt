@@ -1,11 +1,13 @@
 package com.noop.ui
 
+import com.noop.core.StudioText
 import com.noop.R
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,7 +37,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -65,8 +66,8 @@ object StepsCalibrationFormat {
      *  coefficient is confidence 1.0 → "High". */
     fun confidenceLabel(confidence: Double): String = when {
         confidence < 0.34 -> "Low"
-        confidence < 0.67 -> "Medium"
-        else -> "High"
+        confidence < 0.67 -> StudioText.t("Medium")
+        else -> StudioText.t("High")
     }
 }
 
@@ -148,40 +149,41 @@ fun StepsCalibrationScreen(
         if (motions.isNotEmpty()) sampleMotion = motions.sorted()[motions.size / 2]
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = Palette.surfaceBase) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Header(onClose)
-            Hairline()
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(scroll)
-                    // #1836: this is a NavHost destination that scrolls WITHOUT ScreenScaffold, so it does
-                    // not inherit the scaffold's bar clearance. In the overlay layout the screen reaches the
-                    // bottom edge, so without this the last rows sit behind the bar. Zero when the overlay
-                    // is off. Any future destination that scrolls outside ScreenScaffold needs the same.
-                    .padding(20.dp)
-                    .padding(bottom = BottomBarStyleStore.barHeightForContent()),
-                verticalArrangement = Arrangement.spacedBy(Metrics.sectionGap),
-            ) {
-                ExplainerCard()
-                if (loaded && sampleMotion == null) NoMotionNote()
-                // #589: the matched-day count (phone-counted days we could pair with strap motion — the
-                // engine's "usable overlapping days") drives the "Need N more days…" countdown. In the
-                // not-calibrated state the comparison build early-returns on coeff <= 0, so this is 0 and
-                // the headline reads the full MIN_CALIBRATION_DAYS — exactly the Swift behaviour.
-                CurrentFitCard(profile, matchedDays = comparison.size)
-                ComparisonCard(comparison)
-                ManualAdjustCard(
-                    profile = profile,
-                    stepperMax = stepperMax,
-                    sampleMotion = sampleMotion,
-                    onProfileChanged = onProfileChanged,
-                )
+    // Fork: inside the Forge Settings only the cards are drawn, in the host's chrome (one look, as on iOS).
+    val body: @Composable ColumnScope.() -> Unit = {
+        ExplainerCard()
+        if (loaded && sampleMotion == null) NoMotionNote()
+        // #589: the matched-day count (phone-counted days we could pair with strap motion — the
+        // engine's "usable overlapping days") drives the "Need N more days…" countdown. In the
+        // not-calibrated state the comparison build early-returns on coeff <= 0, so this is 0 and
+        // the headline reads the full MIN_CALIBRATION_DAYS — exactly the Swift behaviour.
+        CurrentFitCard(profile, matchedDays = comparison.size)
+        ComparisonCard(comparison)
+        ManualAdjustCard(
+            profile = profile,
+            stepperMax = stepperMax,
+            sampleMotion = sampleMotion,
+            onProfileChanged = onProfileChanged,
+        )
+    }
+    HostedSheet(scroll, body) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Palette.surfaceBase) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Header(onClose)
+                Hairline()
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(scroll)
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(Metrics.sectionGap),
+                ) {
+                    body()
+                }
+                Hairline()
+                Footer(onClose)
             }
-            Hairline()
-            Footer(onClose)
         }
     }
 }
@@ -196,7 +198,7 @@ private fun Header(onClose: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Overline("Steps estimate", color = Palette.textTertiary)
+            Overline(uiString(R.string.l10n_settings_screen_steps_estimate_ce7a604d), color = Palette.textTertiary)
             Text(uiString(R.string.l10n_steps_calibration_screen_calibrate_your_steps_38b4e814), style = NoopType.display(26f), color = Palette.textPrimary)
             Text(uiString(R.string.l10n_steps_calibration_screen_whoop_4_0_motion_steps_a63239dc), style = NoopType.caption, color = Palette.textSecondary)
         }
@@ -284,7 +286,7 @@ private fun NoMotionNote() {
 private fun CurrentFitCard(profile: ProfileStore, matchedDays: Int) {
     NoopCard(padding = 20.dp, tint = Palette.accent) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Overline("Current calibration")
+            Overline(uiString(R.string.l10n_steps_calibration_screen_current_calibration))
             if (profile.stepsCalibrationCoefficient > 0 || profile.stepsManualCoefficient > 0) {
                 val coeff = if (profile.stepsManualCoefficient > 0) {
                     profile.stepsManualCoefficient
@@ -296,12 +298,12 @@ private fun CurrentFitCard(profile: ProfileStore, matchedDays: Int) {
                     Text(uiString(R.string.l10n_steps_calibration_screen_steps_per_motion_unit_a2c2ac56), style = NoopType.footnote, color = Palette.textTertiary, modifier = Modifier.padding(bottom = 4.dp))
                 }
                 if (profile.stepsManualCoefficient > 0) {
-                    StatLine("Source", "Manual (you set this by hand)")
+                    StatLine(StudioText.t("Source"), StudioText.t("Manual (you set this by hand)"))
                 } else {
                     val days = profile.stepsCalibrationSampleDays
-                    StatLine("Fitted from", "$days day${if (days == 1) "" else "s"} your phone also counted")
+                    StatLine(StudioText.t("Fitted from"), "$days day${if (days == 1) "" else "s"} your phone also counted")
                     StatLine(
-                        "Confidence",
+                        StudioText.t("Confidence"),
                         "${StepsCalibrationFormat.confidenceLabel(profile.stepsCalibrationConfidence)} · " +
                             "${(profile.stepsCalibrationConfidence * 100).roundToInt()}%",
                     )
@@ -346,7 +348,7 @@ private fun stepsCalibrationHeadline(headline: StepsEstimateEngine.CalibrationSt
 private fun ComparisonCard(rows: List<StepsComparisonRow>) {
     NoopCard(padding = 20.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Overline("Estimated vs your phone")
+            Overline(uiString(R.string.l10n_steps_calibration_screen_estimated_vs_your_phone))
             if (rows.isEmpty()) {
                 Text(
                     uiString(R.string.l10n_steps_calibration_screen_no_days_yet_where_both_noop_71d6005b),
@@ -374,7 +376,7 @@ private fun ComparisonCard(rows: List<StepsComparisonRow>) {
                         Text(
                             String.format(Locale.US, "%+.0f%%", row.errorPct),
                             style = NoopType.captionNumber,
-                            color = if (abs(row.errorPct) <= 15) Palette.metricCyan else Palette.statusWarning,
+                            color = if (abs(row.errorPct) <= 15) Palette.metricCyan else Palette.statusWarningForeground,
                             textAlign = TextAlign.End,
                             modifier = Modifier.width(52.dp),
                         )
@@ -419,7 +421,7 @@ private fun ManualAdjustCard(
 
     NoopCard(padding = 20.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Overline("Adjust manually")
+            Overline(uiString(R.string.l10n_steps_calibration_screen_adjust_manually))
             Text(
                 uiString(R.string.l10n_steps_calibration_screen_override_the_automatic_fit_with_your_36a7b6fa),
                 style = NoopType.footnote,
@@ -427,12 +429,13 @@ private fun ManualAdjustCard(
             )
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (manual > 0) String.format(Locale.US, "%.1f", manual) else "Auto",
+                    if (manual > 0) String.format(Locale.US, "%.1f", manual)
+                    else stringResource(R.string.steps_cal_auto),
                     style = NoopType.number(24f),
                     color = if (manual > 0) Palette.accent else Palette.textSecondary,
                 )
                 Text(
-                    if (manual > 0) "steps / motion unit" else "fit from your phone",
+                    stringResource(if (manual > 0) R.string.steps_cal_unit else R.string.steps_cal_fit),
                     style = NoopType.footnote,
                     color = Palette.textTertiary,
                     modifier = Modifier.padding(bottom = 4.dp),
@@ -440,7 +443,8 @@ private fun ManualAdjustCard(
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                 StepperField(
-                    value = if (manual > 0) String.format(Locale.US, "%.1f", manual) else "Auto",
+                    value = if (manual > 0) String.format(Locale.US, "%.1f", manual)
+                            else stringResource(R.string.steps_cal_auto),
                     accessibility = if (manual > 0) {
                         String.format(Locale.US, "Manual steps coefficient, %.1f steps per motion unit", manual)
                     } else {
@@ -454,7 +458,7 @@ private fun ManualAdjustCard(
             if (sampleMotion != null && effective > 0) {
                 val preview = (sampleMotion * effective).roundToInt()
                 StatLine(
-                    "A typical recent day",
+                    StudioText.t("A typical recent day"),
                     "≈ ${grouped(preview)} steps${if (manual > 0) " at this setting" else " (auto)"}",
                 )
             }
@@ -486,5 +490,5 @@ private fun grouped(n: Int): String =
 
 /** "yyyy-MM-dd" → "EEE d MMM" for the table's day column. */
 private fun shortDay(key: String): String = runCatching {
-    LocalDate.parse(key).format(DateTimeFormatter.ofPattern("EEE d MMM", Locale.US))
+    LocalDate.parse(key).format(DateTimeFormatter.ofPattern(displayDatePattern("EEEdMMM"), Locale.getDefault()))
 }.getOrDefault(key)

@@ -18,7 +18,7 @@ enum WindDownNudge {
 
     private enum K {
         static let enabled = "windDown.enabled"
-        static let sleepNeed = "windDown.sleepNeedMinutes"   // default 8h
+        static let sleepNeed = "windDown.sleepNeedMinutes"   // the Sleep tab's need, kept in step; 8h until then
         static let lead = "windDown.leadMinutes"             // default 30m
         static let wake = "windDown.wakeMinutes"             // earliest wake, minutes since midnight
         // PR#554 (MumiZed) — per-day wake overrides. A JSON map of {weekday(1=Sun…7=Sat): wakeMinutes}.
@@ -29,9 +29,56 @@ enum WindDownNudge {
 
     static var isEnabled: Bool { UserDefaults.standard.bool(forKey: K.enabled) }
 
-    static var sleepNeedMinutes: Int {
+    /// Whether a need learned from the nights is stored (until then `sleepNeedMinutes` is the 8 h start).
+    nonisolated static var hasLearnedSleepNeed: Bool { UserDefaults.standard.object(forKey: K.sleepNeed) != nil }
+
+    /// Whether the wearer set a wake time in Alarms, as one time or per weekday.
+    nonisolated static var hasSetWakeTime: Bool {
+        let d = UserDefaults.standard
+        return d.object(forKey: K.wake) != nil || d.object(forKey: K.perDayWake) != nil
+    }
+
+    /// The sleep need the nudge is timed from, in minutes: the SAME need the Sleep tab states and measures
+    /// sleep debt against (`SleepModel.currentNeedMin`), kept in step by `adoptSleepNeed` whenever the sleep
+    /// history changes. Stored rather than recomputed here because the scheduler has no repository and
+    /// the notification centre keeps the trigger long after this process is gone. 8 h until the first
+    /// history arrives, which is also that estimator's own cold-start default.
+    ///
+    /// It used to be a fixed 8 h that nothing ever wrote, while the Sleep tab, the Rest score and the debt
+    /// card all use the personal need (the upper-quartile night, never below 8 h): a long sleeper whose
+    /// Sleep tab said "8h 40m needed" was reminded as if they needed 8 h, and this screen's own copy named
+    /// a need no other screen stated.
+    nonisolated static var sleepNeedMinutes: Int {
         let v = UserDefaults.standard.object(forKey: K.sleepNeed) as? Int ?? 8 * 60
         return min(max(v, 5 * 60), 11 * 60)
+    }
+
+    /// The stored need for a normative need in minutes: rounded to the nearest minute (half away from
+    /// zero) and clamped to the 5–11 h the store accepts. Pure.
+    nonisolated static func needMinutes(fromNormativeNeedMin normativeNeedMin: Double) -> Int {
+        guard normativeNeedMin.isFinite else { return 8 * 60 }
+        // Clamp BEFORE converting: `Int(_:)` traps on a Double outside Int's range.
+        return Int(min(max(normativeNeedMin, Double(5 * 60)), Double(11 * 60)).rounded())
+    }
+
+    /// Keep the nudge's need equal to the Sleep tab's. Writes only when the rounded value changes (it moves
+    /// on a timescale of weeks), and reschedules only then and only while the nudge is on, so a routine
+    /// history republish costs one comparison. Returns whether the stored need changed.
+    @discardableResult
+    static func adoptSleepNeed(normativeNeedMin: Double) -> Bool {
+        let minutes = needMinutes(fromNormativeNeedMin: normativeNeedMin)
+        guard UserDefaults.standard.object(forKey: K.sleepNeed) as? Int != minutes else { return false }
+        UserDefaults.standard.set(minutes, forKey: K.sleepNeed)
+        if isEnabled { schedule() }
+        return true
+    }
+
+    /// How long before the wake time the nudge fires (need + lead), as whole hours and remaining minutes,
+    /// for the Alarms copy. The copy used to print the need's whole hours beside the lead's minutes, which
+    /// only added up while the need was a whole number of hours.
+    static var offsetHoursMinutes: (hours: Int, minutes: Int) {
+        let total = sleepNeedMinutes + leadMinutes
+        return (total / 60, total % 60)
     }
 
     static var leadMinutes: Int {
@@ -39,7 +86,7 @@ enum WindDownNudge {
         return min(max(v, 0), 120)
     }
 
-    static var wakeMinutes: Int {
+    nonisolated static var wakeMinutes: Int {
         let v = UserDefaults.standard.object(forKey: K.wake) as? Int ?? 7 * 60   // 07:00
         return min(max(v, 0), 24 * 60 - 1)
     }
@@ -49,7 +96,7 @@ enum WindDownNudge {
     /// The stored per-weekday wake overrides — {weekday(1=Sun…7=Sat): wakeMinutes}. Empty when the user
     /// hasn't set any (the common case), so every day falls back to the single `wakeMinutes`. Values are
     /// clamped to a valid minute-of-day on read so a corrupt blob can't schedule at a nonsense time.
-    static var perDayWakeOverrides: [Int: Int] {
+    nonisolated static var perDayWakeOverrides: [Int: Int] {
         guard let data = UserDefaults.standard.data(forKey: K.perDayWake),
               let raw = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
         var out: [Int: Int] = [:]
@@ -62,7 +109,7 @@ enum WindDownNudge {
 
     /// The wake time used for a given Calendar weekday (1=Sun…7=Sat) — the per-day override if set, else the
     /// default `wakeMinutes`. The single source of truth both the schedule and the UI read, so they agree.
-    static func wakeMinutes(forWeekday weekday: Int) -> Int {
+    nonisolated static func wakeMinutes(forWeekday weekday: Int) -> Int {
         perDayWakeOverrides[weekday] ?? wakeMinutes
     }
 
@@ -90,9 +137,7 @@ enum WindDownNudge {
     /// The nudge minute-of-day for a given weekday — that day's wake (override or default) minus sleep need
     /// minus lead, wrapped into [0, 1440). Pure; mirrors `nudgeMinuteOfDay()` per-day. (PR#554)
     static func nudgeMinuteOfDay(forWeekday weekday: Int) -> Int {
-        let raw = wakeMinutes(forWeekday: weekday) - sleepNeedMinutes - leadMinutes
-        let day = 24 * 60
-        return ((raw % day) + day) % day
+        nudgeMinuteOfDay(forWake: wakeMinutes(forWeekday: weekday))
     }
 
     /// The day shift for a given weekday's nudge — 0 if the nudge lands on the same day as the wake,
@@ -176,6 +221,13 @@ enum WindDownNudge {
         }
     }
 
+    /// Re-arms the reminder with its current wording, when it is on. Goals call this when a sleep goal
+    /// appears or ends, so the repeating reminder never keeps a stale sentence.
+    static func refreshContentIfEnabled() {
+        guard UserDefaults.standard.bool(forKey: K.enabled) else { return }
+        schedule()
+    }
+
     /// Update the earliest wake time the nudge is derived from, rescheduling if enabled.
     static func setWakeMinutes(_ minutes: Int) {
         UserDefaults.standard.set(min(max(minutes, 0), 24 * 60 - 1), forKey: K.wake)
@@ -184,7 +236,14 @@ enum WindDownNudge {
 
     /// The minute-of-day the nudge fires: wake − sleepNeed − lead, wrapped into [0, 1440).
     static func nudgeMinuteOfDay() -> Int {
-        let raw = wakeMinutes - sleepNeedMinutes - leadMinutes
+        nudgeMinuteOfDay(forWake: wakeMinutes)
+    }
+
+    /// The nudge minute-of-day for an explicit wake minute. Lets the Alarms screen show the reminder for
+    /// the wake time it is displaying in the same render, instead of reading back a stored value its own
+    /// change handler has not written yet.
+    static func nudgeMinuteOfDay(forWake wake: Int) -> Int {
+        let raw = wake - sleepNeedMinutes - leadMinutes
         let day = 24 * 60
         return ((raw % day) + day) % day
     }
@@ -195,16 +254,32 @@ enum WindDownNudge {
     /// a stale trigger behind.
     private static var perDayRequestIds: [String] { (1...7).map { "\(requestId)-wd\($0)" } }
 
+    /// Whether the coach's evening letter takes the reminder's place: the coach is on and so is its evening letter.
+    static var lettersReplaceNudge: Bool {
+        CoachFeaturePrefs.isEnabled && CoachDailyLetters.isEnabled(.evening)
+    }
+
+    /// Schedules again after the coach or its evening letter was switched, so the reminder comes back or goes.
+    static func applyLetterSwitch() { if isEnabled { schedule() } }
+
     private static func schedule() {
         let center = UNUserNotificationCenter.current()
         // Clear BOTH the single trigger and any per-day triggers so switching between the two modes (or
         // editing an override) never double-fires or leaves an orphaned reminder.
         center.removePendingNotificationRequests(withIdentifiers: [requestId] + perDayRequestIds)
+        // With the coach on, its evening letter comes at this time instead (2026-12-12): no second reminder.
+        if lettersReplaceNudge { return }
+        // The dial, a running pause and the reminder's own switch hold it (decision 3); `VoiceGate.refresh` plans it
+        // again once they let it through.
+        guard VoiceGate.mayPlan(.windDown, at: Date()) else { return }
 
         let content = UNMutableNotificationContent()
         content.title = String(localized: "Time to wind down")
-        content.body = String(localized: "A calm hour now helps you hit your wake time well-rested.")
-        content.sound = .default
+        let calm = String(localized: "A calm hour now helps you hit your wake time well-rested.")
+        // With a sleep goal, the nightly reminder says the night counts toward it (no second reminder).
+        content.body = GoalReminderLines.hasSleepGoal
+            ? "\(calm) \(String(localized: "Tonight counts toward your sleep goal."))" : calm
+        VoiceGate.dress(content, .windDown, planned: true)
 
         // PR#554 — with per-day overrides set, fan out to seven weekday-pinned triggers each at that day's
         // own nudge time; with none, keep the single daily trigger (identical to the pre-#554 behaviour).

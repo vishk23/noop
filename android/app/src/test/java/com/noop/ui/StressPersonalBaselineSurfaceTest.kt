@@ -1,7 +1,6 @@
 package com.noop.ui
 
 import java.io.File
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,10 +22,9 @@ class StressPersonalBaselineSurfaceTest {
     private fun source(path: String): String = File(repoRoot(), path).readText()
 
     @Test
-    fun `android detail and Today resolve and analyze the same selected lens`() {
+    fun `android detail and the widget producer resolve and analyze the same selected lens`() {
         val detail = source("android/app/src/main/java/com/noop/ui/StressScreen.kt")
         val producer = source("android/app/src/main/java/com/noop/widget/StressWidgetProducer.kt")
-        val today = source("android/app/src/main/java/com/noop/ui/TodayScreen.kt")
 
         assertTrue(
             "Stress detail must use the shared foreground mode resolver",
@@ -41,13 +39,6 @@ class StressPersonalBaselineSurfaceTest {
             Regex("DaytimeStress\\.analyze\\([\\s\\S]*?tzOffsetSeconds,\\s*mode,")
                 .containsMatchIn(producer),
         )
-        assertTrue(
-            "Today must pass the user's selected personal-baseline preference",
-            Regex(
-                "StressWidgetProducer\\.todayCurve\\([\\s\\S]*?" +
-                    "personalBaseline\\s*=\\s*NoopPrefs\\.stressPersonalBaseline\\(context\\)",
-            ).containsMatchIn(today),
-        )
         // A SLOT PER LENS, not one slot that compares the lens. Comparing kept the two surfaces from
         // reading each other's curve but made every call miss whenever they alternated, which is every
         // Today tick with a background publish between. Keying keeps each surface's fingerprint gate.
@@ -60,25 +51,30 @@ class StressPersonalBaselineSurfaceTest {
             producer.contains("@Volatile") &&
                 producer.contains("private var memos: Map<Boolean, Memo>"),
         )
-        assertTrue(
-            "Today must not seed a personal-lens card from the widget's default-lens snapshot",
-            today.contains("if (NoopPrefs.stressPersonalBaseline(context)) return@LaunchedEffect"),
-        )
     }
 
     @Test
-    fun `android background widget callers retain the cheap default lens`() {
-        val backgroundCallers = listOf(
+    fun `android widget callers read the wearers lens`() {
+        // 2026-12 stress audit: the widget stayed day-relative while the screen used the personal lens, two
+        // readouts of one hour that could disagree. The lens fold is memoised per day and persisted across
+        // processes (StressLensCache.PrefsDisk), so a background tick pays at most one fold a day.
+        val widgetCallers = listOf(
             "android/app/src/main/java/com/noop/ui/AppViewModel.kt",
             "android/app/src/main/java/com/noop/ble/WhoopConnectionService.kt",
             "android/app/src/main/java/com/noop/widget/StressWidgetRefresh.kt",
         )
-        for (path in backgroundCallers) {
-            assertFalse(
-                "$path must not opt an unprompted widget tick into 30 days of raw reads",
-                source(path).contains("personalBaseline ="),
+        for (path in widgetCallers) {
+            assertTrue(
+                "$path must pass the wearer's stress lens",
+                Regex("todayCurve\\([\\s\\S]*?personalBaseline = [\\w.]*NoopPrefs\\.stressPersonalBaseline\\(")
+                    .containsMatchIn(source(path)),
             )
         }
+        assertTrue(
+            "the core coach host must read the lens the screens use",
+            source("android/app/src/main/java/com/noop/core/CoreGoalProfile.kt")
+                .contains("put(\"stressPersonalBaseline\", NoopPrefs.stressPersonalBaseline(context))"),
+        )
     }
 
     @Test
@@ -88,6 +84,7 @@ class StressPersonalBaselineSurfaceTest {
         val today = source("Strand/Screens/TodayView.swift")
         val liquidToday = source("Strand/Liquid/LiquidTodayView.swift")
         val widget = source("StrandiOS/Widgets/WidgetPublish.swift")
+        val shared = source("Strand/Data/DaytimeStressMode.swift")
 
         assertTrue(
             "Stress detail must pass the selected personal-baseline preference",
@@ -100,10 +97,10 @@ class StressPersonalBaselineSurfaceTest {
             Regex("DaytimeStress\\.analyze\\([\\s\\S]*?mode:\\s*mode,")
                 .containsMatchIn(detail),
         )
-        assertTrue(producer.contains("let mode = await DaytimeStressMode.selected("))
+        assertTrue(shared.contains("let mode = await DaytimeStressMode.selected("))
         assertTrue(
             "the shared Apple producer must analyze with the selected mode",
-            Regex("DaytimeStress\\.analyze\\([\\s\\S]*?mode:\\s*mode,")
+            Regex("DaytimeStress\\.analyze\\([\\s\\S]*?mode:\\s*inputs\\.mode,")
                 .containsMatchIn(producer),
         )
         for ((name, body) in listOf("TodayView" to today, "LiquidTodayView" to liquidToday)) {
@@ -119,9 +116,10 @@ class StressPersonalBaselineSurfaceTest {
             "the Apple producer must keep a memo slot per lens, not one slot carrying the lens",
             producer.contains("memos[personalBaseline]"),
         )
-        assertFalse(
-            "the iOS widget publisher must retain StressDayCurve.today's day-relative default",
-            widget.contains("personalBaseline:"),
+        assertTrue(
+            "the iOS widget publisher reads StressDayCurve.today's default, the wearer's lens",
+            widget.contains("StressDayCurve.today(repo: model.repo)") &&
+                producer.contains("personalBaseline: Bool = PuffinExperiment.stressPersonalBaselineEnabled"),
         )
     }
 }

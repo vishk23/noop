@@ -1,0 +1,5 @@
+{
+  "about": ["Translations that still read as English on the day the per-key gate started, and Android strings", "an offered language lacks. One entry per catalog, language, key and variation; nothing else is", "allowed to read English (Tools/i18n_audit.py). This file may only SHRINK: the gate fails on an", "entry that is not in the base commit's copy, and on an entry that is fixed but still listed", "(`python3 Tools/i18n_audit.py --prune` drops those). Work list for a language:", "`python3 Tools/i18n_audit.py --backlog-export <lang>`; apply with Tools/i18n_apply.py.", "An entry is a key, or [key, variation] for one plural/device form or Android plural/array item."],
+  "echo": {},
+  "missing": {}
+}

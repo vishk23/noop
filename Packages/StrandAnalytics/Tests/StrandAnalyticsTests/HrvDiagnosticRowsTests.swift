@@ -21,9 +21,13 @@ final class HrvDiagnosticRowsTests: XCTestCase {
                                             collapsed: HRVAnalyzer.collapsedCoverage(tsSec: ts, rrMs: ms))
     }
 
-    /// Night: two beats every second (refused). Nap: one per second (clean).
+    /// Night: two beats every second (refused). Nap: one per second (clean). The night's beats carry a
+    /// transport, because this fork keeps a wholly provenance-less night as unverified instead of refusing it.
     private func dayResult() -> (AnalyticsEngine.DayResult, [RRInterval]) {
-        let night = (nightStart..<nightEnd).flatMap { [RRInterval(ts: $0, rrMs: 880), RRInterval(ts: $0, rrMs: 960)] }
+        let night = (nightStart..<nightEnd).flatMap {
+            [RRInterval(ts: $0, rrMs: 880, transport: .whoopHistorical),
+             RRInterval(ts: $0, rrMs: 960, transport: .whoopHistorical)]
+        }
         let nap = (napStart..<napEnd).map { RRInterval(ts: $0, rrMs: ($0 - napStart) % 2 == 0 ? 970 : 1_030) }
         let hr = stride(from: nightStart, to: napEnd, by: 30).map { HRSample(ts: $0, bpm: 55) }
         let sessions = [

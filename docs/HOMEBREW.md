@@ -4,11 +4,14 @@
 > `noopapp/noop` tap referenced by older releases is gone — the upstream `noopapp` GitHub org (and its
 > `homebrew-noop` repo) no longer exists (#1069), so `brew tap noopapp/noop` fails outright.
 >
-> **Install NOOP on macOS by downloading `NOOP.app` directly from
-> [Releases](https://github.com/ryanbr/noop/releases)** — Apple Silicon + Intel, drag to Applications.
-> See **First launch on macOS** in the [README](../README.md#download) for the one-time Gatekeeper step
-> (NOOP ships anonymously and isn't notarized, so macOS blocks it on first open until you clear the
-> download quarantine flag).
+> **Install NOOP on macOS by downloading `NOOP-macos-v<version>-dx.zip` from the
+> [latest release](https://github.com/DX23876/noop_forge/releases/latest)** (for 13.0.0 that is
+> `NOOP-macos-v13.0.0-dx.zip`). It is universal for Apple Silicon and Intel; unzip it and drag the app to
+> Applications. The [install guide](https://dx23876.github.io/forge/install/) on the project website covers
+> every platform.
+> See **Mac** under [Install](../README.md#install) in the README for the one-time first-launch step
+> (NOOP ships anonymously and isn't notarized, so macOS blocks a plain double-click the first time;
+> right-click → Open clears it).
 
 The rest of this doc is a maintainer reference for **re-publishing** a tap under this fork, should that
 happen later. Until a tap exists and this notice is removed, ignore any `brew …` commands below.
@@ -25,13 +28,18 @@ brew upgrade --cask noop   # later updates
 ```
 
 To bring that back, a public `homebrew-noop` tap repo must be created under this fork's org (e.g.
-`ryanbr/homebrew-noop`), holding `Casks/noop.rb` pointing at the macOS `.zip` attached to each release.
+`DX23876/homebrew-noop`), holding `Casks/noop.rb` pointing at the macOS `.zip` attached to each release.
 `Tools/update-homebrew-cask.sh` still automates the cask refresh, but it defaults to the dead `NoopApp`
-tap — point it at the new repo via the `FORGE_ORG` / `FORGE_REPO` environment variables:
+tap — point it at the new repo via the `FORGE_ORG` / `FORGE_REPO` environment variables (the repository is now `DX23876/noop_forge`):
 
 ```bash
-FORGE_ORG=ryanbr Tools/update-homebrew-cask.sh <version>   # e.g. … 1.95
+FORGE_ORG=DX23876 FORGE_REPO=noop_forge Tools/update-homebrew-cask.sh <version> <zip>
 ```
+
+The script still uses upstream's tag and asset names (`v<version>` / `NOOP-v<version>-macos.zip`, both
+for its default zip path and for the cask's download URL). This fork publishes
+`NOOP-macos-v<version>-dx.zip` under the tag `v<version>-dx`, so the script needs that change before it
+can serve a fork tap.
 
 That script computes the release zip's SHA256, regenerates `Casks/noop.rb`, and pushes it to the tap.
 There is **no GitHub Actions workflow / repo secret** — releases are cut by hand, so the cask update

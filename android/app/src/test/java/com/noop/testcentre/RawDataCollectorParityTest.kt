@@ -1,12 +1,15 @@
 package com.noop.testcentre
 
 import org.json.JSONObject
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** Android half of the shared feature-level raw-data collector parity guard. */
+/**
+ * Android half of the feature-level raw-data collector guard. The oracle was once a byte-identical copy of the
+ * Apple one (`StrandTests/Resources/raw_data_collector_parity.json`); the fork retired that parity
+ * (docs/fork/AGENT_RULES.md), the two copies now differ on purpose, and only the Kotlin markers are checked here.
+ */
 class RawDataCollectorParityTest {
     private val oracleBytes: ByteArray
         get() = requireNotNull(javaClass.classLoader!!.getResourceAsStream("raw_data_collector_parity.json"))
@@ -42,11 +45,6 @@ class RawDataCollectorParityTest {
                 assertTrue("Android collector lost $name marker: $marker", source.contains(marker))
             }
         }
-    }
-
-    @Test fun androidAndAppleOracleCopiesAreByteIdentical() {
-        val apple = File(repoRoot(), "StrandTests/Resources/raw_data_collector_parity.json")
-        assertEquals(oracleBytes.toList(), apple.readBytes().toList())
     }
 
     /**

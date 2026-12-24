@@ -12,8 +12,8 @@ import WhoopStore
 // `debtColor` / `spark` helpers are a verbatim lift of the former `SleepView.metricGrid` (and the helpers
 // only it used); the seven series are computed once in `SleepModel.build` and read here.
 
-/// The "Night detail" card. A grid of UNIFORM fixed-height StatTiles (Rest, Efficiency, Consistency,
-/// Hours vs Needed, Restorative, Respiratory, Sleep Debt), each with its sparkline + typical caption,
+/// The "Night detail" card. A grid of UNIFORM fixed-height StatTiles (Efficiency, Consistency,
+/// Hours vs Needed, Restorative, Respiratory, last-night deficit), each with its sparkline + typical caption,
 /// rendered from the shared [SleepModel].
 struct NightDetailCard: View {
     let model: SleepModel
@@ -24,7 +24,6 @@ struct NightDetailCard: View {
         // Per-tile latest value + history series (for the sparkline) + typical mean.
         // All seven series are computed ONCE in the model build (each is a full pass over
         // repo.days/repo.sleeps) — here we only read the memoized results.
-        let perf  = model.performance
         let eff   = model.efficiency
         let cons  = model.consistency
         let need  = model.hoursVsNeeded
@@ -34,6 +33,8 @@ struct NightDetailCard: View {
 
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             SectionHeader("Night detail", overline: "Metrics")
+            // The night the tiles describe: the carried day when the latest reading is not today's.
+            SleepGoalNightLine(day: eff.latestDay ?? Repository.localDayKey(Date()))
 
             #if os(iOS)
             // On iOS, Sleep Debt is the actionable summary for the section, so it leads at the
@@ -51,19 +52,14 @@ struct NightDetailCard: View {
             LazyVGrid(columns: tileColumns, alignment: .leading, spacing: NoopMetrics.gap) {
 
                 StatTile(
-                    label: "Rest",
-                    value: pctValue(perf.latest),
-                    caption: tileCaption(latestDay: perf.latestDay, latest: perf.latest,
-                                         typical: perf.typical, suffix: "%"),
-                    accent: perf.latest.map { StrandPalette.recoveryColor($0) } ?? StrandPalette.textPrimary,
-                    sparkline: spark(perf.series),
-                    sparkColor: StrandPalette.restColor)
-
-                StatTile(
                     label: "Efficiency",
-                    value: pctValue(eff.latest),
+                    // The SHOWN night's own figure, through `Night.efficiencyPct` — the same resolver the
+                    // stage breakdown reads, so the two cannot print different efficiencies for one night
+                    // (#2930). The sparkline and the typical caption stay on the daily series, which is
+                    // what they describe. The daily value is the fallback for a night with none.
+                    value: pctValue(model.night.efficiencyPct ?? eff.latest),
                     caption: tileCaption(latestDay: eff.latestDay, latest: eff.latest,
-                                         typical: eff.typical, suffix: "%"),
+                                         typical: eff.typical, suffix: UnitFormatter.percentSuffix),
                     accent: StrandPalette.statusPositive,
                     sparkline: spark(eff.series),
                     sparkColor: StrandPalette.statusPositive)
@@ -72,7 +68,7 @@ struct NightDetailCard: View {
                     label: "Consistency",
                     value: pctValue(cons.latest),
                     caption: tileCaption(latestDay: cons.latestDay, latest: cons.latest,
-                                         typical: cons.typical, suffix: "%"),
+                                         typical: cons.typical, suffix: UnitFormatter.percentSuffix),
                     accent: cons.latest.map { StrandPalette.recoveryColor($0) } ?? StrandPalette.textPrimary,
                     sparkline: spark(cons.series),
                     sparkColor: StrandPalette.metricCyan)
@@ -81,7 +77,7 @@ struct NightDetailCard: View {
                     label: "Hours vs Needed",
                     value: pctValue(need.latest),
                     caption: tileCaption(latestDay: need.latestDay, latest: need.latest,
-                                         typical: need.typical, suffix: "%"),
+                                         typical: need.typical, suffix: UnitFormatter.percentSuffix),
                     accent: need.latest.map { StrandPalette.recoveryColor(min(100, $0)) } ?? StrandPalette.textPrimary,
                     sparkline: spark(need.series),
                     sparkColor: StrandPalette.restColor)
@@ -90,7 +86,7 @@ struct NightDetailCard: View {
                     label: "Restorative",
                     value: pctValue(rest.latest),
                     caption: tileCaption(latestDay: rest.latestDay, latest: rest.latest,
-                                         typical: rest.typical, suffix: "%"),
+                                         typical: rest.typical, suffix: UnitFormatter.percentSuffix),
                     accent: StrandPalette.sleepREM,
                     sparkline: spark(rest.series),
                     sparkColor: StrandPalette.sleepREM)
@@ -104,29 +100,30 @@ struct NightDetailCard: View {
                     sparkline: spark(resp.series),
                     sparkColor: StrandPalette.metricPurple)
 
-                #if !os(iOS)
-                // macOS keeps the original adaptive dashboard instead of stretching one
-                // phone-width summary tile across an unbounded desktop detail pane.
                 StatTile(
-                    label: "Sleep Debt",
+                    label: "Last night's deficit",
                     value: debt.latest.map { durationText($0) } ?? "—",
                     caption: nightDetailDebtCaption(debt.latest),
                     accent: nightDetailDebtColor(debt.latest),
                     sparkline: spark(debt.series),
                     sparkColor: StrandPalette.metricRose)
-                #endif
             }
+
+            Text("Consistency compares your recent bedtimes — a wide spread scores low, even after a good night.")
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     // MARK: - Tile formatting (verbatim lift of the metricGrid-only SleepView helpers)
 
     private func pctValue(_ v: Double?) -> String {
-        v.map { "\(Int($0.rounded()))%" } ?? "—"
+        v.map { UnitFormatter.percent($0) } ?? "—"
     }
 
     private func rrValue(_ v: Double?) -> String {
-        v.map { String(format: "%.1f", $0) } ?? "—"
+        v.map { UnitFormatter.localizedMark(String(format: "%.1f", $0)) } ?? "—"
     }
 
     /// #1946: a carried prior-day value is stamped "Carried · <date>" instead of "vs typical", so it
@@ -146,7 +143,7 @@ struct NightDetailCard: View {
         let diff = latest - typical
         let sign = diff >= 0 ? "+" : "−"
         let mag = abs(diff)
-        let num = decimals == 0 ? "\(Int(mag.rounded()))" : String(format: "%.\(decimals)f", mag)
+        let num = decimals == 0 ? "\(Int(mag.rounded()))" : UnitFormatter.localizedMark(String(format: "%.\(decimals)f", mag))
         return String(localized: "\(sign)\(num)\(suffix) vs typical")
     }
 

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Test-only URLProtocol that serves canned responses by request order, so the paging loop and
 /// status-code handling are driven deterministically without a live socket.
@@ -14,13 +17,28 @@ final class OuraURLProtocolStub: URLProtocol {
     /// though the body itself is streamed from disk rather than exposed here.
     nonisolated(unsafe) static var requestedRequests: [URLRequest] = []
 
-    static func reset() { queue = []; requestedURLs = []; requestedRequests = [] }
+    /// Captured request bodies, in order (inline `httpBody` or a drained `httpBodyStream`).
+    nonisolated(unsafe) static var requestBodies: [Data] = []
+
+    static func reset() { queue = []; requestedURLs = []; requestedRequests = []; requestBodies = [] }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         if let u = request.url { Self.requestedURLs.append(u) }
         Self.requestedRequests.append(request)
+        if let body = request.httpBody {
+            Self.requestBodies.append(body)
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var bytes = [UInt8](repeating: 0, count: 4096)
+            while case let count = stream.read(&bytes, maxLength: 4096), count > 0 {
+                data.append(bytes, count: count)
+            }
+            Self.requestBodies.append(data)
+        }
         let s = Self.queue.isEmpty ? Stubbed(status: 500, body: Data()) : Self.queue.removeFirst()
         let resp = HTTPURLResponse(url: request.url!, statusCode: s.status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)

@@ -1,0 +1,94 @@
+{
+  "exercises" : [
+    {
+      "equipmentSnapshot" : {
+        "equipmentIds" : [
+
+        ],
+        "loadSemantics" : "not_applicable"
+      },
+      "excludeFromProgression" : false,
+      "exerciseId" : "user:6b37e1de-69cf-408e-9b92-9c55a6dc072b",
+      "id" : "88DE772E-B4B1-495B-8142-2F5469E29729",
+      "restSeconds" : 120,
+      "sets" : [
+        {
+          "distanceM" : 250.5,
+          "durationS" : 75,
+          "id" : "D4B20F57-4970-4DD8-936A-D556900EB0D4",
+          "index" : 0,
+          "intensifier" : "none",
+          "isCompleted" : true,
+          "phase" : "work"
+        },
+        {
+          "id" : "323C7AD7-C74C-455A-8627-813F3FF0EBEC",
+          "index" : 1,
+          "intensifier" : "none",
+          "isCompleted" : false,
+          "phase" : "work"
+        },
+        {
+          "id" : "7D6A290B-D9C6-43ED-B8B6-3BB02587E80C",
+          "index" : 2,
+          "intensifier" : "none",
+          "isCompleted" : false,
+          "phase" : "work"
+        }
+      ],
+      "warmupRestSeconds" : 60
+    },
+    {
+      "equipmentSnapshot" : {
+        "equipmentIds" : [
+
+        ],
+        "loadSemantics" : "bodyweight_only"
+      },
+      "excludeFromProgression" : false,
+      "exerciseId" : "user:1133c897-6d26-4e9c-af59-87f5375045ae",
+      "id" : "A8E23BB4-6480-4B1C-9D8B-FC56629FE43D",
+      "restSeconds" : 120,
+      "sets" : [
+        {
+          "id" : "C6A9A869-4EF2-4284-86B4-84296B619F3F",
+          "index" : 0,
+          "intensifier" : "none",
+          "isCompleted" : true,
+          "leftReps" : 8,
+          "phase" : "work",
+          "rightReps" : 6
+        },
+        {
+          "id" : "629D6F77-9D8C-4167-AE09-B47A949730AE",
+          "index" : 1,
+          "intensifier" : "none",
+          "isCompleted" : false,
+          "leftReps" : 8,
+          "phase" : "work",
+          "rightReps" : 8
+        },
+        {
+          "id" : "002B4CDB-15AA-4EE3-AABB-935AF7F0FB5B",
+          "index" : 2,
+          "intensifier" : "none",
+          "isCompleted" : false,
+          "leftReps" : 8,
+          "phase" : "work",
+          "rightReps" : 8
+        }
+      ],
+      "warmupRestSeconds" : 60
+    }
+  ],
+  "id" : "2A8F7C59-8B11-4029-ABBC-41D1D5F11FCF",
+  "lifecycleVersion" : 1,
+  "plannedDay" : "2026-12-15",
+  "routineIds" : [
+
+  ],
+  "startedAt" : 1797370241,
+  "state" : "active",
+  "title" : "Freestyle workout",
+  "updatedAt" : 1797370242
+}

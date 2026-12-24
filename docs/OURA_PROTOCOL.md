@@ -7,7 +7,7 @@
 **Citation keys used below:**
 - **[open_ring]** - LogosIsLife/open_ring `PROTOCOL.md` (GPL-3.0; byte-for-byte verified vs ~953k records, Ring 4). Treat as the authoritative framing/layout source where repos conflict.
 - **[ringverse]** - ringverse/protocol `oura/BLE.md`, `oura/events/EVENTS.md` (no-license; Ring 4 event-tag dictionary + layouts), and `oura/storage.md` (the official iOS app's local SQLite schema, cited only for §3.7's key-extraction recipe).
-- **[open_oura-r3]** - Th0rgal/open_oura `docs/horizon-ring3-protocol-cheatsheet.md` (no-license; Ring 3).
+- **[open_oura-r3]** - Th0rgal/open_oura `docs/horizon-ring3-protocol-cheatsheet.md` (no license when first cited; **MIT since 2026**, see §11 and ATTRIBUTION.md; Ring 3).
 - **[open_oura-r5]** - Th0rgal/open_oura `docs/ring-5-observations.md` (Ring 5).
 - **[open_oura-feat]** - Th0rgal/open_oura `docs/ring-features.md` (feature gating).
 - **[open_oura-spo2]** - Th0rgal/open_oura `docs/spo2-calibration.md` (branch `swim-sessions-and-rdata-spike`; no-license, facts cited only, no code copied). Classes `0x6F`/`0x70` as firmware-computed percentages and documents the `0x8b` ratio-of-ratios path with the app's quadratic coefficients. The coefficients are attributed there to the decompiled Oura app (`com/ouraring/oura/workitem/data/items/d.java`); they are recorded here as CITED FACTS for interoperability, not reproduced implementation - NOOP does not receive `0x8b` and implements none of it.
@@ -16,6 +16,7 @@
 - **[open_oura-act]** - Th0rgal/open_oura `crates/oura-cli/src/activity_model.rs` (no-license; facts cited only). The activity classifier's input assembly reads four SEPARATE event tags — `met`←`0x50`, motion←`0x47`, temp←`0x46`, `hr_bpm`←`0x80` — establishing which tag each signal comes from (notably HR from the `0x80` IBI record, not `0x50`).
 - **[open_oura-viz]** - Th0rgal/open_oura `crates/oura-cli/src/viz.rs` + `motion_server.rs` + `crates/oura-link/src/client.rs` (no-license; facts cited only, no code copied). A live 3-D motion visualiser fed by the ring's real-time accelerometer stream. Cited for the live-ACM request/response shape, an accelerometer counts-per-g figure, and its own statement that the **gyroscope is not on the live BLE channel** (RData-only), so yaw is unobservable.
 - **[open_oura-ctl]** - phoenixdo-eth/open_oura `crates/oura-cli/src/control.rs`, commit `b45b534a` 2026-07-16 (no-license; facts cited only, no code copied). **A FORK, not upstream:** the file has never landed in Th0rgal/open_oura, the commit is AI-co-authored, and its unit tests feed synthetic samples rather than captures — weight its claims below upstream ones. Cited for a second, independently-derived accelerometer counts-per-g figure and for a tilt-angle convention that conflicts with [open_oura-viz].
+- **[open_oura-2026-12]** - Th0rgal/open_oura at `ef5d6c3ac` (2026-12-08, MIT), docs and `crates/oura-protocol`, `crates/oura-link`; read 2026-12-10, §11.
 - **[ring4-ble]** - Defying/oura-ring4-ble `docs/apk-findings.md` + `docs/protocol-notes.md` (no-license; APK static-analysis + Ring-4 BLE captures, facts cited only). Confirms the framing/auth/tag set is generation-invariant (Ring 4 == Ring 3) and pins the full feature-ID table + the feature mode / subscription enums; also confirms the app derives BPM as `round(60000 / ibi_ms)`.
 - **[TechInsights]** / **[System Plus]** - public Gen 3 teardowns identifying the IMU as a **Bosch Sensortec BMI160** (`techinsights.com/ebook/oura-ring-gen-3-smart-ring`, `reverse-costing.com/teardowns/oura-ring-gen3`). Hardware identification only.
 - **[BMI160 datasheet]** - Bosch Sensortec BMI160 datasheet (BST-BMI160-DS000), public vendor documentation. Cited for the part's own `STEP_CNT` register (§2.11.36) — a capability the ring HAS and does NOT expose, not an Oura protocol fact.
@@ -1401,3 +1402,119 @@ because it is the highest-rate tag.
 overflow. Ten occurrences in this capture (15:34:43, 15:36:25, 15:38:44, 15:57:14, and 05:48:17 — the
 final second of the drain), each logged twice. That is direct ring-side evidence of a drop, and a better
 signal for diagnosing a truncated bank or a mid-drain gap than inferring loss from missing rows.
+
+## 10. Cross-check against Gadgetbridge's Ring 4 draft (2026-12-10)
+
+Facts learned from Gadgetbridge PR #6086 ("WIP: Oura Ring 4: Initial implementation", AGPL-3.0, an open
+draft when read on 2026-12-10); no code copied. A separate reader wrote a fact-only description of that
+pull request; this section compares it with what NOOP already decodes. Nothing below is hardware-verified on
+a Ring 4 in this project, and nothing here changes a decoder. It lists what to check once a Ring 4 tester
+captures a night. Tag `[gb-6086]`.
+
+**Agrees with NOOP** (no action): the GATT service and its write and notify characteristics,
+`[op][len][payload]` framing with several frames per notification, the 0x2F secure sub-ops, the auth
+handshake (15-byte nonce plus `0x01`, AES-128-ECB with the 16-byte key, proof under sub-op 0x2D, status
+under 0x2E with 0x00 OK, 0x01 wrong key, 0x02 factory reset, 0x03 set up with another phone), 100 ms ring
+ticks, the 0x1C notify mask, the 0x28 flush, the 0x0C battery reply (percent, then millivolts), the 0x0B
+real-steps feature id, the 0x46 temperature samples as LE /100, 0x5D as six 5-minute HR plus RMSSD slots,
+the 0x50 MET two-slope encoding, and 0x76 as a start and end ring-time pair. NOOP's own corpus agrees with
+the 0x76 reading: `4c876b00 c0667000` spans 319,348 ticks, 8.9 hours, ending before the record's own time.
+
+**Where the draft says more or differs** (candidates for a Ring 4 capture, `[gb-6086]`, unverified):
+
+1. **0x50 byte 0.** The draft reads it as the step count of the record's window, spread evenly over its
+   minutes. NOOP reads it as a state byte and mints no steps from 0x50. Check against a known step count
+   before anything uses it.
+2. **0x53 wear states.** The draft maps byte 0 values 3 to 6 to worn, 1, 2 and 7 to 9 to not worn, 8 to
+   charging. NOOP has no wear decode for 0x53 and infers worn from live heart rate (`OuraWear`). A
+   matching capture would give a ring-side wear signal.
+3. **0x60 on a Ring 4.** The draft reads up to seven bytes, each an absolute interval times 8 ms (padding
+   0x00 and 0xAA), 300 to 2000 ms valid. NOOP's 0x60 decoder is the 14-byte bit-scattered layout validated
+   on Gen 3 (#511). Either the draft simplifies or a Ring 4 writes 0x60 differently. A Ring 4 night must
+   show which before NOOP trusts its own 0x60 beats from that generation.
+4. **0x72.** The draft reads six u16 values covering 30 seconds and uses them as rest movement. The
+   record spacing in NOOP's corpus (`0x6b9b49` to `0x6b9c72`, 297 ticks) fits 30 seconds; the ringverse
+   reading above splits each value into whole and fraction parts. Unresolved.
+5. **Unrequested nonce.** When a nonce reply arrives that NOOP did not ask for, another app is talking to
+   the ring; the draft does not answer it, and a following rejection is then blamed on the other app.
+6. **Clock re-anchor.** The draft keeps a stored boot time unless the new one drifts more than ten minutes
+   or the tick counter restarted (a cursor ahead of the ring's ticks).
+7. **Radio mode.** The draft sends 0x16 with `02` before a history fetch and `00` after it. NOOP sends
+   neither; whether a Ring 4 needs it is open.
+
+**Where NOOP goes further** than the draft: it installs its own key on a reset ring (the draft needs the
+key from an already set-up ring), it reads the ring's own sleep phases (0x4E, 0x5A, 0x4B) and window (0x49)
+where the draft estimates stages on the phone, and it decodes SpO₂, live heart rate and respiration tags
+the draft does not touch.
+
+## 11. Second source round (2026-12-10): open_ring, oura-ring4-ble, open_oura
+
+Two readers went through LogosIsLife/open_ring (GPL-3.0, `fca812190`, 2026-05-11), Defying/oura-ring4-ble
+(no license, `1ab878458`, 2026-06-19) and Th0rgal/open_oura (MIT, `ef5d6c3ac`, 2026-12-08) and wrote down
+what differs from this file. open_ring and oura-ring4-ble give facts only. open_oura is MIT now, so NOOP may
+adapt its code with its notice (ATTRIBUTION.md); its Oura models and trained classifiers are Oura's
+material and stay out. Evidence: C captured by the source on a ring, S stated, I inferred.
+
+**The §10 Ring 4 questions, answered.**
+
+| Question | Answer | Evidence |
+|---|---|---|
+| 0x60 layout on Ring 4 | The 14-byte bit-scattered layout this decoder uses, six IBIs; no source knows the Gadgetbridge "seven bytes times 8 ms" form. open_oura gets correct overnight medians on a Ring 4 (about 41 bpm) but 7 to 13 % of night beats above 100 bpm on Ring 4 and Gen 3 alike, and prefers 0x80 for clean beats. oura-ring4-ble lists the six IBIs in reverse order; RMSSD within a record does not depend on the order, a record boundary does. | C (open_ring checked against the app's own store) |
+| 0x50 byte 0 | A state or activity-class byte, then MET bytes. Steps never come from 0x50; they come from a model over 0x7E/0x7F. The Gadgetbridge step reading is not supported. | S, two sources |
+| 0x53 wear_event | Same shape as 0x45: state byte, optional ASCII. States: 1 not on a finger, 2 finger detection, 3 to 6 on a finger (active, rest, with or without HR), 7 out of power, 8 charging, 9 hibernate; 20 to 22 and 30 factory states. One capture: `02` plus "OK". | S, one C |
+| 0x72 | Six fixed-point values as in the ringverse reading of §6.12 (open_oura: three whole-plus-fraction/255, three 12-bit/4095 with a whole nibble; accelerometer MAD statistics in sleep). NOOP's corpus has every second byte zero, where a plain-u16 reading and this one differ by scale only. Unvalidated. | I |
+| 0x76 | Two u32 ring times, start and end of the night. The ring writes it after sleep analysis, which the host triggers with `28 01 <force>` (reply `29 01 00`). | S |
+| 0x16 | `16 01 02` is the official app's first command after auth: the ring then asks for about a 15 ms connection interval instead of about 30 ms, for this connection only, so drains finish faster. `16 01 00` restores normal, `16 01 01` is fast HR. Nothing needs it for correctness; no source sends `00` after a fetch. NOOP does not send it (candidate for a faster drain). | C on Ring 5 (ack), purpose S |
+| Clock re-anchor | No source has a drift rule. One anchor from the ring's own 0x42 time-sync record, checked against the phone clock within plus or minus 48 h, dropped when 0x41 arrives with a lower ring time. open_oura additionally keeps a (newest drained ring time, phone time) pair as a fallback anchor. | S, C |
+| Unrequested nonce | No source handles it. | |
+
+**New or corrected, for NOOP's decoder and docs.**
+
+- **Generation from the hardware id (adopted into code).** The product-info hardware id's prefix names
+  the family, its `_NN` is a board revision: BLB_ Gen 3, KTH_/ORE_/JAD_ Gen 4, COR_ Ring 5; GPS_, PRC_,
+  NMC_, SMB_ older, BEM_/BEN_/AST_/FLR_/AMR_ prototypes. A Ring 4 reports `ORE_06` (C), which the earlier
+  "`_NN` is the generation" reading left without a generation. `OuraRingGen.from(hardwareId:)` and its
+  Kotlin twin now read the prefix. [open_oura-2026-12]
+- **Product code** (`18 03 28 00 09`): nine bytes, design at 0, size at 4, colour at 8 (Gen 4 design 1 Ring 4,
+  2 Ceramic; Horizon 6). [open_oura-2026-12] S
+- **Zero-count fetch stalls.** `10 09 <cursor> 00 ff ff ff ff` (max 0) is not an ack on Horizon fw 3.4.3
+  and Ring 5: the ring treats it as another fetch and held the next 255 events for about two minutes (C).
+  This corrects §5.1's "0x00 = ack-only". NOOP never sends it (`OuraDriver` always asks for 255).
+- **Replayed tail.** Horizon answers a cursor past its newest record with its last few records again
+  (about seven); a drain stops after a few small passes once bytes-left is 0. (C)
+- **Extended history (Ring 5).** `2f 0c 41 <buffer> <start ms u64 LE> <max u16 LE>`, buffer 0 normal,
+  1 raw; summary `2f 0a 42 <events u16> <progress u8> <bytes left u32> <buffer u8> <result u8>`, result
+  0xFF = rejected; data in ext 0x43 bundles (control, tag, length, varint time, legacy body; first varint
+  absolute ms, then deltas). A ring without it answers `2f 02 00 <ext>`; fall back to 0x10. Not built in
+  NOOP. (C on Ring 5)
+- **0x1F pushes** once `1c 01 bf` is on: event id, two status bytes, data. Id 1 low battery (percent,
+  state 1 low, 2 critical, 4 hibernate, 5 reset; hours left times 0.5), id 2 charging complete, id 8 sync
+  requested. Extends §4's 0x1F. (S, partly C)
+- **0x41 ring_start body**: u32 LE reason, one byte, then firmware, bootloader and API version triplets.
+  Corrects §6.15's "40-bit device id". After a hardware factory reset the first reason is 4 and the
+  ring-time counter restarts near 0; after `1a 00` it keeps running. (C, one sample)
+- **0x5C user_information** `28 4B 02 B0` is the factory default: age 40, weight 75 kg, sex 2 (unset),
+  height 176 cm. (I)
+- **0x61 sub 0x24** is a battery record (percent, u16 LE millivolts, reason): §9.1's "0x61 is not battery"
+  holds for the tag, not for this subtype. Further subtypes: 0x14 fuel gauge, 0x09 sleep statistics,
+  0x1A event-sync statistics (connection interval, bytes, duration, MTU), 0x29 accelerometer config. (C for
+  0x24, others S)
+- **0x0D battery**: body percent, charge progress, charging-recommended flag, status, u16 LE millivolts;
+  `0xFFFF` = no reading. (S)
+- **0x18 per-category subscribe** in the official app's connect sequence: `18 03 <category> <u16 LE>` for
+  (0x14, 0x1000), (0x18, 0x1000), (0x28, 0x0900), (0x34, 0x0400), (0x04, 0x1000), (0x08, 0x1000), each
+  answered `19`. The same wire shape as product info; a four-byte variant makes the ring drop the link
+  about 60 s later. Possibly why a client misses record categories. (S, byte-compared with the app)
+- **Feature status values** (`2f 02 20 <id>` reply): 0 off, 1 on, 2 searching, 3 no reliable PPG, 4 cold
+  fingers, 5 too much movement, 6 identifying signal. Ring mode `31 04 <u32>`: 2 = deep sleep. Set-key
+  reply `25 01 05` ("production tests missing") counts as done like `00`. Feature mode writes for 0x0B,
+  0x03, 0x0D, 0x0C were accepted on a consumer Ring 5, against §7.1's "server-gated". (S, C on Ring 5)
+- **0x81** non-marker bytes are plain signed 8-bit deltas (open_ring and open_oura), not 7-bit as §6.14
+  says. **0x6E** shift bits differ between sources. **0x80** open_ring lets quality A be 0 or 1 where
+  NOOP takes only 1. Unresolved; no NOOP change.
+- **Advertising**: company id 0x02B2; Ring 4 manufacturer data `04 60 1b 01` paired, `04 62 1b 01` ready
+  to pair; Ring 5 name "Oura Ring 5"; a bonded ring often advertises no name and some stacks drop the
+  service UUID, so match on the company id. (C)
+
+**Not taken.** Score, baseline, readiness, temperature and sleep-stage methods in open_oura rest on Oura's
+decrypted models and on a bundled classifier trained from Oura's stager; NOOP keeps its own scoring.

@@ -92,8 +92,12 @@ final class DataRangeTests: XCTestCase {
         XCTAssertEqual(DataRange.pagesBehind(from: pagesFrame(cmdOff: 6, w: 500, u: 200, t: 1024), cmdOff: 6), 300)
     }
 
-    func testPagesBehind_wraparound() {     // W < U ⇒ W + (T − U); synthetic — no real capture has crossed the wrap yet
+    func testPagesBehind_wraparound() {     // W < U ⇒ W + (T − U)
         XCTAssertEqual(DataRange.pagesBehind(from: pagesFrame(cmdOff: 6, w: 100, u: 800, t: 1000), cmdOff: 6), 300)
+    }
+
+    func testPagesBehind_whoop5CmdOff10() { // offsets shift with cmdOff; same math
+        XCTAssertEqual(DataRange.pagesBehind(from: pagesFrame(cmdOff: 10, w: 500, u: 200, t: 1024), cmdOff: 10), 300)
     }
 
     func testPagesBehind_tooShortIsNil() {

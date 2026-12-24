@@ -24,6 +24,7 @@ struct MetricDescriptor: Identifiable, Hashable {
         case "xiaomi-band":  return "Mi Band"
         case "nutrition-csv": return String(localized: "Nutrition")
         case "noop-mood":    return String(localized: "Mood")
+        case "noop-weight":  return String(localized: "Logged in NOOP")
         default:             return "Whoop"   // "my-whoop" + on-device computed sources
         }
     }
@@ -43,7 +44,7 @@ struct MetricDescriptor: Identifiable, Hashable {
     private var isSkinTemp: Bool { key == "skin_temp" }
 
     func format(_ v: Double) -> String {
-        let n = decimals == 0 ? String(Int(v.rounded())) : String(format: "%.\(decimals)f", v)
+        let n = decimals == 0 ? String(Int(v.rounded())) : UnitFormatter.localizedMark(String(format: "%.\(decimals)f", v))
         return unit.isEmpty ? n : "\(n) \(unit)"
     }
 
@@ -115,6 +116,19 @@ struct MetricDescriptor: Identifiable, Hashable {
 /// Canonical catalog — mirrors the WHOOP "Trend View" plus Apple Health body metrics.
 /// Keys match exactly what the importers write into metricSeries.
 enum MetricCatalog {
+    /// One entry per measurement: descriptors that share a `key` (the same quantity read from different
+    /// sources) collapse into one group, in catalog order, so Explore shows the measurement once with
+    /// its sources as chips instead of repeating the row.
+    static func groupedByMeasurement(_ metrics: [MetricDescriptor]) -> [[MetricDescriptor]] {
+        var order: [String] = []
+        var groups: [String: [MetricDescriptor]] = [:]
+        for metric in metrics {
+            if groups[metric.key] == nil { order.append(metric.key) }
+            groups[metric.key, default: []].append(metric)
+        }
+        return order.compactMap { groups[$0] }
+    }
+
     static let categories = ["Heart", "Charge", "Rest", "Effort", "Health", "Nutrition", "Mind"]
 
     static let all: [MetricDescriptor] = [
@@ -133,7 +147,7 @@ enum MetricCatalog {
           String(localized: "How recovered you are, led by HRV versus your personal baseline.")),
         d("hrv", String(localized: "Heart Rate Variability"), "Charge", "ms", "my-whoop", "waveform.path.ecg", 0, true),
         d("rhr", String(localized: "Resting Heart Rate"), "Charge", "bpm", "my-whoop", "heart", 0, false),
-        d("resp_rate", String(localized: "Respiratory Rate"), "Charge", "rpm", "my-whoop", "lungs", 1, nil),
+        d("resp_rate", String(localized: "Respiratory Rate"), "Charge", "/min", "my-whoop", "lungs", 1, nil),
         d("spo2", String(localized: "Blood Oxygen"), "Charge", "%", "my-whoop", "drop", 0, true),
         d("skin_temp", String(localized: "Skin Temperature"), "Charge", "°C", "my-whoop", "thermometer", 1, nil),
 
@@ -174,9 +188,22 @@ enum MetricCatalog {
         d("hr_zones_all_min", String(localized: "HR Zones (All)"), "Effort", "min", "my-whoop", "heart.text.square", 0, nil),
         d("strength_min", String(localized: "Strength Activity Time"), "Effort", "min", "my-whoop", "dumbbell", 0, nil),
         d("active_kcal", String(localized: "Active Energy"), "Effort", "kcal", "apple-health", "flame.fill", 0, nil),
+        // Apple's BASAL energy. Both Apple paths (the iOS live sync and the macOS file import) have
+        // always written this key into `metricSeries`, but it had no catalog entry — so the resting
+        // half of the day's burn was stored and completely unfindable, in Explore, Compare, the
+        // correlation scan and the coach's data catalog alike. Declared beside `active_kcal` because
+        // the two are halves of one quantity: their SUM is the day's total expenditure.
+        d("basal_kcal", String(localized: "Basal Energy"), "Effort", "kcal", "apple-health", "flame", 0, nil),
 
         // ── Health / Body
         d("weight", String(localized: "Weight"), "Health", "kg", "apple-health", "scalemass", 1, nil),
+        // Weigh-ins the user logged in NOOP itself (v42 `bodyWeightEntry`, projected latest-of-day).
+        // Declared AFTER apple-health on purpose, exactly like the WHOOP `steps` entry above: the bare-key
+        // `first { key == "weight" }` resolvers keep their prior apple-health default, so this entry's
+        // position never changes where any of them tap through. It exists so a NOOP weigh-in is
+        // discoverable in Explore / Compare / the correlation scan and in the Coach's data catalog —
+        // the Today tile and goal tracking read the merged `Repository.weightSeries()` instead.
+        d("weight", String(localized: "Weight"), "Health", "kg", "noop-weight", "scalemass", 1, nil),
         d("body_fat", String(localized: "Body Fat"), "Health", "%", "apple-health", "percent", 1, false),
         d("lean_mass", String(localized: "Lean Body Mass"), "Health", "kg", "apple-health", "figure.arms.open", 1, true),
         d("bmi", "BMI", "Health", "", "apple-health", "figure", 1, nil),
@@ -210,10 +237,25 @@ enum MetricCatalog {
         d("stress", String(localized: "Stress"), "Health", "/100", "xiaomi-band", "gauge.with.dots.needle.50percent", 0, false),
     ]
 
-    static func inCategory(_ c: String) -> [MetricDescriptor] { all.filter { $0.category == c } }
+    /// Measures the browsing lists leave out: NOOP's own VO₂max estimate is computed for the Lab only, and every
+    /// headline reads the measured value (`MeasuredVO2`). The descriptor stays, so the Lab and a direct route
+    /// still find it.
+    static let labOnlyKeys: Set<String> = [MeasuredVO2.estimateKey, "fitness_age", "body_age"]
+
+    static func inCategory(_ c: String) -> [MetricDescriptor] {
+        all.filter { $0.category == c && !labOnlyKeys.contains($0.key) }
+    }
 
     /// Explicit fused view for the rolling-average tile, not a replacement for source-specific entries.
     static let combinedStepsSource = "noop-combined-steps"
+
+    /// The source a tile's tap opens. A steps tile shows the one step resolver's figure (strap count,
+    /// phone count or motion estimate, as the wearer chose), so its detail opens that same fused series:
+    /// opening one stored source showed "Import your history first" under a tile with a number on it
+    /// (DX23876/noop#131). Every other measure keeps the source it was asked for.
+    static func detailSource(key: String, source: String) -> String {
+        key == "steps" ? combinedStepsSource : source
+    }
 
     static func metric(key: String, source: String) -> MetricDescriptor? {
         if key == "steps", source == combinedStepsSource {
@@ -230,18 +272,6 @@ enum MetricCatalog {
         if hasMeasuredSteps { return metric(key: "steps", source: "my-whoop") }
         if hasImportedSteps { return metric(key: "steps", source: "apple-health") }
         return metric(key: "steps_est", source: "my-whoop")
-    }
-
-    /// #616: the calorie twin of `todayStepsMetric` — route the tapped detail to the source that MATCHES
-    /// the value the tile shows (imported-first, like Android). The imported Apple-Health detail
-    /// (`active_kcal` / apple-health) when the day has an imported value, else NOOP's on-device HR-estimate
-    /// detail (`energy_kcal` / my-whoop, which `exploreSeries` fuses from `activeKcalEst`). Without this the
-    /// Calories card always opened the imported-only detail, so an on-device (WHOOP 5.0) user with no import
-    /// saw an empty/disagreeing chart. Defaults to the on-device detail when no import is present.
-    static func todayCaloriesMetric(hasImportedKcal: Bool, hasOnDeviceKcal: Bool = false) -> MetricDescriptor? {
-        if hasImportedKcal { return metric(key: "active_kcal", source: "apple-health") }
-        if hasOnDeviceKcal { return metric(key: "energy_kcal", source: "my-whoop") }
-        return metric(key: "energy_kcal", source: "my-whoop")
     }
 
     /// Localized display name for a catalog category, mapped AT THE RENDER SITE only. The

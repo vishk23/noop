@@ -1,7 +1,9 @@
 package com.noop.ui
 
+import com.noop.core.StudioText
 import com.noop.R
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -183,7 +185,7 @@ fun HydrationScreen(viewModel: AppViewModel) {
     // opted-out user still gets the plain surface. Mirrors the liquid Today scaffold.
     LazyScreenScaffold(
         title = uiString(R.string.l10n_hydration_screen_hydration_bdfb040f),
-        subtitle = "Your fluid intake today, on this phone only.",
+        subtitle = uiString(R.string.hydration_subtitle),
         topBackground = screenBackdropSlot(showDayCycleBackground, skyBehindCards),
         // Sky-behind-cards fills the viewport so the transparent cards reveal the sky the whole way
         // down (Today / Trends / Sleep / metric-detail parity - same two prefs, same two behaviours).
@@ -260,7 +262,8 @@ fun HydrationScreen(viewModel: AppViewModel) {
                     Text(
                         uiString(R.string.l10n_hydration_screen_kotlin_math_min_100_fraction_100_72f2dfde, kotlin.math.min(100, (fraction * 100).toInt())),
                         style = NoopType.footnote,
-                        color = Color.White.copy(alpha = 0.6f),
+                        // On the card, not over the vessel: white vanished on the light hero fill.
+                        color = Palette.textSecondary,
                     )
                 }
             }
@@ -282,10 +285,10 @@ fun HydrationScreen(viewModel: AppViewModel) {
                     icon = Icons.Filled.LocalDrink,
                     accent = accent,
                     modifier = Modifier.weight(1f),
-                ) { log(HydrationGoal.CUP_ML) }
+                ) { log(HydrationGoal.localCupMl()) }
                 LiquidLogTile(
                     label = uiString(R.string.l10n_hydration_screen_bottle_3b8ac6c7),
-                    icon = Icons.Filled.LocalDrink,
+                    icon = ImageVector.vectorResource(R.drawable.ic_water_bottle),
                     accent = accent,
                     modifier = Modifier.weight(1f),
                 ) { log(HydrationGoal.BOTTLE_ML) }
@@ -304,7 +307,7 @@ fun HydrationScreen(viewModel: AppViewModel) {
         }
         item {
             Text(
-                uiString(R.string.l10n_hydration_screen_sip_hydrationgoal_sip_ml_ml_cup_287647f5, HydrationGoal.SIP_ML, HydrationGoal.CUP_ML, HydrationGoal.BOTTLE_ML),
+                uiString(R.string.l10n_hydration_screen_sip_hydrationgoal_sip_ml_ml_cup_287647f5, HydrationGoal.SIP_ML, HydrationGoal.localCupMl(), HydrationGoal.BOTTLE_ML),
                 style = NoopType.footnote,
                 color = Palette.textTertiary,
             )
@@ -315,7 +318,7 @@ fun HydrationScreen(viewModel: AppViewModel) {
         item {
             NoopCard(padding = 18.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Overline("Last 7 days")
+                    Overline(uiString(R.string.hydration_last_7_days))
                     HydrationHistoryBars(history = history, goalMl = goalMl, accent = accent)
                 }
             }
@@ -326,7 +329,7 @@ fun HydrationScreen(viewModel: AppViewModel) {
         item {
             NoopCard(padding = 18.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Overline("Today")
+                    Overline(uiString(R.string.hydration_today))
                     if (totalMl <= 0.0) {
                         Text(
                             uiString(R.string.l10n_hydration_screen_no_drinks_logged_yet_tap_sip_cc0d2f72),
@@ -446,7 +449,7 @@ private fun LiquidLogTile(
             .clickable(
                 interactionSource = interaction,
                 indication = null,
-                onClickLabel = "Log $label",
+                onClickLabel = StudioText.t("Log %@", label),
                 onClick = onLog,
             )
             .padding(vertical = 14.dp),
@@ -542,10 +545,10 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawRoundRectBar(
     )
 }
 
-/** The single-letter weekday for a yyyy-MM-dd key (M T W T F S S), or "·" when unparseable. */
+/** The single-letter weekday for a yyyy-MM-dd key in the app's language, or "·" when unparseable. */
 private fun weekdayInitial(dayKey: String): String =
     runCatching {
-        LocalDate.parse(dayKey).format(DateTimeFormatter.ofPattern("EEE", Locale.US)).take(1)
+        LocalDate.parse(dayKey).dayOfWeek.getDisplayName(java.time.format.TextStyle.NARROW, Locale.getDefault())
     }.getOrDefault("·")
 
 /**
@@ -590,7 +593,7 @@ private fun CustomAmountDialog(
                         unfocusedTextColor = Palette.textPrimary,
                         cursorColor = accent,
                         focusedBorderColor = accent,
-                        unfocusedBorderColor = Palette.hairline,
+                        unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent,
                         focusedLabelColor = accent,
                         unfocusedLabelColor = Palette.textSecondary,
                         focusedContainerColor = Palette.surfaceInset,

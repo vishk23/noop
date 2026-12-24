@@ -3,11 +3,10 @@ import XCTest
 
 /// Device-family-aware skin-temp raw→°C conversion (#938).
 ///
-/// The historical `skin_temp_raw` register is on DIFFERENT scales per family: a CENTIDEGREE value on the
-/// 5/MG v18 (@73) but a RAW ADC on the WHOOP 4.0 v24 (@72). A single family-blind `raw/100` sent every
-/// 4.0 night ~8 °C low, below the 28 °C worn gate, so skin temp + the illness signal vanished (issue
-/// #938, reporter dpguglielmi's 4.0 capture: worn steady raw ~826, no-contact floor ~510). These tests
-/// pin the two scales so a regression that unifies them fails loudly.
+/// The historical `skin_temp_raw` register is on DIFFERENT scales per family: CENTIDEGREES on the 5/MG v18
+/// (@73) and DECIDEGREES on the WHOOP 4.0 v24 (@76). The 4.0 path used to read @72, which is not a
+/// temperature, through a per-device anchor; these tests pin the decidegree scale and the band that keeps
+/// any @72 count banked before the change out of the computation.
 final class SkinTempConversionTests: XCTestCase {
 
     // MARK: - WHOOP 5/MG (unchanged: raw/100 centidegrees)
@@ -20,92 +19,89 @@ final class SkinTempConversionTests: XCTestCase {
         XCTAssertEqual(skinTempCelsius(raw: 3400, family: .whoop5), 34.0, accuracy: 1e-9)
     }
 
-    // MARK: - WHOOP 4.0 v24 (raw ADC map)
+    // MARK: - WHOOP 4.0 v24 (@76, decidegrees)
 
-    /// The reporter's steady WORN 4.0 baseline (raw ~826, worn steady ~830–865) must land in the plausible
-    /// worn skin-temp band (28–42 °C) — the whole point of the fix. Under the OLD /100 scale these read
-    /// ~8.3 °C and every 4.0 night was dropped.
-    func testWhoop4WornBaselineLandsInPlausibleBand() {
-        for raw in [826, 830, 845, 859, 865] {
+    /// raw/10, independent of any anchor.
+    func testWhoop4IsDecidegrees() {
+        XCTAssertEqual(skinTempCelsius(raw: 297, family: .whoop4), 29.7, accuracy: 1e-9)
+        XCTAssertEqual(skinTempCelsius(raw: 335, family: .whoop4), 33.5, accuracy: 1e-9)
+        XCTAssertEqual(skinTempCelsius(raw: 230, family: .whoop4), 23.0, accuracy: 1e-9)
+    }
+
+    /// Worn overnight values (one wearer: 33.5–34.3 °C) clear the 28–42 °C worn gate; an off-wrist room
+    /// value (~23 °C) does not.
+    func testWhoop4WornValuesClearTheWornGateAndRoomDoesNot() {
+        for raw in [325, 335, 338, 343, 344] {
             let c = skinTempCelsius(raw: raw, family: .whoop4)
-            XCTAssertGreaterThanOrEqual(c, 28.0, "worn 4.0 raw \(raw) → \(c) °C must clear the 28 °C worn gate")
-            XCTAssertLessThanOrEqual(c, 42.0, "worn 4.0 raw \(raw) → \(c) °C must stay under the 42 °C worn ceiling")
+            XCTAssertGreaterThanOrEqual(c, 28.0, "worn 4.0 raw \(raw) → \(c) °C")
+            XCTAssertLessThanOrEqual(c, 42.0, "worn 4.0 raw \(raw) → \(c) °C")
         }
-        // The anchor itself is the pinned worn skin temperature.
-        XCTAssertEqual(skinTempCelsius(raw: 826, family: .whoop4), 33.0, accuracy: 1e-9)
+        XCTAssertLessThan(skinTempCelsius(raw: 230, family: .whoop4), 28.0)
     }
 
-    /// The no-contact floor (raw ~510–520, seen at doff) is NOT a worn value; it must read BELOW the 28 °C
-    /// worn gate so it is excluded from the nightly mean rather than poisoning it.
-    func testWhoop4NoContactFloorIsBelowWornGate() {
-        for raw in [506, 514, 520] {
-            XCTAssertLessThan(skinTempCelsius(raw: raw, family: .whoop4), 28.0,
-                              "4.0 no-contact floor raw \(raw) must fall below the worn gate")
-        }
+    /// `anchorRaw` no longer moves a 4.0 reading (it never moved a 5/MG one).
+    func testWhoop4IgnoresAnchor() {
+        XCTAssertEqual(skinTempCelsius(raw: 335, family: .whoop4, anchorRaw: 826.0), 33.5, accuracy: 1e-9)
+        XCTAssertEqual(skinTempCelsius(raw: 335, family: .whoop4, anchorRaw: 1290.0), 33.5, accuracy: 1e-9)
+        XCTAssertEqual(skinTempCelsius(raw: 335, family: .whoop4),
+                       skinTempCelsius(raw: 335, family: .whoop4, anchorRaw: Whoop4SkinTemp.anchorRaw), accuracy: 1e-12)
+        XCTAssertEqual(skinTempCelsius(raw: Int(Whoop4SkinTemp.anchorRaw), family: .whoop4),
+                       Whoop4SkinTemp.anchorCelsius, accuracy: 1e-9)
     }
 
-    /// The 4.0 scale is DIFFERENT from the 5/MG scale for the same register value — a regression that reuses
-    /// /100 for a 4.0 would collapse these to equal and fail here.
+    /// The two scales differ for the same register value.
     func testWhoop4AndWhoop5DifferForTheSameRaw() {
-        XCTAssertNotEqual(skinTempCelsius(raw: 826, family: .whoop4),
-                          skinTempCelsius(raw: 826, family: .whoop5), accuracy: 1e-6)
+        XCTAssertNotEqual(skinTempCelsius(raw: 335, family: .whoop4),
+                          skinTempCelsius(raw: 335, family: .whoop5), accuracy: 1e-6)
     }
 
-    /// The synthetic HistoricalV24Tests fixture banks skin_temp_raw = 900; under the family-aware map it is a
-    /// plausible worn reading (was an impossible 9 °C under the old /100).
-    func testWhoop4SyntheticFixtureRawIsPlausible() {
-        let c = skinTempCelsius(raw: 900, family: .whoop4)
-        XCTAssertGreaterThan(c, 28.0)
-        XCTAssertLessThan(c, 42.0)
+    // MARK: - plausible band (keeps old @72 counts out)
+
+    /// The band is 20.0–45.0 °C in decidegrees.
+    func testWhoop4BandBounds() {
+        XCTAssertEqual(Whoop4SkinTemp.wornMinRaw, 200)
+        XCTAssertEqual(Whoop4SkinTemp.wornMaxRaw, 450)
     }
 
-    // MARK: - per-device worn anchor (#938 second capture)
-    // The @72 ADC's register offset is per-device: a second real 4.0 strap shares the floor (~509) +
-    // saturation (2047) but a worn band ~1100–1600 (nightly mean raw ~1290). The anchor is learned from the
-    // device's OWN worn median so the worn band lands in range; the offset cancels in skinTempDevC.
+    /// Every @72 count a store may hold from before the change — the no-contact floor (~506–520), the two
+    /// reported worn bands (~760–865 and ~1100–1600) and the 2047 saturation — lies above the band, so it can
+    /// neither enter a nightly mean nor the median.
+    func testOldFrame72CountsAreOutsideTheBand() {
+        for raw in [506, 509, 520, 760, 826, 865, 900, 1100, 1290, 1600, 2040, 2047] {
+            XCTAssertGreaterThan(raw, Whoop4SkinTemp.wornMaxRaw, "old @72 count \(raw) must fall outside the band")
+        }
+        let old = Array(repeating: 826, count: 200) + Array(repeating: 1290, count: 200)
+        XCTAssertNil(Whoop4SkinTemp.deviceAnchorRaw(old))
+    }
 
-    /// Odd count: the anchor is the middle in-band raw.
+    // MARK: - deviceAnchorRaw (now a diagnostic: the device's worn median ×10)
+
+    /// Odd count: the middle in-band raw.
     func testDeviceAnchorRawIsMedianOfInBandRaws() throws {
-        let raws = Array(1250...1350) // 101 in-band values, median is the middle one (1300)
+        let raws = Array(290...390) // 101 in-band values, median 340
         XCTAssertEqual(raws.count, 101)
-        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(raws)), 1300.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(raws)), 340.0, accuracy: 1e-9)
     }
 
-    /// The no-contact floor (509) and 11-bit saturation (2047) are filtered out of the anchor median entirely.
-    func testDeviceAnchorRawExcludesFloorAndSaturation() throws {
-        let worn = Array(repeating: 1290, count: 100)                       // 100 real worn raws
-        let contaminated = worn + Array(repeating: 509, count: 40) + Array(repeating: 2047, count: 40)
-        // Only the 100 in-band 1290s survive the band filter → median 1290 (floor/ceiling never enter the sort).
-        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(contaminated)), 1290.0, accuracy: 1e-9)
+    /// Out-of-band raws (old @72 counts, implausible lows) never enter the median.
+    func testDeviceAnchorRawExcludesOutOfBand() throws {
+        let worn = Array(repeating: 338, count: 100)
+        let contaminated = worn + Array(repeating: 150, count: 40) + Array(repeating: 826, count: 40)
+            + Array(repeating: 2047, count: 40)
+        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(contaminated)), 338.0, accuracy: 1e-9)
     }
 
-    /// Fewer than `minAnchorSamples` in-band raws → nil, so the caller falls back to the global anchor.
+    /// Fewer than `minAnchorSamples` in-band raws → nil.
     func testDeviceAnchorRawNilBelowMinSamples() throws {
         XCTAssertEqual(Whoop4SkinTemp.minAnchorSamples, 100)
-        XCTAssertNil(Whoop4SkinTemp.deviceAnchorRaw(Array(repeating: 1290, count: 99)))           // 99 < 100
-        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(Array(repeating: 1290, count: 100))),
-                       1290.0, accuracy: 1e-9)                                                     // exactly 100
+        XCTAssertNil(Whoop4SkinTemp.deviceAnchorRaw(Array(repeating: 338, count: 99)))
+        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(Array(repeating: 338, count: 100))),
+                       338.0, accuracy: 1e-9)
     }
 
-    /// Even count: the anchor averages the two middle in-band raws.
+    /// Even count: the two middle in-band raws are averaged.
     func testDeviceAnchorRawEvenCountAveragesMiddleTwo() throws {
-        let raws = Array(1201...1300) // 100 values, middle two are 1250 and 1251
-        XCTAssertEqual(raws.count, 100)
-        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(raws)), 1250.5, accuracy: 1e-9)
-    }
-
-    /// The learned per-device anchor raw maps to 33.0 °C, and +20 raw above it is +1.0 °C (slope 0.05); the
-    /// anchor is ignored on `.whoop5`.
-    func testWhoop4PerDeviceAnchorMapsToAnchorCelsius() {
-        XCTAssertEqual(skinTempCelsius(raw: 1290, family: .whoop4, anchorRaw: 1290.0), 33.0, accuracy: 1e-9)
-        XCTAssertEqual(skinTempCelsius(raw: 1310, family: .whoop4, anchorRaw: 1290.0), 34.0, accuracy: 1e-9)
-        XCTAssertEqual(skinTempCelsius(raw: 3400, family: .whoop5, anchorRaw: 1290.0), 34.0, accuracy: 1e-9)
-    }
-
-    /// Omitting `anchorRaw` uses the global `anchorRaw` (826) → byte-identical to the pre-per-device behaviour.
-    func testWhoop4DefaultAnchorIsGlobal826() {
-        XCTAssertEqual(skinTempCelsius(raw: 859, family: .whoop4, anchorRaw: Whoop4SkinTemp.anchorRaw),
-                       skinTempCelsius(raw: 859, family: .whoop4), accuracy: 1e-12)
-        XCTAssertEqual(skinTempCelsius(raw: 826, family: .whoop4), 33.0, accuracy: 1e-9)
+        let raws = Array(301...400) // 100 values, middle two are 350 and 351
+        XCTAssertEqual(try XCTUnwrap(Whoop4SkinTemp.deviceAnchorRaw(raws)), 350.5, accuracy: 1e-9)
     }
 }

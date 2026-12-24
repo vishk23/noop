@@ -21,6 +21,9 @@ struct BodyClockDialCard: View {
     /// The night's own bed/wake clock hours (0..<24, fractional), from the scored session.
     let actualBedHour: Double
     let actualWakeHour: Double
+    /// The Forge Sleep tab's form (owner, 2026-11-28): no card of its own inside the page's card, and the verdict
+    /// at headline size rather than as a second page title.
+    var bare = false
 
     // One hue for both arcs, told apart by dash and weight rather than by a second colour. Two blues
     // competed with the background image; a single legible one plus a dashed, lighter reference does not.
@@ -31,6 +34,10 @@ struct BodyClockDialCard: View {
         let d = (actualWakeHour - actualBedHour).truncatingRemainder(dividingBy: 24)
         return d <= 0 ? d + 24 : d
     }
+
+    /// Whether the card draws at all, so a host that frames it can leave the frame out too: an empty `.forgeCard`
+    /// stood in the Sleep tab where a night of no length or a full day gave no ideal window.
+    var drawsDial: Bool { ideal != nil }
 
     private var ideal: (bedHour: Double, wakeHour: Double)? {
         CircadianEngine.idealSleepWindow(tempMinHour: estimate.tempMinHour, durationHours: durationHours)
@@ -47,7 +54,12 @@ struct BodyClockDialCard: View {
         // circle with no ideal arc beside it would state something false about the night, so the card
         // stands down instead. Twin of the Kotlin guard.
         if ideal != nil {
-            NoopCard(tint: hue) {
+            if bare { content.accessibilityElement(children: .contain) }
+            else { NoopCard(tint: hue) { content }.accessibilityElement(children: .contain) }
+        }
+    }
+
+    private var content: some View {
                 VStack(alignment: .leading, spacing: NoopMetrics.gap) {
                     header
                     dial
@@ -58,7 +70,7 @@ struct BodyClockDialCard: View {
                         .accessibilityLabel(Text("Body clock dial"))
                     legend
                     Text(alignmentText)
-                        .font(StrandFont.title2)
+                        .font(bare ? StrandFont.headline : StrandFont.title2)
                         .foregroundStyle(StrandPalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let chronotype = CircadianEngine.chronotype(estimate) {
@@ -67,9 +79,6 @@ struct BodyClockDialCard: View {
                             .foregroundStyle(StrandPalette.textTertiary)
                     }
                 }
-            }
-            .accessibilityElement(children: .contain)
-        }
     }
 
     private var header: some View {
@@ -114,13 +123,6 @@ struct BodyClockDialCard: View {
 
         /// Tick lengths, the numeral band, and the two arc widths. Shared with the Kotlin twin verbatim.
         /// The rim the band offsets were tuned against: a 200 pt card, so `side / 2 - 10`.
-        static let tunedRim: CGFloat = 90
-        static let midnightTick: CGFloat = 6
-        static let regularTick: CGFloat = 4
-        static let referenceWidth: CGFloat = 7
-        static let nightWidth: CGFloat = 9
-        static let glyph: CGFloat = 12
-
         /// The band offsets are a FRACTION of the available radius, not fixed subtractions.
         ///
         /// Fixed offsets make the nesting depth constant at 58 pt whatever the canvas is, so a narrow
@@ -133,13 +135,13 @@ struct BodyClockDialCard: View {
         init(size: CGSize) {
             let side: CGFloat = min(size.width, size.height)
             centre = CGPoint(x: size.width / 2, y: size.height / 2)
-            let rim: CGFloat = side / 2 - 10
-            let scale: CGFloat = rim / DialGeometry.tunedRim
+            let rim: CGFloat = side / 2 - NoopMetrics.bodyClockDialRimInset
+            let scale: CGFloat = rim / NoopMetrics.bodyClockDialTunedRim
             outer = rim
-            labelRadius = rim - 15 * scale
-            reference = rim - 31 * scale
-            night = rim - 45 * scale
-            glyphRadius = rim - 58 * scale
+            labelRadius = rim - NoopMetrics.bodyClockDialLabelOffset * scale
+            reference = rim - NoopMetrics.bodyClockDialReferenceOffset * scale
+            night = rim - NoopMetrics.bodyClockDialNightOffset * scale
+            glyphRadius = rim - NoopMetrics.bodyClockDialGlyphOffset * scale
         }
     }
 
@@ -152,7 +154,7 @@ struct BodyClockDialCard: View {
             drawArcs(ctx, g)
             drawOnset(ctx, g)
         }
-        .frame(height: 200)
+        .frame(height: NoopMetrics.bodyClockDialHeight)
     }
 
     /// A full-circle TRACK under the night arc, the same idiom `RecoveryRing` uses: a faint
@@ -179,7 +181,8 @@ struct BodyClockDialCard: View {
         for tick in stride(from: 0.0, to: 24.0, by: 6.0) {
             let isMidnight: Bool = tick == 0
             let a: Double = angle(tick).radians
-            let len: CGFloat = isMidnight ? DialGeometry.midnightTick : DialGeometry.regularTick
+            let len: CGFloat = isMidnight ? NoopMetrics.bodyClockDialMidnightTick
+                                          : NoopMetrics.bodyClockDialRegularTick
             let cosA: CGFloat = cos(a)
             let sinA: CGFloat = sin(a)
             var p = Path()
@@ -204,7 +207,7 @@ struct BodyClockDialCard: View {
             let a: Double = angle(hour).radians
             let x: CGFloat = g.centre.x + cos(a) * g.labelRadius
             let y: CGFloat = g.centre.y + sin(a) * g.labelRadius
-            // A FIXED point size, not `StrandFont.caption`. That is a text STYLE, so it scales with
+            // A fixed diagram token, not `StrandFont.caption`. That is a text STYLE, so it scales with
             // Dynamic Type, and these numerals sit in a fixed-radius canvas with 3.5 pt of clearance to
             // the ticks: at an accessibility text size they would grow straight into them, recreating
             // the collision this change exists to remove. The dial is a diagram, and its geometry does
@@ -215,7 +218,7 @@ struct BodyClockDialCard: View {
             // overload. The iOS leg compiled it happily on its iOS 17 floor, which is why only the macOS
             // leg caught it, and why `swiftc -parse` could not: it never resolves a symbol.
             var numeral = ctx.resolve(
-                Text(String(format: "%02d", Int(hour))).font(.system(size: 10, design: .rounded)))
+                Text(String(format: "%02d", Int(hour))).font(StrandFont.diagramLabel))
             numeral.shading = .color(StrandPalette.textTertiary)
             ctx.draw(numeral, at: CGPoint(x: x, y: y), anchor: .center)
         }
@@ -230,10 +233,11 @@ struct BodyClockDialCard: View {
     private func drawArcs(_ ctx: GraphicsContext, _ g: DialGeometry) {
         if let ideal {
             strokeArc(ctx, g, radius: g.reference, from: ideal.bedHour, to: ideal.wakeHour,
-                      colour: hue.opacity(0.55), width: DialGeometry.referenceWidth, dashed: true)
+                      colour: hue.opacity(0.55), width: NoopMetrics.bodyClockDialReferenceWidth,
+                      dashed: true)
         }
         strokeArc(ctx, g, radius: g.night, from: actualBedHour, to: actualWakeHour,
-                  colour: hue, width: DialGeometry.nightWidth, dashed: false)
+                  colour: hue, width: NoopMetrics.bodyClockDialNightWidth, dashed: false)
     }
 
     private func strokeArc(_ ctx: GraphicsContext, _ g: DialGeometry, radius: CGFloat,
@@ -249,7 +253,7 @@ struct BodyClockDialCard: View {
         // washed out to near-invisible over a custom background on a real device, so the 7 pt stroke is
         // legibility someone bought with hardware. Thinning it to satisfy the rule would have paid for
         // one fix with another's evidence.
-        let dash: [CGFloat] = dashed ? [10, 8] : []
+        let dash: [CGFloat] = dashed ? NoopMetrics.bodyClockDialReferenceDash : []
         ctx.stroke(p, with: .color(colour),
                    style: StrokeStyle(lineWidth: width, lineCap: dashed ? .butt : .round, dash: dash))
     }
@@ -265,7 +269,7 @@ struct BodyClockDialCard: View {
         let onset: Double = angle(actualBedHour).radians
         // INSIDE the night arc, not on it. Centred on the arc itself the bed covered the very onset it
         // exists to mark (#2350); set in one band it still points at the start without hiding it.
-        let glyph: CGFloat = DialGeometry.glyph
+        let glyph: CGFloat = NoopMetrics.bodyClockDialGlyphSize
         let x: CGFloat = g.centre.x + cos(onset) * g.glyphRadius - glyph / 2
         let y: CGFloat = g.centre.y + sin(onset) * g.glyphRadius - glyph / 2
         ctx.draw(bed, in: CGRect(x: x, y: y, width: glyph, height: glyph))

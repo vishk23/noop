@@ -46,7 +46,8 @@ extension WhoopStore {
         to: String,
         replaceMetricKeys: [String] = [],
         additionalMetricPoints: [SourcedMetricPoint] = [],
-        replaceMetricSourceIds: [String] = []
+        replaceMetricSourceIds: [String] = [],
+        preservingDays: Set<String> = []
     ) async throws {
         // #1196: an empty scoring pass must not destructively rewrite the window — with no daily rows to
         // write, the provenance wide-delete below would blank the window's attribution while a degenerate
@@ -70,10 +71,11 @@ extension WhoopStore {
             // Weekly VO₂max provenance is owned by `persistMetricSeriesWithProvenance` below, not this
             // daily scoring window. Preserve it or every normal 21-day re-score erases the prior two
             // Saturdays' method tags while leaving their metricSeries values in place.
-            try db.execute(sql: """
+            try db.execute(literal: """
                 DELETE FROM scoreInputProvenance
-                WHERE deviceId = ? AND day >= ? AND day <= ? AND key != 'vo2max_est'
-                """, arguments: [deviceId, from, to])
+                WHERE deviceId = \(deviceId) AND day >= \(from) AND day <= \(to) AND key != 'vo2max_est'
+                AND day NOT IN \(preservingDays)
+                """)
             for row in provenance {
                 try db.execute(sql: """
                     INSERT INTO scoreInputProvenance (deviceId, day, key, sourceId)
@@ -111,6 +113,33 @@ extension WhoopStore {
                 SELECT sourceId FROM scoreInputProvenance
                 WHERE deviceId = ? AND day = ? AND key = ?
                 """, arguments: [deviceId, day, key])
+        }
+    }
+
+    /// Input source of every stored day of one computed score, keyed by day, in one read: the per-day
+    /// `scoreInputSource` for a whole series. A day without a row is absent, never guessed.
+    public func scoreInputSources(deviceId: String, key: String) async throws -> [String: String] {
+        try syncRead { db in
+            var byDay: [String: String] = [:]
+            for row in try Row.fetchAll(db, sql: """
+                SELECT day, sourceId FROM scoreInputProvenance
+                WHERE deviceId = ? AND key = ?
+                """, arguments: [deviceId, key]) {
+                byDay[row["day"]] = row["sourceId"]
+            }
+            return byDay
+        }
+    }
+
+    /// `scoreInputSources` for the days in [from, to]: one walk along the primary key's days instead of one query a day.
+    public nonisolated func scoreInputSources(deviceId: String, key: String, from: String, to: String) async throws
+        -> [String: String] {
+        try await sharedRead("scoreInputSources", [deviceId, key, from, to]) { db in
+            let rows = try Row.decodeAll(db, sql: """
+                SELECT day, sourceId FROM scoreInputProvenance
+                WHERE deviceId = ? AND day >= ? AND day <= ? AND key = ?
+                """, arguments: [deviceId, from, to, key]) { (day: $0["day"] as String, source: $0["sourceId"] as String) }
+            return Dictionary(rows.map { ($0.day, $0.source) }, uniquingKeysWith: { first, _ in first })
         }
     }
 }

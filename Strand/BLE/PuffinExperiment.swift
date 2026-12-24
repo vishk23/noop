@@ -36,6 +36,20 @@ enum PuffinExperiment {
 
     static var broadcastHrEnabled: Bool { UserDefaults.standard.bool(forKey: broadcastHrKey) }
 
+    /// Opt-in for the strap's own STANDARD heart-rate service switch (`TOGGLE_GENERIC_HR_PROFILE`), which
+    /// is a different setting from sharing and now has a different control (Test Centre).
+    ///
+    /// Its own key rather than riding on `broadcastHrKey`, for the reason this repo gives every persistent
+    /// strap write its own: since 2026-11-15 the sharing switch's OFF direction deliberately leaves the
+    /// service alone, so the service needs a switch that can put it back — and consent to share a heart
+    /// rate is not consent to turn off the channel this app reads its own live heart rate on. Default off.
+    /// Mirrors the Android `PuffinExperiment.KEY_STANDARD_HR_SERVICE`.
+    static let standardHrServiceKey = "noopStandardHrService"
+
+    static var standardHrServiceEnabled: Bool {
+        UserDefaults.standard.bool(forKey: standardHrServiceKey)
+    }
+
     /// Opt-in "ECG raw-data gate" (#891): writes the device-config key `enable_raw_data_w_ecg` — the key
     /// the strap's own 115/116 enumeration listed, and which reads `'0'` on a subscription-free WHOOP MG
     /// whose three TOGGLE_LABRADOR commands all ack SUCCESS and emit nothing.
@@ -54,7 +68,7 @@ enum PuffinExperiment {
     static var ecgRawDataEnabled: Bool { UserDefaults.standard.bool(forKey: ecgRawDataKey) }
 
     /// Opt-in "SpO₂ strap estimate" display (#103, extended to Oura by queue 11a): surfaces a nightly
-    /// candidate SpO₂ mean in the Blood Oxygen tile/card, labelled "strap estimate (unverified)". The
+    /// candidate SpO₂ mean in the Blood Oxygen tile/card, labelled "from the strap". The
     /// transform is device-conditional (`IntelligenceEngine`):
     ///  - **WHOOP 5/MG**: the `spo2_candidate_82` V18Aux byte (70–100 range). An 8-night independent
     ///    validation tracked it at corr +0.99 against the WHOOP app, but two nights on the original #103
@@ -73,7 +87,36 @@ enum PuffinExperiment {
     /// ON. Mirrors the Android `NoopPrefs.KEY_SPO2_CANDIDATE_DISPLAY`.
     static let spo2CandidateDisplayKey = "noopSpo2CandidateDisplay"
 
-    static var spo2CandidateDisplayEnabled: Bool { UserDefaults.standard.bool(forKey: spo2CandidateDisplayKey) }
+    /// Always on in this fork since 2026-11-07 (owner's decision, docs/fork/decisions.md): the Blood Oxygen
+    /// tile shows the strap's own estimate, labelled as an estimate, instead of staying empty. It still
+    /// never becomes `spo2Pct` and never feeds a score or a gate. The key is kept so older installs that
+    /// stored a choice are simply overruled, not migrated.
+    static var spo2CandidateDisplayEnabled: Bool { true }
+
+    /// Lab "Blood oxygen on a WHOOP 4.0 (unconfirmed)": lets the 4.0's `spo2_candidate_86` (#2945) reach the
+    /// Blood Oxygen tile. Default OFF: the byte is read from one community decode with three Apple Watch
+    /// comparisons. Its windows are logged on every offload either way; it is never written to Apple Health
+    /// or Health Connect and never feeds a score. Mirrors the Android `PuffinExperiment.KEY_WHOOP4_SPO2`.
+    static let whoop4Spo2CandidateKey = "noopWhoop4Spo2Candidate"
+
+    /// Lab "Score the watch alongside": the Apple Watch's own days are scored into their own rows after
+    /// every analysis pass, beside the strap's, so the two can be compared (`WatchParallelScoring`).
+    static let watchParallelKey = "noopWatchParallelScoring"
+    static var watchParallelEnabled: Bool { UserDefaults.standard.bool(forKey: watchParallelKey) }
+    /// Lab: a watch day's Effort fills the minutes between the watch's readings from its movement
+    /// (`SparseHeartRateFill`). Off by default until paired strap and watch days confirm it.
+    static let watchEffortFillKey = "noopWatchEffortFill"
+    static var watchEffortFillEnabled: Bool { UserDefaults.standard.bool(forKey: watchEffortFillKey) }
+
+    static var whoop4Spo2CandidateEnabled: Bool { UserDefaults.standard.bool(forKey: whoop4Spo2CandidateKey) }
+
+    /// The caption beside a shown SpO2 candidate, from ONE place: the 5.0 and MG measure it themselves, a
+    /// 4.0's value is unconfirmed. Every candidate caption reads this.
+    static var spo2CandidateCaption: String {
+        WhoopModel.persisted.deviceFamily == .whoop4
+            ? String(localized: "unconfirmed")
+            : String(localized: "from the strap")
+    }
 
     /// Opt-in "Personal daytime-stress baseline" (#463): score TODAY's intraday stress timeline against a
     /// PERSONAL cross-day rolling baseline (Oura-style `.baselineRelative`) instead of the day's own calm
@@ -86,26 +129,25 @@ enum PuffinExperiment {
 
     static var stressPersonalBaselineEnabled: Bool { UserDefaults.standard.bool(forKey: stressPersonalBaselineKey) }
 
-    /// Opt-in "Banister Effort" (#1545): score Effort with Banister's EXPONENTIAL TRIMP instead of the
-    /// default Edwards 5-zone summation.
-    ///
-    /// Edwards is time-in-zone and pays **nothing** below 50% HRR. A reporter's weightlifting session
-    /// scored 1.7 while a walk scored higher — working that number backwards gives a TRIMP of about 1,
-    /// i.e. the model saw essentially no time above the floor for the whole session. An hour held at 45%
-    /// HRR scores 0.00 under Edwards and about 43 under Banister; that is the difference between
-    /// under-rating intermittent work and not seeing it at all.
-    ///
-    /// Default OFF, and it must stay a choice rather than become the default: it re-scores every day in
-    /// the window against a different recipe, so flipping it silently would move a headline metric's
-    /// whole history. Each method maps a theoretical maximum day to exactly 100 via its own log
-    /// denominator (`StrainScorer.logMapDenominator`), so the two are on the same axis and switching does
-    /// not rescale the axis under the user. Mirrors the Android `NoopPrefs.KEY_BANISTER_EFFORT`.
-    static let banisterEffortKey = "noopBanisterEffort"
+    /// Opt-in training-based VO₂max (`ExerciseVO2max`): the ACSM running/walking equations on a session's
+    /// average speed, extrapolated to maximum through %HRR = %VO₂R, shown beside NOOP's weekly estimate on
+    /// Training Load together with its comparison against Apple Watch. Default OFF, and never performance
+    /// evidence, until that comparison passes the rule fixed in `ExerciseVO2max.validate`.
+    static let exerciseVO2maxKey = "noopExerciseVO2max"
 
-    static var banisterEffortEnabled: Bool { UserDefaults.standard.bool(forKey: banisterEffortKey) }
+    static var exerciseVO2maxEnabled: Bool { UserDefaults.standard.bool(forKey: exerciseVO2maxKey) }
 
-    /// The TRIMP recipe every Effort computation on this device should use.
-    static var effortMethod: StrainScorer.Method { banisterEffortEnabled ? .banister : .edwards }
+    /// Opt-in strength share of Effort (#2438, `StrengthEffort`): a rated strength session adds session RPE ×
+    /// minutes to its day's load before the curve. Default OFF: the scale rests on an assumed RPE 7 in the WHOOP
+    /// exports it was fitted on.
+    static let effortStrengthBonusKey = "noopEffortStrengthBonus"
+
+    /// Lab "Experimental devices" (decision 13, 2026-12-17): the add-device assistant offers the experimental brands
+    /// (Oura, Amazfit and Zepp, Mi Band, Garmin) only while this is on. Default OFF. A device already added keeps
+    /// working whatever this says; it gates only the offer. Mirrors the Android `NoopPrefs.KEY_LAB_EXPERIMENTAL_DEVICES`.
+    static let experimentalDevicesKey = "noopLabExperimentalDevices"
+
+    static var effortStrengthBonusEnabled: Bool { UserDefaults.standard.bool(forKey: effortStrengthBonusKey) }
 
     /// Opt-in "Continuous HRV capture": hold the dense realtime HR stream armed even with no Live screen
     /// open, so the strap banks beat-to-beat R-R intervals 24/7 for far better overnight HRV/recovery/
@@ -208,20 +250,24 @@ enum PuffinExperiment {
 
     /// "Experimental sleep staging (V2)": re-stage each detected night with `SleepStagerV2` — a transparent
     /// cardiorespiratory recipe (reimplemented from contributor PR #600) — instead of the older V1 stager.
-    /// Pure analysis switch: it changes ONLY which staging engine runs over an already-detected sleep window;
-    /// sleep DETECTION, scoring and the V1 path are all untouched. Model-agnostic (WHOOP 4 and 5). **Default
-    /// ON**: V2 was promoted to the default staging engine after a 44-subject cross-subject benchmark (AAUWSS
-    /// + Walch sleep-accel, leave-one-subject-out) showed V2 strictly dominates V1 (kappa 0.35 vs 0.03, deep
-    /// recall 55 % vs 1 %) — the multi-subject validation this recipe originally lacked. V1 remains available.
-    /// Read at the staging call site (Repository). Mirrors the Android `PuffinExperiment.KEY_EXPERIMENTAL_SLEEP_V2`.
+    /// Legacy phase-engine preference, retained for migration from V1/V2 installs.
     static let experimentalSleepV2Key = "noopExperimentalSleepV2"
+    static let sleepStagerMethodKey = "noopSleepStagerMethod"
 
-    /// Default ON when the key is unset (mirrors the Android `getBoolean(KEY, true)`): a `bool(forKey:)` alone
-    /// reads a missing key as false, so an absent preference must resolve to the promoted V2 default explicitly.
-    static var experimentalSleepV2Enabled: Bool {
-        UserDefaults.standard.object(forKey: experimentalSleepV2Key) == nil
-            ? true
-            : UserDefaults.standard.bool(forKey: experimentalSleepV2Key)
+    static func sleepStagerMethod(in defaults: UserDefaults = .standard) -> SleepStager.Method {
+        SleepStager.Method.resolvedPreference(
+            rawValue: defaults.string(forKey: sleepStagerMethodKey),
+            legacyV2: defaults.object(forKey: experimentalSleepV2Key) as? Bool)
+    }
+
+    static var experimentalSleepV2Enabled: Bool { sleepStagerMethod().usesV2Stages }
+
+    /// Lab "Sleep stages (test)": which recipe stages a V2-family night, `SleepStager.StagingRecipe` by raw value.
+    /// Unset or unknown is the standard recipe.
+    static let sleepStagingRecipeKey = "noopSleepStagingRecipe"
+
+    static func sleepStagingRecipe(in defaults: UserDefaults = .standard) -> SleepStager.StagingRecipe {
+        SleepStager.StagingRecipe.resolved(rawValue: defaults.string(forKey: sleepStagingRecipeKey))
     }
 
     /// Opt-in "HR-from-PPG sub-lag interpolation" (default off): the v26 optical-PPG gap-fill HR estimator
@@ -279,10 +325,11 @@ enum PuffinExperiment {
 
     static var motionAwareWakeEnabled: Bool { UserDefaults.standard.bool(forKey: motionAwareWakeKey) }
 
-    /// Opt-in "WHOOP MG ECG (experimental)": unlock the gated, user-initiated ECG ("Labrador") probe that
-    /// asks an MG strap to start its ECG subsystem. Default OFF, and OFF is not merely the default — with
-    /// this key false the four ECG opcodes are dropped by the BLEManager allowlist, so no ECG byte can
-    /// reach a strap on a normal install. Additionally gated on a POSITIVELY identified MG
+    /// "WHOOP MG ECG": allow the user-initiated ECG ("Labrador") reading that asks an MG strap to start its
+    /// ECG subsystem. ON by default since 2026-12-06 (owner decision): a reading still needs the wearer to
+    /// confirm the intended-use notice once and to start every reading themself, and the page is titled
+    /// Beta. With the switch off the four ECG opcodes are dropped by the BLEManager allowlist, so no ECG
+    /// byte can reach a strap. Always additionally gated on a POSITIVELY identified MG
     /// (`Whoop5Variant.mg`): a plain 5.0 has no electrodes and a 4.0 has neither the hardware nor the
     /// transport. Every send is still user-initiated and confirmation-gated at the call site.
     ///
@@ -290,7 +337,7 @@ enum PuffinExperiment {
     /// diagnosis — see the probe's report text and DISCLAIMER.md.
     static let ecgKey = "noopWhoop5Ecg"
 
-    static var ecgEnabled: Bool { UserDefaults.standard.bool(forKey: ecgKey) }
+    static var ecgEnabled: Bool { UserDefaults.standard.object(forKey: ecgKey) as? Bool ?? true }
 
     /// Every 5/MG-only probe key, in ONE place — the twin of Kotlin's `FIVE_MG_GATED_KEYS`.
     ///
@@ -316,7 +363,10 @@ enum PuffinExperiment {
     /// The line is "does it SEND something to the strap" — model-agnostic analysis toggles (continuous
     /// HRV, experimental sleep V2, auto-detect workouts) are deliberately left alone. Mirrors the
     /// Android `PuffinExperiment.resetFiveMGGatedProbes`.
+    /// The ECG switch goes back to its default (on) instead of off: it sends nothing unless the strap is a
+    /// positively identified MG, so a family switch cannot make it reach the wrong hardware.
     static func resetFiveMGGatedProbes() {
-        for key in fiveMGGatedKeys { UserDefaults.standard.set(false, forKey: key) }
+        for key in fiveMGGatedKeys where key != ecgKey { UserDefaults.standard.set(false, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: ecgKey)
     }
 }

@@ -1,54 +1,66 @@
 package com.noop.ui
 
+import com.noop.core.CoreStress
 import com.noop.data.DailyMetric
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * StressModel.build carry (#543). The Today "Stress" metric derives against a 30-day RHR/HRV baseline.
- * Today's own daily row is often vitals-less until the overnight is analyzed (especially right after an
- * app update relaunches and re-runs the analyze pass), and every OTHER Today vital carries last night's
- * value — Stress used to be the one card that didn't, so it dropped to "Calibrating" while the rest showed
- * numbers. These pin the carry: score the newest day that actually has RHR/HRV. Twin of the Swift
- * StressModelCarryTests.
+ * The Stress screen's daily score comes from the core (`stress.daily`, `StressMath.daily`), so a day without a
+ * stored row reads the same number on both phones: the z-sum divided by sqrt(2 + 2ρ) and the recalibration cut.
+ * The carry, the cut and the formula are pinned in the core (`StressDailyReadingTests`, `CoreStressTests`); these
+ * pin what Android sends and how it reads the answer the core gave (`stress/daily.json`, written by `CoreStressTests`).
  */
 class StressModelTest {
 
-    private fun day(d: String, rhr: Int?, hrv: Double?) =
-        DailyMetric(deviceId = "my-whoop", day = d, restingHr = rhr, avgHrv = hrv)
-
-    // 31 days that all carry RHR + HRV: a full 30-day baseline plus one more scorable day.
-    private val baseline = (1..30).map { day("2026-06-%02d".format(it), rhr = 55, hrv = 60.0) } +
-        day("2026-07-01", rhr = 55, hrv = 60.0)
+    private fun fixture(): String = javaClass.getResource("/stress/daily.json")!!.readText()
 
     @Test
-    fun vitalsLessTodayCarriesInsteadOfCalibrating() {
-        // Control: today HAS vitals -> builds (unchanged behaviour).
-        assertNotNull(StressModel.build(baseline + day("2026-07-02", rhr = 58, hrv = 45.0), emptyMap()))
-        // The fix: today has NO RHR/HRV yet (the post-update window) but a prior day does -> carries, not null.
-        assertNotNull(
-            "a vitals-less today must carry the last day with RHR/HRV, not calibrate",
-            StressModel.build(baseline + day("2026-07-02", rhr = null, hrv = null), emptyMap()),
+    fun theModelShowsTheCoresScoreForADayWithoutAStoredRow() {
+        val pinned = JSONObject(fixture())
+        val daily = CoreStress.parseDaily(fixture())!!
+        val model = StressModel.build(daily) { "text $it" }!!
+        assertEquals(pinned.getDouble("score"), model.score, 0.0)
+        assertEquals(StressBand.forScore(pinned.getDouble("score")), model.band)
+        assertFalse(model.usingStored)
+        assertEquals(pinned.getDouble("rhrDelta"), model.rhrDelta!!, 0.0)
+        assertEquals(pinned.getDouble("hrvDelta"), model.hrvDelta!!, 0.0)
+        assertEquals(58, model.rhrToday)
+        assertEquals(pinned.getJSONArray("trend").length(), model.fullTrend.size)
+        // A stored day keeps its stored value in the trend.
+        assertEquals(2.5, model.fullTrend.first { it.day == "2026-03-04" }.value, 0.0)
+        // Calm time: share of the last 30 charted days under 1.0.
+        val recent = model.fullTrend.takeLast(30)
+        val pct = Math.round(recent.count { it.value < 1.0 }.toDouble() / recent.size * 100)
+        assertEquals("$pct%", model.calmTimeValue)
+    }
+
+    @Test
+    fun noReadingFromTheCoreIsCalibrating() {
+        assertNull(CoreStress.parseDaily("null"))
+        assertNull(CoreStress.parseDaily("""{"error":"invalid"}"""))
+        assertNull(StressModel.build(null))
+    }
+
+    @Test
+    fun theRequestCarriesTheDaysTheStoredRowsAndBothRecalibrationEpochs() {
+        val days = listOf(
+            DailyMetric(deviceId = "my-whoop", day = "2026-07-01", restingHr = 55, avgHrv = 60.5),
+            DailyMetric(deviceId = "my-whoop", day = "2026-07-02", restingHr = null, avgHrv = null),
         )
-    }
-
-    @Test
-    fun noVitalsAnywhereStillCalibrates() {
-        // Genuine cold start: no day has RHR/HRV and nothing stored -> honestly calibrating (null).
-        val days = (1..5).map { day("2026-07-0$it", rhr = null, hrv = null) }
-        assertNull(StressModel.build(days, emptyMap()))
-    }
-
-    @Test
-    fun storedStressOnLatestVitalsLessDayIsUsedNotSkipped() {
-        // An imported latest day carries a STORED stress value but no RHR/HRV (e.g. a Xiaomi / Garmin /
-        // WHOOP export). The original gate honoured it; the carry must NOT skip it back to an older vitals
-        // day. The stored 2.5 must win over any derived carry.
-        val days = baseline + day("2026-07-02", rhr = null, hrv = null)
-        val model = StressModel.build(days, mapOf("2026-07-02" to 2.5))
-        assertNotNull(model)
-        assertEquals("the latest day's stored stress must win over a carry", 2.5, model!!.score, 0.001)
+        val args = JSONObject(CoreStress.dailyArgs(days, mapOf("2026-07-02" to 2.5), 1_773_921_600L, 1_773_000_000L))
+        val wire = args.getJSONArray("days")
+        assertEquals(2, wire.length())
+        assertEquals("2026-07-01", wire.getJSONObject(0).getString("day"))
+        assertEquals(55, wire.getJSONObject(0).getInt("restingHr"))
+        assertEquals(60.5, wire.getJSONObject(0).getDouble("avgHrv"), 0.0)
+        assertFalse(wire.getJSONObject(1).has("restingHr"))
+        assertFalse(wire.getJSONObject(1).has("avgHrv"))
+        assertEquals(2.5, args.getJSONObject("stored").getDouble("2026-07-02"), 0.0)
+        assertEquals(1_773_921_600.0, args.getDouble("hrvBaselineEpoch"), 0.0)
+        assertEquals(1_773_000_000.0, args.getDouble("recoveryBaselineEpoch"), 0.0)
     }
 }

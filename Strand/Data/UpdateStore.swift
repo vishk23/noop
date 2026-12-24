@@ -9,16 +9,40 @@ import Combine
 // is medical, identifying, or a verdict — just a calm log of what's new in the app and the data.
 
 struct UpdateItem: Identifiable, Codable, Equatable {
-    /// The flavour of update — drives the row's tinted SF Symbol and behaviour.
+    /// The flavour of update — the fine-grained icon within a `Category` (e.g. `.whatsNew` vs `.reading`
+    /// are both `.informative` but want different symbols). `Category` is what now drives the row's
+    /// actions/layout/eviction; `Kind` stays purely cosmetic disambiguation within it.
     enum Kind: String, Codable {
         case dismissedCard   // a Today info-card the user swiped into the inbox (restorable)
         case whatsNew        // a release note (seeded from AppChangelog on first run after an update)
         case reading         // new data arrived (e.g. "N days backfilled") — links to Trends
         case strapAlert      // a strap-side heads-up (low battery, sync) — informational
-        /// A NEWER RELEASE exists that this install does not have (#1659). Deliberately not `.whatsNew`:
-        /// that one means "here is what you just got", this one means "here is what you have not got yet",
-        /// and giving them the same row would make the bell ambiguous at the moment it matters most.
+        /// A newer release exists that this install does not have (#1659).
         case newVersion
+
+        /// The `Category` a row written before that field existed falls back to on decode, chosen to
+        /// match each kind's pre-existing behaviour (e.g. `.dismissedCard`/`.strapAlert` were already
+        /// exempt from auto-eviction, so both map to `.statusReminder`, which keeps that exemption).
+        var defaultCategory: Category {
+            switch self {
+            case .dismissedCard: return .statusReminder
+            case .whatsNew:      return .informative
+            case .reading:       return .informative
+            case .strapAlert:    return .statusReminder
+            case .newVersion:    return .informative
+            }
+        }
+    }
+
+    /// What kind of attention an item wants — drives the inbox row's actions, not just its icon.
+    enum Category: String, Codable {
+        case actionable      // needs a decision (Accept/Change/Decline) — wraps a PlanProposal
+        case informative      // a hint/observation; dismiss or mark read, no decision expected
+        case statusReminder   // reminders/status; read-only history
+    }
+
+    enum Priority: String, Codable {
+        case low, normal, high
     }
 
     let id: UUID
@@ -33,10 +57,33 @@ struct UpdateItem: Identifiable, Codable, Equatable {
     /// For `.dismissedCard` only: the Today card id to restore (the `@AppStorage` dismissed-flag key's
     /// stable suffix). Tapping "Restore to Today" in the inbox flips that flag back so the card reappears.
     var restorePayload: String?
+    /// What kind of attention this wants (§Category above). Defaults on decode via `Kind.defaultCategory`
+    /// for rows persisted before this field existed.
+    var category: Category
+    /// Sort/badge weight within a category — does not gate whether an item posts at all (that's
+    /// `ProactiveLevel`, upstream in `CoachNotifier`).
+    var priority: Priority
+    /// When this stops being relevant (nil = never). Only enforced for non-`.actionable` items — an
+    /// undecided actionable item's decision window must never vanish silently. See `pruneExpired()`.
+    var expiresAt: Date?
+    /// Stable identifier for a recent local alert. An alert can re-fire during the same day (for example
+    /// a repeated inactivity nudge); the inbox refreshes that one row instead of growing a backlog.
+    /// Nil for ordinary updates and legacy rows.
+    var alertKey: String?
+    /// True only for `.actionable` items still awaiting a decision.
+    var actionRequired: Bool
+    /// Set only when `category == .actionable` and this wraps a `PlanProposal` — a pointer, not a copy;
+    /// the inbox resolves the live proposal via `CoachPlanStore.shared.proposals` at render time.
+    var planProposalId: UUID?
+    /// True = also shown prominently on the Today screen, not just the bell/inbox.
+    var showOnToday: Bool
 
     init(id: UUID = UUID(), kind: Kind, title: String, message: String,
          date: Date = Date(), read: Bool = false,
-         deepLink: String? = nil, restorePayload: String? = nil) {
+         deepLink: String? = nil, restorePayload: String? = nil,
+         category: Category? = nil, priority: Priority = .normal,
+         expiresAt: Date? = nil, alertKey: String? = nil, actionRequired: Bool = false,
+         planProposalId: UUID? = nil, showOnToday: Bool = false) {
         self.id = id
         self.kind = kind
         self.title = title
@@ -45,6 +92,35 @@ struct UpdateItem: Identifiable, Codable, Equatable {
         self.read = read
         self.deepLink = deepLink
         self.restorePayload = restorePayload
+        self.category = category ?? kind.defaultCategory
+        self.priority = priority
+        self.expiresAt = expiresAt
+        self.alertKey = alertKey
+        self.actionRequired = actionRequired
+        self.planProposalId = planProposalId
+        self.showOnToday = showOnToday
+    }
+
+    /// Lenient decode: rows persisted before `category`/`priority`/etc. existed have none of those keys.
+    /// `encode(to:)` stays compiler-synthesized (writes every field going forward) — only decode needs to
+    /// tolerate the old, narrower shape.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        message = try c.decode(String.self, forKey: .message)
+        date = try c.decode(Date.self, forKey: .date)
+        read = try c.decode(Bool.self, forKey: .read)
+        deepLink = try c.decodeIfPresent(String.self, forKey: .deepLink)
+        restorePayload = try c.decodeIfPresent(String.self, forKey: .restorePayload)
+        category = try c.decodeIfPresent(Category.self, forKey: .category) ?? kind.defaultCategory
+        priority = try c.decodeIfPresent(Priority.self, forKey: .priority) ?? .normal
+        expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        alertKey = try c.decodeIfPresent(String.self, forKey: .alertKey)
+        actionRequired = try c.decodeIfPresent(Bool.self, forKey: .actionRequired) ?? false
+        planProposalId = try c.decodeIfPresent(UUID.self, forKey: .planProposalId)
+        showOnToday = try c.decodeIfPresent(Bool.self, forKey: .showOnToday) ?? false
     }
 }
 
@@ -77,6 +153,13 @@ final class UpdateStore: ObservableObject {
     /// shared key, so this is belt-and-braces for an already-mounted Today.)
     @Published var restoreRequest: String?
 
+    /// The app's one message list (`AppMessages.swift`): what the app raised by itself, a strap running low, an
+    /// early sign of illness. Kept beside the updates so the bell counts both, stored under its own key in the
+    /// shape Android stores it.
+    @Published private(set) var messageInbox: AppMessageInbox {
+        didSet { d.set(messageInbox.encoded(), forKey: AppMessageInbox.key) }
+    }
+
     private let d = UserDefaults.standard
     private enum K {
         static let items = "updates.items"
@@ -99,6 +182,8 @@ final class UpdateStore: ObservableObject {
         } else {
             items = []
         }
+        messageInbox = AppMessageInbox.decode(UserDefaults.standard.string(forKey: AppMessageInbox.key))
+        pruneExpired()
     }
 
     // MARK: Derived
@@ -107,7 +192,91 @@ final class UpdateStore: ObservableObject {
     var sortedItems: [UpdateItem] { items.sorted { $0.date > $1.date } }
 
     /// How many unread — drives the bell badge.
-    var unreadCount: Int { items.lazy.filter { !$0.read }.count }
+    var unreadCount: Int {
+        items.lazy.filter { !$0.read }.count + messageInbox.unreadCount(now: Self.nowSeconds)
+    }
+
+    /// The messages the page shows, newest change first.
+    var messages: [AppMessage] { messageInbox.visible(now: Self.nowSeconds) }
+
+    private static var nowSeconds: Int { Int(Date().timeIntervalSince1970) }
+
+    // MARK: Messages
+
+    /// Adds a message to the list, or refreshes today's one of that kind. Returns whether it is new.
+    @discardableResult
+    func postMessage(_ kind: AppMessageKind, id: String? = nil, title: String, body: String,
+                     numbers: [String: Double] = [:], now: Date = Date()) -> Bool {
+        let at = Int(now.timeIntervalSince1970)
+        var inbox = messageInbox
+        let isNew = inbox.upsert(kind: kind, id: id ?? AppMessageInbox.dayID(kind, now: at), title: title, body: body,
+                                 numbers: numbers, now: at)
+        messageInbox = inbox
+        return isNew
+    }
+
+    /// Stores the coach's own words for a letter (`AppMessage.letter`).
+    func setLetterText(_ id: String, text: String) {
+        var inbox = messageInbox
+        inbox.setLetter(id, text: text)
+        messageInbox = inbox
+    }
+
+    /// Puts a written daily letter in the list with its words and question (`CoachDailyLetters`). Returns whether
+    /// it is new.
+    @discardableResult
+    func postDailyLetter(_ draft: CoachDailyLetters.Draft, now: Date = Date()) -> Bool {
+        var inbox = messageInbox
+        let isNew = inbox.postDailyLetter(draft, now: Int(now.timeIntervalSince1970))
+        messageInbox = inbox
+        return isNew
+    }
+
+    /// Yes or no on an evening letter's question, kept on the letter; the caller saves it to the journal.
+    func answerLetterQuestion(_ id: String, answer: Bool) -> LetterQuestion? {
+        var inbox = messageInbox
+        let question = inbox.answerQuestion(id, answer: answer)
+        messageInbox = inbox
+        return question
+    }
+
+    /// The unread letter to open by itself now, marked so it opens once (`CoachLetterMode.popup`).
+    func popupLetter(defaults: UserDefaults = .standard) -> AppMessage? {
+        var inbox = messageInbox
+        guard let id = inbox.popupLetter(mode: CoachLetterMode.current(defaults: defaults), now: Self.nowSeconds) else {
+            return nil
+        }
+        messageInbox = inbox
+        return inbox.messages.first { $0.id == id }
+    }
+
+    func markMessageRead(_ id: String) {
+        var inbox = messageInbox
+        inbox.markRead(id, now: Self.nowSeconds)
+        messageInbox = inbox
+    }
+
+    func dismissMessage(_ id: String) {
+        var inbox = messageInbox
+        inbox.dismiss(id, now: Self.nowSeconds)
+        messageInbox = inbox
+    }
+
+    /// Takes every message of a kind off the list, for a fact that stopped being true.
+    /// Removes the messages whose id starts with `prefix` (one answered letter), leaving the rest as they are.
+    func removeMessages(idPrefix prefix: String) {
+        guard messageInbox.messages.contains(where: { $0.id.hasPrefix(prefix) }) else { return }
+        var inbox = messageInbox
+        inbox.remove(idPrefix: prefix)
+        messageInbox = inbox
+    }
+
+    func removeMessages(_ kind: AppMessageKind) {
+        guard messageInbox.messages.contains(where: { $0.kind == kind }) else { return }
+        var inbox = messageInbox
+        inbox.remove(kind: kind)
+        messageInbox = inbox
+    }
 
     // MARK: Mutations
 
@@ -117,7 +286,7 @@ final class UpdateStore: ObservableObject {
     /// duplicate, and the informational backlog is trimmed to `maxItems` newest. Actionable rows
     /// (`.dismissedCard`, `.strapAlert`) always append and are never auto-evicted.
     func post(_ item: UpdateItem) {
-        if Self.isInformational(item.kind),
+        if Self.isEvictable(item),
            let i = items.firstIndex(where: {
                $0.kind == item.kind && $0.deepLink == item.deepLink
                    && item.date.timeIntervalSince($0.date) < Self.dedupWindow
@@ -132,31 +301,87 @@ final class UpdateStore: ObservableObject {
             items.append(item)
         }
         evictOverflow()
+        pruneExpired()
     }
 
-    private static func isInformational(_ kind: UpdateItem.Kind) -> Bool {
-        // `.newVersion` is informational: it dedupes and is evictable like the others. It cannot spam on
-        // its own (UpdateAvailability posts once per version), but a user who ignores several releases
-        // should not have them crowd out the actionable rows.
-        kind == .reading || kind == .whatsNew || kind == .newVersion
+    /// Add or refresh one recent local alert. Alert keys include the local day, so a repeated event today
+    /// stays one unread row while tomorrow's genuinely new event can appear independently.
+    func postOrRefreshAlert(key: String, title: String, message: String,
+                            deepLink: String? = nil, expiresAt: Date,
+                            now: Date = Date()) {
+        pruneExpired(now: now)
+        if let i = items.firstIndex(where: { $0.alertKey == key }) {
+            items[i].title = title
+            items[i].message = message
+            items[i].date = now
+            items[i].read = false
+            items[i].deepLink = deepLink
+            items[i].expiresAt = expiresAt
+        } else {
+            items.append(UpdateItem(
+                kind: .strapAlert,
+                title: title,
+                message: message,
+                date: now,
+                deepLink: deepLink,
+                category: .statusReminder,
+                expiresAt: expiresAt,
+                alertKey: key
+            ))
+        }
+        pruneExpired(now: now)
     }
 
-    /// Trim the informational backlog to the newest `maxItems`. Actionable rows (`.dismissedCard`,
-    /// `.strapAlert`) are exempt — only `.reading`/`.whatsNew` are auto-evicted, oldest first.
+    /// Rows the cap/dedup logic is allowed to collapse or evict — `.informative` items only. `.actionable`
+    /// and `.statusReminder` rows (incl. legacy `.dismissedCard`/`.strapAlert`, via `Kind.defaultCategory`)
+    /// are exempt: the user owns those.
+    private static func isEvictable(_ item: UpdateItem) -> Bool {
+        item.category == .informative
+    }
+
+    /// Trim the evictable (`.informative`) backlog to the newest `maxItems`, oldest first. `.actionable`/
+    /// `.statusReminder` rows are exempt.
     private func evictOverflow() {
-        let informationalCount = items.lazy.filter { Self.isInformational($0.kind) }.count
-        guard informationalCount > Self.maxItems else { return }
-        var toRemove = informationalCount - Self.maxItems
-        // Oldest first: ascending by date, drop the leading informational rows.
+        let evictableCount = items.lazy.filter { Self.isEvictable($0) }.count
+        guard evictableCount > Self.maxItems else { return }
+        var toRemove = evictableCount - Self.maxItems
+        // Oldest first: ascending by date, drop the leading evictable rows.
         let orderedOldest = items.enumerated().sorted { $0.element.date < $1.element.date }
         var removeIDs = Set<UUID>()
         for (_, item) in orderedOldest where toRemove > 0 {
-            if Self.isInformational(item.kind) {
+            if Self.isEvictable(item) {
                 removeIDs.insert(item.id)
                 toRemove -= 1
             }
         }
         if !removeIDs.isEmpty { items.removeAll { removeIDs.contains($0.id) } }
+    }
+
+    /// Drop non-`.actionable` items past their `expiresAt` — an undecided actionable item's decision
+    /// window must never vanish silently, so `.actionable` rows are never auto-pruned here.
+    /// Refresh expiry on every inbox appearance as well as every post, so a stale alert cannot survive
+    /// merely because no new event arrived after it expired.
+    func pruneExpired(now: Date = Date()) {
+        var inbox = messageInbox
+        inbox.prune(now: Int(now.timeIntervalSince1970))
+        if inbox != messageInbox { messageInbox = inbox }
+        let expired = items.filter { item in
+            guard item.category != .actionable, let expiresAt = item.expiresAt else { return false }
+            return expiresAt <= now
+        }
+        guard !expired.isEmpty else { return }
+        let expiredIDs = Set(expired.map(\.id))
+        items.removeAll { expiredIDs.contains($0.id) }
+    }
+
+    /// Update an existing item's message/date in place and re-arm its unread badge, without creating a
+    /// second row — used when the same underlying thing is posted again (e.g. a re-proposed
+    /// `PlanProposal` that `CoachPlanStore` collapsed onto its existing id).
+    func refresh(_ id: UUID, message: String) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].message = message
+        items[i].date = Date()
+        items[i].read = false
     }
 
     /// Mark one item read (no-op if already read / not found).
@@ -167,6 +392,11 @@ final class UpdateStore: ObservableObject {
 
     /// Mark every item read.
     func markAllRead() {
+        if messageInbox.unreadCount(now: Self.nowSeconds) > 0 {
+            var inbox = messageInbox
+            inbox.markAllRead(now: Self.nowSeconds)
+            messageInbox = inbox
+        }
         guard items.contains(where: { !$0.read }) else { return }
         for i in items.indices { items[i].read = true }
     }
@@ -178,6 +408,11 @@ final class UpdateStore: ObservableObject {
 
     /// Empty the inbox.
     func clearAll() {
+        if !messages.isEmpty {
+            var inbox = messageInbox
+            for message in inbox.visible(now: Self.nowSeconds) { inbox.dismiss(message.id, now: Self.nowSeconds) }
+            messageInbox = inbox
+        }
         guard !items.isEmpty else { return }
         items.removeAll()
     }
@@ -212,10 +447,55 @@ final class UpdateStore: ObservableObject {
         ))
     }
 
+    /// Post the bell introduction of each Lab feature ONCE per device, skipping one whose switch is already
+    /// on. The seeded flag is set before posting and never cleared, so a deleted introduction stays gone.
+    func seedFeatureIntrosIfNeeded(isEnabled: (FeatureIntro) -> Bool = {
+        UserDefaults.standard.bool(forKey: $0.featureKey)
+    }) {
+        // AgeLess left Lab on 2026-11-28 and is always on: its old introduction pointed at a switch that is gone.
+        items.filter { $0.deepLink == "lab.ageless" }.forEach { remove($0.id) }
+        for intro in FeatureIntro.allCases where !d.bool(forKey: intro.seededKey) {
+            d.set(true, forKey: intro.seededKey)
+            guard !isEnabled(intro) else { continue }
+            post(UpdateItem(kind: .whatsNew, title: intro.title, message: intro.message,
+                            deepLink: intro.deepLink))
+        }
+    }
+
     // MARK: Persistence
 
     private func persist() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         d.set(data, forKey: K.items)
+    }
+}
+
+// MARK: - FeatureIntro
+
+/// A Lab feature the bell introduces once after an update: what it is, and a link to its switch.
+enum FeatureIntro: String, CaseIterable {
+    case rhythmAge
+
+    /// The Lab switch's UserDefaults key.
+    var featureKey: String {
+        switch self {
+        case .rhythmAge: return RhythmAgeFeature.defaultsKey
+        }
+    }
+
+    var seededKey: String { "updates.featureIntro." + rawValue }
+    var deepLink: String { "lab." + rawValue }
+
+    var title: String {
+        switch self {
+        case .rhythmAge: return String(localized: "New in Lab: Daily rhythm")
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .rhythmAge:
+            return String(localized: "How young your daily rhythm keeps you. For WHOOP 5.0 and MG.")
+        }
     }
 }

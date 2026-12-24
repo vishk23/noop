@@ -25,6 +25,8 @@ struct SleepHRChart: View {
     let timeFormatter: DateFormatter
 
     @State private var hoverX: CGFloat? = nil
+    /// True while a touch scrub is engaged, so the engage haptic fires once per scrub (iPhone only).
+    @State private var scrubEngaged = false
 
     var body: some View {
         let nightStartTs = night.onsetDate.timeIntervalSince1970
@@ -129,7 +131,9 @@ struct SleepHRChart: View {
             .overlay {
                 hoverLayer(buckets: buckets, nightStartTs: nightStartTs, lo: lo, hi: hi)
             }
-            .accessibilityLabel(Text("Sleeping heart rate through the night"))
+            .spokenChart(String(localized: "Sleeping heart rate through the night"), .dated(nightHR.filter { $0.bpm > 0 }.map {
+            (date: Date(timeIntervalSince1970: TimeInterval($0.ts)), value: $0.bpm)
+        }, as: .time), as: .number(unit: "bpm"))
         } else {
             Text("No heart-rate detail for this night")
                 .font(StrandFont.footnote)
@@ -176,6 +180,38 @@ struct SleepHRChart: View {
                     }
                 }
             }
+            #if os(iOS)
+            // The pointer hover above never fires under a finger, so on the iPhone the readout was out of
+            // reach. Touch and hold pins the same crosshair under the finger and dragging moves it, as the
+            // Today pulse chart does (`OverviewHRChart.touchScrubGesture`); the hold keeps a plain swipe
+            // scrolling the page.
+            .gesture(touchScrubGesture)
+            #endif
         }
     }
+
+    #if os(iOS)
+    private var touchScrubGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.25, maximumDistance: 8)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+            .onChanged { value in
+                guard case .second(true, let drag) = value else { return }
+                if !scrubEngaged {
+                    scrubEngaged = true
+                    StrandHaptic.selection.play()
+                }
+                if let drag {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) { hoverX = drag.location.x }
+                }
+            }
+            .onEnded { _ in
+                scrubEngaged = false
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { hoverX = nil }
+            }
+    }
+    #endif
 }

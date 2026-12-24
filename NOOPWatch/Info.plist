@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>NOOP</string>
+	<string>NOOP Forge</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,19 +15,39 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>NOOP</string>
+	<string>NOOP Forge</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>noopwatch</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>noopwatch</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>NOOP reads your heart rate from the Watch sensor to show a live readout on your wrist. It stays on your device.</string>
+	<string>NOOP reads your heart rate, energy and distance from the Watch sensors to show them live on your wrist during a workout. They stay on your devices.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>NOOP records a basic workout session on your Watch for a higher-fidelity heart rate. The session stays on your device.</string>
+	<string>NOOP saves the workouts you record on your Watch to Health, with heart rate, energy, distance and, outdoors, the route. They stay on your devices.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>NOOP records the route of an outdoor workout, saved with the workout in Health. It stays on your devices.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>NOOP measures the elevation you climb during an outdoor workout with the barometer. It stays on your devices.</string>
 	<key>WKApplication</key>
 	<true/>
+	<key>WKBackgroundModes</key>
+	<array>
+		<string>workout-processing</string>
+		<string>alarm</string>
+	</array>
 	<key>WKCompanionAppBundleIdentifier</key>
 	<string>$(BUNDLE_ID_PREFIX).noop</string>
 </dict>

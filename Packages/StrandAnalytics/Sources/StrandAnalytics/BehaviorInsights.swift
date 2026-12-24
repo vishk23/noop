@@ -215,17 +215,24 @@ public enum BehaviorInsights {
         return (m1 - m2) / sp
     }
 
-    /// Two-sided Welch t-test p-value with a normal-approximation tail.
+    /// Two-sided Welch t-test p-value: Student's t with the Welch–Satterthwaite degrees of freedom, so a few days
+    /// on one side are not read as surely as many (the normal curve this used before made five against five look
+    /// more than twice as certain as they were).
     /// Returns 1.0 (no evidence) when neither group has a usable standard error.
     static func welchP(m1: Double, v1: Double, n1: Int,
                        m2: Double, v2: Double, n2: Int) -> Double {
-        let se2 = v1 / Double(n1) + v2 / Double(n2)
+        let a = v1 / Double(n1), b = v2 / Double(n2)
+        let se2 = a + b
         guard se2 > 0 else {
             // No spread anywhere: identical means → p=1; differing means → p≈0.
             return m1 == m2 ? 1.0 : 0.0
         }
         let t = (m1 - m2) / se2.squareRoot()
-        return 2.0 * (1.0 - CorrelationEngine.normalCDF(abs(t)))
+        var spread = 0.0
+        if n1 > 1 { spread += a * a / Double(n1 - 1) }
+        if n2 > 1 { spread += b * b / Double(n2 - 1) }
+        let df = spread > 0 ? se2 * se2 / spread : Double(max(1, n1 + n2 - 2))
+        return StudentT.twoSidedP(t: t, df: df)
     }
 
     // MARK: - Formatting helpers

@@ -24,15 +24,20 @@ public struct HRBucket: Sendable, Equatable {
     /// to 1.0 so existing constructors/tests are unchanged. (adopted from ryanAtriumAi #988 —
     /// purely additive surfacing; the acceptance floor itself is unchanged.)
     public let conf: Double
+    /// Number of distinct HR seconds represented by the mean. This prevents one sample in a
+    /// five-minute bucket from masquerading as five minutes of WHOOP coverage.
+    public let sampleSeconds: Int
     /// `minBpm` and `maxBpm` are required rather than defaulted. A default would let a caller build a
     /// bucket whose extremes silently equal its mean, which is precisely the shape of the bug (#2032):
     /// a number that looks like a reading and describes something else.
-    public init(ts: Int, bpm: Double, minBpm: Double, maxBpm: Double, conf: Double = 1.0) {
+    public init(ts: Int, bpm: Double, minBpm: Double, maxBpm: Double, conf: Double = 1.0,
+                sampleSeconds: Int = 0) {
         self.ts = ts
         self.bpm = bpm
         self.minBpm = minBpm
         self.maxBpm = maxBpm
         self.conf = conf
+        self.sampleSeconds = sampleSeconds
     }
 }
 
@@ -58,9 +63,9 @@ extension WhoopStore {
     /// back to its PPG estimate (never doubling a beat). This keeps the raw read in lockstep with the
     /// chart path, and lets a PPG-only WHOOP 5 night clear the night-stager's HR-count gate so it is
     /// scorable (#172). The PPG `bpm` is REAL, so it is ROUND-ed to the `HRSample.bpm` Int domain.
-    public func hrSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [HRSample] {
-        try syncRead { db in
-            try Row.fetchAll(db, sql: """
+    public nonisolated func hrSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [HRSample] {
+        try await asyncRead { db in
+            let rows = try Row.fetchCursor(db, sql: """
                 SELECT ts, bpm FROM (
                     SELECT ts, bpm FROM hrSample
                     WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -75,7 +80,14 @@ extension WhoopStore {
                 """, arguments: [deviceId, from, to,
                                  deviceId, from, to,
                                  limit])
-                .map { HRSample(ts: $0["ts"], bpm: $0["bpm"]) }
+            // A cursor builds each sample as its row is stepped. `Row.fetchAll(...).map` first copied every row
+            // into an array of `Row`s, then built the samples: a long scan held twice over. Same rows, same order,
+            // same values (the PPG rounding is done in SQL, as before).
+            var samples: [HRSample] = []
+            while let row = try rows.next() {
+                samples.append(HRSample(ts: row["ts"], bpm: row["bpm"]))
+            }
+            return samples
         }
     }
 
@@ -101,15 +113,42 @@ extension WhoopStore {
     /// "nothing was inserted since last time, skip the expensive re-read" for pennies, `COUNT(*)` moves on
     /// any insert (including a backfilled OLD night whose `maxTs` wouldn't change), and `maxTs` distinguishes
     /// fresh appends. COALESCE so an empty window is `(0, 0)`, never nil.
-    public func hrFingerprint(deviceId: String, from: Int, to: Int) async throws -> (count: Int, maxTs: Int) {
-        try syncRead { db in
+    public nonisolated func hrFingerprint(deviceId: String, from: Int, to: Int) async throws -> (count: Int, maxTs: Int) {
+        let sql = """
+            SELECT COUNT(*) AS c, COALESCE(MAX(ts), 0) AS m FROM hrSample
+            WHERE deviceId = ? AND ts >= ? AND ts <= ?
+            """
+        return try await asyncRead { db in
             // COUNT(*) and COALESCE(MAX(ts),0) are both NON-NULL, and the aggregate query always returns
             // exactly one row, so fetchOne is non-nil and the columns read straight into Int. The guard is
             // belt-and-suspenders.
-            guard let row = try Row.fetchOne(db, sql: """
-                SELECT COUNT(*) AS c, COALESCE(MAX(ts), 0) AS m FROM hrSample
-                WHERE deviceId = ? AND ts >= ? AND ts <= ?
-                """, arguments: [deviceId, from, to]) else { return (0, 0) }
+            guard let row = try Row.fetchOne(db, sql: sql,
+                                             arguments: [deviceId, from, to]) else { return (0, 0) }
+            let c: Int = row["c"]
+            let m: Int = row["m"]
+            return (c, m)
+        }
+    }
+
+    /// `hrFingerprint(deviceId:from:to:)` for `rrInterval`: the count and newest timestamp of a device's beats
+    /// in `[from, to]`, index-only over the `(deviceId, ts, rrMs)` key. For the caches whose result reads R-R as
+    /// well as HR (daytime stress, and #84's beat-gated Effort), so beats landing alone still invalidate them.
+    /// The per-row filter every scoring R-R read applies, ahead of the Oura per-hour channel choice (which
+    /// picks between eligible rows and so cannot make a window with eligible beats empty of them).
+    static let eligibleRRPredicate = """
+        AND (srcChannel IS NULL OR srcChannel <> \(RRSourceChannel.spo2Ibi.rawValue)) \
+        AND (tsSuspect IS NULL OR tsSuspect <> 1)
+        """
+
+    public nonisolated func rrFingerprint(deviceId: String, from: Int, to: Int) async throws -> (count: Int, maxTs: Int) {
+        // Counts only the beats a scoring read can return (#84): a quarantined beat (`tsSuspect`) or an SpO2
+        // pulse interval is no evidence of beats, and quarantining one moves the fingerprint.
+        let sql = """
+            SELECT COUNT(*) AS c, COALESCE(MAX(ts), 0) AS m FROM rrInterval
+            WHERE deviceId = ? AND ts >= ? AND ts <= ? \(Self.eligibleRRPredicate)
+            """
+        return try await asyncRead { db in
+            guard let row = try Row.fetchOne(db, sql: sql, arguments: [deviceId, from, to]) else { return (0, 0) }
             let c: Int = row["c"]
             let m: Int = row["m"]
             return (c, m)
@@ -151,17 +190,20 @@ extension WhoopStore {
     /// already computes this pair, but it computes it alongside eight other streams, so a new HR row would
     /// invalidate a motion volume that cannot have changed. `StepsEstimateEngine.dayMotionIntensity` is a
     /// pure fold over one day's gravity stream and nothing else, so its cache key must move when that
-    /// stream moves and at no other time. Same COUNT/COALESCE(MAX) shape and the same `(deviceId, ts)`
-    /// index as `hrFingerprint(deviceId:from:to:)` above, and never a row fetch.
+    /// stream moves and at no other time. Scalar subqueries keep the pair in ONE SQLite statement/snapshot
+    /// while letting MAX seek the `(deviceId, ts)` index endpoint instead of updating an aggregate for
+    /// every counted row. COUNT still walks the range.
     public func gravityFingerprint(deviceId: String, from: Int, to: Int) async throws -> (count: Int, maxTs: Int) {
         // Counted for the same reason as `hasHrInWindow` above; see `StoreProbeTally`.
         let probeStarted = DispatchTime.now().uptimeNanoseconds
         defer { StoreProbeRecorder.record(.gravityFp, nanos: DispatchTime.now().uptimeNanoseconds &- probeStarted) }
         return try syncRead { db in
             guard let row = try Row.fetchOne(db, sql: """
-                SELECT COUNT(*) AS c, COALESCE(MAX(ts), 0) AS m FROM gravitySample
-                WHERE deviceId = ? AND ts >= ? AND ts <= ?
-                """, arguments: [deviceId, from, to]) else { return (0, 0) }
+                SELECT (SELECT COUNT(*) FROM gravitySample
+                        WHERE deviceId = ? AND ts >= ? AND ts <= ?) AS c,
+                       COALESCE((SELECT MAX(ts) FROM gravitySample
+                                 WHERE deviceId = ? AND ts >= ? AND ts <= ?), 0) AS m
+                """, arguments: [deviceId, from, to, deviceId, from, to]) else { return (0, 0) }
             let c: Int = row["c"]
             let m: Int = row["m"]
             return (c, m)
@@ -193,8 +235,10 @@ extension WhoopStore {
     /// streams atomically: HR can land first and motion/gravity later. A pass run between those commits sees
     /// no usable sleep, then the post-offload gate used to skip the decisive retry because HR itself had not
     /// changed. Fingerprint the complete scoring input instead. HR keeps its established count+timestamp
-    /// fingerprint; the other streams use SQLite's monotonic rowid frontier, which catches old backfills
-    /// without full-table COUNT scans over millions of dense motion/R-R rows.
+    /// fingerprint; the other streams use a monotonic insert frontier, which catches old backfills
+    /// without full-table COUNT scans over millions of dense motion/R-R rows. The raw streams are
+    /// `WITHOUT ROWID` (`CompactSampleLayout`), so that frontier is the insert counter seeded with the old
+    /// highest rowid, which kept the persisted fingerprint unchanged across the conversion.
     /// `v3` also witnesses authoritative WHOOP 5 RR promotions and registry-only source-policy changes.
     /// The version changes the persisted watermark once so the normal recent window is recomputed.
     /// Older persisted scores remain until explicitly rescored; raw legacy intervals stay on disk.
@@ -204,8 +248,8 @@ extension WhoopStore {
                 SELECT
                   (SELECT COUNT(*) FROM hrSample) AS hc,
                   (SELECT COALESCE(MAX(ts), 0) FROM hrSample) AS hm,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM ppgHrSample) AS p,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM rrInterval) AS r,
+                  \(CompactSampleLayout.frontierSQL("ppgHrSample")) AS p,
+                  \(CompactSampleLayout.frontierSQL("rrInterval")) AS r,
                   (SELECT COUNT(*) FROM rrInterval WHERE srcChannel = 5
                      AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS w5,
                   (SELECT COUNT(*) FROM rrInterval WHERE srcChannel = 7
@@ -215,13 +259,13 @@ extension WhoopStore {
                   (SELECT COALESCE(GROUP_CONCAT(identity, ';'), '') FROM
                     (SELECT QUOTE(id) || ':' || QUOTE(brand) || ':' || QUOTE(model) || ':' || QUOTE(status) AS identity
                      FROM pairedDevice ORDER BY id)) AS registry,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM respSample) AS x,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM gravitySample) AS g,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM sleepStateSample) AS s,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM event) AS e,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM spo2Sample) AS o,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM skinTempSample) AS t,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM stepSample) AS z
+                  \(CompactSampleLayout.frontierSQL("respSample")) AS x,
+                  \(CompactSampleLayout.frontierSQL("gravitySample")) AS g,
+                  \(CompactSampleLayout.frontierSQL("sleepStateSample")) AS s,
+                  \(CompactSampleLayout.frontierSQL("event")) AS e,
+                  \(CompactSampleLayout.frontierSQL("spo2Sample")) AS o,
+                  \(CompactSampleLayout.frontierSQL("skinTempSample")) AS t,
+                  \(CompactSampleLayout.frontierSQL("stepSample")) AS z
                 """) else { return "" }
             let hc: Int = row["hc"], hm: Int = row["hm"]
             let keys = ["p", "r", "x", "g", "s", "e", "o", "t", "z"]
@@ -231,7 +275,7 @@ extension WhoopStore {
             }
             let historyCount: Int = row["w5"]
             let registry: String = row["registry"]
-            return "v5|h\(hc):\(hm)|" + tails.joined(separator: "|")
+            return "v6|h\(hc):\(hm)|" + tails.joined(separator: "|")
                 + "|w5\(historyCount)|w7\(row["w7"] as Int)|tagged\(row["w5tagged"] as Int)"
                 + "|w4history\(row["w4history"] as Int)|registry\(registry)"
         }
@@ -269,7 +313,12 @@ extension WhoopStore {
     /// Returned as an opaque string: it is only ever compared to itself in memory, so no cross-platform or
     /// cross-launch byte identity is required. The Kotlin twin is `WhoopDao.dayStreamFingerprint`.
     public func dayStreamFingerprint(deviceId: String, from: Int, to: Int) async throws -> String {
-        try syncRead { db in
+        // `rrIntervals` chooses beats per whole five-minute segment, so a row just outside the window can
+        // change which beats inside it are scored. Witness R-R over the same whole segments.
+        let segment = RRTransportReconciler.segmentSeconds
+        let rrFrom = from > Int.min + segment ? RRTransportReconciler.segmentStart(from) : from
+        let rrTo = to < Int.max - segment ? RRTransportReconciler.segmentEnd(to) : to
+        return try syncRead { db in
             // Every sub-select is COUNT/COALESCE(MAX(...), 0), so each column is non-null and the aggregate
             // query always returns exactly one row — same idiom as `analysisFingerprint` above.
             guard let row = try Row.fetchOne(db, sql: """
@@ -301,11 +350,12 @@ extension WhoopStore {
                         COUNT(CASE WHEN srcChannel = 5 THEN 1 END) AS w5,
                         COUNT(CASE WHEN srcChannel = 7 THEN 1 END) AS w7,
                         COUNT(CASE WHEN srcChannel = :whoop4Historical THEN 1 END) AS w4h
-                      FROM rrInterval WHERE deviceId = :d AND ts >= :f AND ts <= :t
+                      FROM rrInterval WHERE deviceId = :d AND ts >= :rf AND ts <= :rt
                         AND (tsSuspect IS NULL OR tsSuspect <> 1)) AS rr
                 """, arguments: ["d": deviceId, "f": from, "t": to,
                                  "rrx": RRSourceChannel.spo2Ibi.rawValue,
-                                 "whoop4Historical": RRSourceChannel.whoop4Historical.rawValue]) else { return "" }
+                                 "whoop4Historical": RRSourceChannel.whoop4Historical.rawValue,
+                                 "rf": rrFrom, "rt": rrTo]) else { return "" }
             let keys = ["p", "r", "x", "o", "g", "z", "t", "b", "e"]
             let parts = keys.map { key -> String in
                 let count: Int = row[key + "c"], maxTs: Int = row[key + "m"]
@@ -314,7 +364,7 @@ extension WhoopStore {
             let historyCount: Int = row["w5"]
             let registry: String = row["registry"]
             let strictRR = try Self.isWhoop5RRSource(db: db, deviceId: deviceId)
-            return "s4|" + parts.joined(separator: "|") + "|w5\(historyCount)|w7\(row["w7"] as Int)"
+            return "s5|" + parts.joined(separator: "|") + "|w5\(historyCount)|w7\(row["w7"] as Int)"
                 + "|w4h\(row["w4h"] as Int)|ownerTagged\(row["w5owner"] as Int)|registry\(registry)|rr5=\(strictRR)"
         }
     }
@@ -340,9 +390,9 @@ extension WhoopStore {
     ///
     /// Passing the same id for both is byte-identical to the old single-id read, so a single-WHOOP
     /// install needs no special case and every existing number is unchanged.
-    public func hrWindowStats(primaryId: String, secondaryId: String,
+    public nonisolated func hrWindowStats(primaryId: String, secondaryId: String,
                               from: Int, to: Int) async throws -> HRWindowStats {
-        try syncRead { db in
+        try await asyncRead { db in
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT COUNT(*) AS n, AVG(bpm) AS avg, MAX(bpm) AS max FROM (
                     SELECT ts, MIN(pri), bpm FROM (
@@ -378,21 +428,21 @@ extension WhoopStore {
     /// second wins, and any second with NO hrSample row falls back to its PPG estimate so the chart
     /// stays continuous through v26-heavy stretches. The fallback rows are `bpm REAL` and only appear
     /// where the device genuinely had no measured HR for that second (anti-join), never doubling a beat.
-    public func hrBuckets(deviceId: String, from: Int, to: Int, bucketSeconds: Int) async throws -> [HRBucket] {
+    public nonisolated func hrBuckets(deviceId: String, from: Int, to: Int, bucketSeconds: Int) async throws -> [HRBucket] {
         let bucket = max(1, bucketSeconds)
-        return try syncRead { db in
+        return try await asyncRead { db in
             // MIN(conf) per bucket: measured rows contribute 1.0, PPG fallback rows their stored
             // autocorrelation conf — so a bucket touched by ANY weak-optical estimate reads as weak
             // (conservative), and a purely-measured bucket stays 1.0. Purely additive projection:
             // the bpm aggregate and the anti-join semantics are byte-identical. (ryanAtriumAi #988)
             try Row.fetchAll(db, sql: """
                 SELECT (ts / ?) * ? AS bucket, AVG(bpm) AS avgBpm, MIN(conf) AS minConf,
-                       MIN(bpm) AS minBpm, MAX(bpm) AS maxBpm FROM (
+                       COUNT(DISTINCT ts) AS sampleSeconds, MIN(bpm) AS minBpm, MAX(bpm) AS maxBpm FROM (
                     SELECT ts, bpm, 1.0 AS conf FROM hrSample
-                    WHERE deviceId = ? AND ts >= ? AND ts <= ?
+                    WHERE deviceId = ? AND ts >= ? AND ts <= ? AND bpm > 0
                     UNION ALL
                     SELECT p.ts, p.bpm, p.conf FROM ppgHrSample p
-                    WHERE p.deviceId = ? AND p.ts >= ? AND p.ts <= ?
+                    WHERE p.deviceId = ? AND p.ts >= ? AND p.ts <= ? AND p.bpm > 0
                       AND NOT EXISTS (
                         SELECT 1 FROM hrSample h
                         WHERE h.deviceId = p.deviceId AND h.ts = p.ts)
@@ -405,7 +455,8 @@ extension WhoopStore {
                                  bucket])
                 .map { HRBucket(ts: $0["bucket"], bpm: $0["avgBpm"],
                                 minBpm: $0["minBpm"], maxBpm: $0["maxBpm"],
-                                conf: $0["minConf"] ?? 1.0) }
+                                conf: $0["minConf"] ?? 1.0,
+                                sampleSeconds: $0["sampleSeconds"] ?? 0) }
         }
     }
 
@@ -420,8 +471,8 @@ extension WhoopStore {
     /// second's beats sorted by VALUE, which makes successive beats similar by construction and biases
     /// RMSSD — all successive differences — downward. Pre-v30 rows have `ord` NULL and SQLite sorts NULL
     /// first in ASC, so an all-NULL second ties and falls through to the old (rrMs, seq) order unchanged.
-    /// WHOOP 5 reads one verified transport; its unlabelled legacy rows remain stored but unscored.
-    /// Kotlin's repository routes to equivalent SQLite queries, including the same NULL ordering.
+    /// Several delivery paths of one WHOOP's beats are reconciled one five-minute segment at a time, never
+    /// per requested window; see `RRTransportReconciler`.
     ///
     /// ONE optical channel (#1071). An Oura ring measures the same heartbeats on more than one tag, and
     /// every one of them is stored, so an unfiltered read returned roughly TWO complete copies of a night
@@ -431,9 +482,11 @@ extension WhoopStore {
     ///
     /// The predicate EXCLUDES the one channel proven redundant (`spo2Ibi`, 0x6E) rather than whitelisting
     /// the one preferred (`greenQuality`, 0x80), which matters for what it does NOT drop:
-    ///   - Outside strict WHOOP 5 policy, NULL is kept for WHOOP 4 and unlabelled legacy rows.
-    ///   - `ibiAmplitude` (0x60/0x44) is kept, because dropping a ring's ONLY beat source on an untested
-    ///     assumption is the more expensive mistake.
+    ///   - NULL is kept: every WHOOP 4 row and every row older than its provenance labels.
+    ///   - `ibiAmplitude` (0x60/0x44) is kept. It does not fire on the Gen-3 hardware this was measured
+    ///     on, so there is no evidence it duplicates green — and dropping a ring's ONLY beat source on an
+    ///     untested assumption is the more expensive mistake. If a capture ever shows 0x60 and 0x80 firing
+    ///     together, that is a second exclusion here, decided on that evidence.
     /// 0x6E is the one excluded because it is the demonstrated duplicate AND the worse measurement of the
     /// two: it is quantised to an 8 ms grid, applies no quality gate, and runs only while an SpO2
     /// measurement is on — so scoring off it would make HRV coverage a function of the SpO2 duty cycle.
@@ -461,151 +514,98 @@ extension WhoopStore {
     /// Rows are FILTERED, never deleted: the 0x6E stream stays on disk as the cross-check on green.
     /// Every R-R consumer reads through this one function, so the `hrv diag` trace moves with the scores
     /// rather than reporting a coverage nobody can reproduce.
-    public func rrIntervals(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RRInterval] {
+    public nonisolated func rrIntervals(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RRInterval] {
         try await rrIntervals(deviceId: deviceId, from: from, to: to, limit: limit,
                               unlabelledAliasOfWhoop5: false)
     }
 
-    /// A canonical alias of a WHOOP 5 may hold old mixed-unit rows. Apply its unit guard when the
-    /// alias has no confirmed identity; a known WHOOP 4 or another brand retains its own read policy.
-    public func rrIntervals(deviceId: String, from: Int, to: Int, limit: Int,
-                            unlabelledAliasOfWhoop5: Bool) async throws -> [RRInterval] {
-        try syncRead { db in
-            let strictWhoop5 = try Self.isWhoop5RRSource(db: db, deviceId: deviceId,
-                unlabelledAliasOfWhoop5: unlabelledAliasOfWhoop5)
-            // One transport for the complete requested interval. Legacy WHOOP 5 rows mix units and
-            // origins, so they remain stored but cannot be converted or spliced into a scored beat train.
-            // This subquery uses the SAME time/suspect predicates as the outer read, before LIMIT.
-            // A WHOOP 4 has labelled type-47 history, type-40 realtime, standard-BLE, and legacy
-            // unlabelled rows. Choose one source per UTC hour in provenance order, so overlapping live
-            // transports are never merged and partial history takes precedence only where it exists.
-            // Every other source takes the Oura branch: one beat channel per UTC hour, the fuller one
-            // (see the doc comment on `rrIntervals`), with NULL and non-Oura codes passing untouched.
-            let strictWhoop4History: Bool
-            if strictWhoop5 { strictWhoop4History = false }
-            else {
-                if try Self.isWhoop4RRSource(db: db, deviceId: deviceId) { strictWhoop4History = true }
-                else {
-                    strictWhoop4History = try Bool.fetchOne(db,
-                        sql: "SELECT EXISTS(SELECT 1 FROM rrInterval WHERE deviceId = ? AND srcChannel = ?)",
-                        arguments: [deviceId, RRSourceChannel.whoop4Historical.rawValue]) ?? false
+    /// A canonical alias of a WHOOP 5 may hold its rows under the alias id. Apply the WHOOP 5 precedence
+    /// when the alias has no confirmed identity; a known WHOOP 4 or another brand keeps its own order.
+    ///
+    /// No window is withheld. Upstream reads one transport for the whole requested interval and so
+    /// returns nothing for a night recorded before labels existed, which blanked HRV, respiratory rate and
+    /// Charge on update (#2101). Here the delivery paths compete per five-minute segment in
+    /// `RRTransportReconciler`, and a segment no labelled path covers well keeps what it has. That
+    /// includes a WHOOP 4: its type-47 history is read wherever it is nearly complete, and the standard-BLE
+    /// feed wherever it is not, instead of one choice per hour as upstream makes.
+    ///
+    /// The segments the requested window touches are read IN FULL and cut back to `[from, to]` after the
+    /// choice, so a five-minute read selects exactly the beats a whole-night read does.
+    ///
+    /// The Oura channel choice (#2423) stays an SQL predicate, made per UTC hour: within an hour it picks
+    /// between two complete measurements of the same beats, a property of the capture rather than of one
+    /// beat, and across a day the two channels cover different hours.
+    public nonisolated func rrIntervals(deviceId: String, from: Int, to: Int, limit: Int,
+                                        unlabelledAliasOfWhoop5: Bool) async throws -> [RRInterval] {
+        guard limit > 0 else { return [] }
+        return try await asyncRead { db in
+            let whoop5 = try Self.isWhoop5RRSource(db: db, deviceId: deviceId,
+                                                   unlabelledAliasOfWhoop5: unlabelledAliasOfWhoop5)
+            // Several observations of one beat can coexist on disk. Read enough candidates for the
+            // reconciler before applying the caller's cap.
+            let candidateLimit = limit > Int.max / 4 ? Int.max : limit * 4
+            let segment = RRTransportReconciler.segmentSeconds
+            let fetchFrom = from > Int.min + segment ? RRTransportReconciler.segmentStart(from) : from
+            let fetchTo = to < Int.max - segment ? RRTransportReconciler.segmentEnd(to) : to
+            // The Oura beat channel is chosen per UTC hour (upstream 9670774ef): one small materialised
+            // choice per hour, looked up by each beat, over the same span and suspect predicate as the read.
+            let cursor = try Row.fetchCursor(db, sql: """
+                WITH ouraHour AS (
+                    SELECT ts / 3600 AS h, SUM(srcChannel = 1) > SUM(srcChannel <> 1) AS green
+                    FROM rrInterval
+                    WHERE deviceId = :d AND ts >= :ff AND ts <= :ft AND srcChannel IN \(Self.scorableOuraChannels)
+                    AND (tsSuspect IS NULL OR tsSuspect <> 1)
+                    GROUP BY ts / 3600)
+                SELECT ts, rrMs, srcChannel, transport, ord, seq FROM rrInterval
+                WHERE deviceId = :d AND ts >= :ff AND ts <= :ft
+                AND (srcChannel IS NULL OR srcChannel <> :rrx)
+                AND (srcChannel IS NULL OR srcChannel NOT IN \(Self.scorableOuraChannels) OR (srcChannel = 1) = (
+                    SELECT green FROM ouraHour WHERE h = rrInterval.ts / 3600))
+                AND (tsSuspect IS NULL OR tsSuspect <> 1)   -- exclude future-stamped (#1073) and 500 ms fill (#2371) beats
+                ORDER BY ts ASC, ord ASC, rrMs ASC, seq ASC LIMIT :lim
+                """, arguments: ["d": deviceId, "f": from, "t": to, "ff": fetchFrom, "ft": fetchTo,
+                                 "rrx": RRSourceChannel.spo2Ibi.rawValue, "lim": candidateLimit])
+            // A cursor builds each beat as its row is stepped, as `hrSamples` does: `Row.fetchAll(...).map` held
+            // every row twice over. Same rows, same order, same values.
+            var rows: [RRInterval] = []
+            while let row = try cursor.next() {
+                rows.append(RRInterval(ts: row["ts"], rrMs: row["rrMs"],
+                                       srcChannel: (row["srcChannel"] as Int?).flatMap(RRSourceChannel.init(rawValue:)),
+                                       transport: (row["transport"] as Int?).flatMap(RRTransport.init(rawValue:)),
+                                       ord: row["ord"] as Int?, seq: row["seq"]))
+            }
+            // A fetch cut off by the candidate cap may end halfway through a segment, whose choice would
+            // then rest on part of its beats. Leave that segment out while another one remains to read.
+            if rows.count == candidateLimit, let last = rows.last {
+                let lastSegment = RRTransportReconciler.segment(last.ts)
+                if let lastEarlier = rows.lastIndex(where: {
+                    RRTransportReconciler.segment($0.ts) != lastSegment
+                }) {
+                    rows.removeSubrange((lastEarlier + 1)...)
                 }
             }
-            let whoop5SourcePredicate = """
-                srcChannel = (SELECT MIN(srcChannel) FROM rrInterval
-                    WHERE deviceId = :d AND ts >= :f AND ts <= :t AND srcChannel IN \(Self.scorableWhoop5Channels)
-                    AND (tsSuspect IS NULL OR tsSuspect <> 1))
-                """
-            // The WHOOP 4 source decision is per UTC hour. Materialize one choice per hour, then join
-            // that small result to the requested beats. Counting the same hour from every beat made
-            // wide HRV reads quadratic in the number of rows per hour and could stall metric screens.
-            let sql: String
-            if strictWhoop4History {
-                sql = """
-                    WITH whoop4HourChoice AS MATERIALIZED (
-                        SELECT ts / 3600 AS hour,
-                               MIN(CASE WHEN srcChannel = :whoop4Historical THEN 1
-                                        WHEN srcChannel = :whoop4Realtime THEN 2
-                                        WHEN srcChannel = :whoop4Standard THEN 3
-                                        WHEN srcChannel IS NULL THEN 4 END) AS sourceChoice
-                        FROM rrInterval
-                        WHERE deviceId = :d
-                          AND ts >= (:f / 3600) * 3600
-                          AND ts < ((:t / 3600) + 1) * 3600
-                          AND (tsSuspect IS NULL OR tsSuspect <> 1)
-                          AND (srcChannel IS NULL OR srcChannel IN
-                               (:whoop4Historical, :whoop4Realtime, :whoop4Standard))
-                        GROUP BY ts / 3600
-                    )
-                    SELECT r.ts, r.rrMs, r.srcChannel, r.ord, r.seq FROM rrInterval r
-                    JOIN whoop4HourChoice h ON h.hour = r.ts / 3600
-                    WHERE r.deviceId = :d AND r.ts >= :f AND r.ts <= :t
-                      AND (r.srcChannel IS NULL OR r.srcChannel <> :rrx)
-                      AND ((r.srcChannel = :whoop4Historical AND h.sourceChoice = 1)
-                           OR (r.srcChannel = :whoop4Realtime AND h.sourceChoice = 2)
-                           OR (r.srcChannel = :whoop4Standard AND h.sourceChoice = 3)
-                           OR (r.srcChannel IS NULL AND h.sourceChoice = 4))
-                      AND (r.tsSuspect IS NULL OR r.tsSuspect <> 1)
-                    ORDER BY r.ts ASC, r.ord ASC, r.rrMs ASC, r.seq ASC LIMIT :lim
-                    """
-            } else if strictWhoop5 {
-                sql = """
-                    SELECT ts, rrMs, srcChannel, ord, seq FROM rrInterval
-                    WHERE deviceId = :d AND ts >= :f AND ts <= :t
-                    AND (srcChannel IS NULL OR srcChannel <> :rrx)
-                    AND \(whoop5SourcePredicate)
-                    AND (tsSuspect IS NULL OR tsSuspect <> 1)   -- exclude future-stamped (#1073) and 500 ms fill (#2371) beats
-                    ORDER BY ts ASC, ord ASC, rrMs ASC, seq ASC LIMIT :lim
-                    """
-            } else {
-                // One Oura channel per UTC hour, counted inside the requested window. LEFT JOIN: only
-                // scorable Oura rows create an hour's choice, and NULL / non-Oura rows must pass whether
-                // or not their hour has one. The outer table stays unaliased so its column names read
-                // exactly as in the other branches.
-                sql = """
-                    WITH ouraHourChoice AS MATERIALIZED (
-                        SELECT ts / 3600 AS hour, SUM(srcChannel = 1) > SUM(srcChannel <> 1) AS keepGreen
-                        FROM rrInterval
-                        WHERE deviceId = :d AND ts >= :f AND ts <= :t AND srcChannel IN \(Self.scorableOuraChannels)
-                          AND (tsSuspect IS NULL OR tsSuspect <> 1)
-                        GROUP BY ts / 3600
-                    )
-                    SELECT ts, rrMs, srcChannel, ord, seq FROM rrInterval
-                    LEFT JOIN ouraHourChoice h ON h.hour = rrInterval.ts / 3600
-                    WHERE deviceId = :d AND ts >= :f AND ts <= :t
-                    AND (srcChannel IS NULL OR srcChannel <> :rrx)
-                    AND (srcChannel IS NULL OR srcChannel NOT IN \(Self.scorableOuraChannels)
-                         OR (srcChannel = 1) = h.keepGreen)
-                    AND (tsSuspect IS NULL OR tsSuspect <> 1)   -- exclude future-stamped (#1073) and 500 ms fill (#2371) beats
-                    ORDER BY ts ASC, ord ASC, rrMs ASC, seq ASC LIMIT :lim
-                    """
-            }
-            let rows = try Row.fetchAll(db, sql: sql,
-                                        arguments: ["d": deviceId, "f": from, "t": to,
-                                                    "rrx": RRSourceChannel.spo2Ibi.rawValue,
-                                                    "whoop4Historical": RRSourceChannel.whoop4Historical.rawValue,
-                                                    "whoop4Realtime": RRSourceChannel.whoop4Realtime.rawValue,
-                                                    "whoop4Standard": RRSourceChannel.whoop4Standard.rawValue,
-                                                    "lim": limit])
-                .map { row in
-                    RRInterval(ts: row["ts"], rrMs: row["rrMs"],
-                               srcChannel: (row["srcChannel"] as Int?).flatMap(RRSourceChannel.init(rawValue:)),
-                               ord: row["ord"] as Int?, seq: row["seq"])
-                }
+            let reconciled = RRTransportReconciler.reconcile(rows, whoop5: whoop5)
+                .filter { $0.ts >= from && $0.ts <= to }
             // A ring record served twice is stored twice: each connection anchors on its own SyncTime,
             // so the second copy lands a second or two off the first and misses the row key instead of
             // colliding with it (#2456). Collapsed HERE rather than at one scorer, so every SCORING
             // reader agrees: the damage shows up as a coverage over-count, and coverage is computed
-            // from this read.
-            //
-            // The raw diagnostic export deliberately does NOT come through here and still shows both
-            // copies. That is the point of a raw export, and it is the evidence the duplication was
-            // diagnosed from, so a strap log and the app can legitimately disagree on beat counts.
-            return OuraRedrainCollapse.withoutRedrainedRuns(rows)
+            // from this read. The raw diagnostic export (`rawRrIntervals`) deliberately still shows both.
+            return Array(OuraRedrainCollapse.withoutRedrainedRuns(reconciled).prefix(limit))
         }
     }
 
     /// The diagnostic read: every beat channel except the `spo2Ibi` (0x6E) duplicate, with NO scoring
-    /// selection, so a strap-log count or an export still carries both Oura beat channels as each other's
-    /// cross-check. This is what `rrIntervals` returned before the one-Oura-channel selection. Quarantined
-    /// (`tsSuspect`) beats stay excluded. Twin of Kotlin `WhoopDao.rawRrIntervals` (`RAW_RR_INTERVALS_SQL`).
+    /// selection and no transport reconciliation, so a strap-log count or an export still carries every
+    /// stored observation as each other's cross-check. Quarantined (`tsSuspect`) beats stay excluded.
     ///
-    /// BANKED, on every device, which is not the same as "unchanged" everywhere. For a ring this restores
-    /// what `rr=` counted in every log filed before #2423. For a WHOOP 5 it CHANGES that number, because
-    /// the strict single-transport selection in `rrIntervals` predates #2423: a 5/MG's `rr=` now counts
-    /// every stored transport rather than the one scored. That is deliberate. This read answers what the
-    /// strap banked, and a legacy WHOOP 5 row that cannot be spliced into a scored beat train was still
-    /// banked; one number meaning "banked on a ring, scored on a strap" would be the worse answer. Expect
-    /// a 5/MG's `rr=` to step up once, and to sit above the scored count from then on.
-    ///
-    /// It also does NOT collapse a record the drain served twice (#2456), where `rrIntervals` does. So on
-    /// a redrained night this counts the duplicates and the `hrv diag` line does not, and the two together
-    /// are what shows a redrain happened at all. A strap log and the app disagreeing on beat counts is the
-    /// signal, not a fault.
-    public func rawRrIntervals(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RRInterval] {
-        try syncRead { db in
+    /// It answers what the strap BANKED, not what was scored, so on a WHOOP 5 or a redrained ring night
+    /// (#2456) it counts more than the `hrv diag` line does. A strap log and the app disagreeing on beat
+    /// counts is the signal, not a fault.
+    public nonisolated func rawRrIntervals(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RRInterval] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
-                SELECT ts, rrMs, srcChannel, ord, seq FROM rrInterval
+                SELECT ts, rrMs, srcChannel, transport, ord, seq FROM rrInterval
                 WHERE deviceId = :d AND ts >= :f AND ts <= :t
                 AND (srcChannel IS NULL OR srcChannel <> :rrx)
                 AND (tsSuspect IS NULL OR tsSuspect <> 1)
@@ -615,13 +615,14 @@ extension WhoopStore {
                 .map { row in
                     RRInterval(ts: row["ts"], rrMs: row["rrMs"],
                                srcChannel: (row["srcChannel"] as Int?).flatMap(RRSourceChannel.init(rawValue:)),
+                               transport: (row["transport"] as Int?).flatMap(RRTransport.init(rawValue:)),
                                ord: row["ord"] as Int?, seq: row["seq"])
                 }
         }
     }
 
-    public func events(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [WhoopEvent] {
-        try syncRead { db in
+    public nonisolated func events(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [WhoopEvent] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, kind, payloadJSON FROM event
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -644,7 +645,6 @@ extension WhoopStore {
     /// has to know whether the strap was last seen ON the charger, so it needs the column the existing read
     /// leaves behind rather than a new one.
     ///
-    /// Twin of Kotlin `WhoopDao.latestBattery`.
     public func latestBattery(deviceId: String) async throws -> (ts: Int, soc: Double?, charging: Bool?)? {
         try syncRead { db in
             try Row.fetchOne(db, sql: """
@@ -656,8 +656,8 @@ extension WhoopStore {
         }
     }
 
-    public func batterySamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [BatterySample] {
-        try syncRead { db in
+    public nonisolated func batterySamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [BatterySample] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, soc, mv FROM battery
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -667,8 +667,8 @@ extension WhoopStore {
         }
     }
 
-    public func spo2Samples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [SpO2Sample] {
-        try syncRead { db in
+    public nonisolated func spo2Samples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [SpO2Sample] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, red, ir FROM spo2Sample
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -678,8 +678,8 @@ extension WhoopStore {
         }
     }
 
-    public func skinTempSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [SkinTempSample] {
-        try syncRead { db in
+    public nonisolated func skinTempSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [SkinTempSample] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, raw, aux1Raw, aux2Raw FROM skinTempSample
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -693,8 +693,8 @@ extension WhoopStore {
         }
     }
 
-    public func stepSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [StepSample] {
-        try syncRead { db in
+    public nonisolated func stepSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [StepSample] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, counter, activityClass FROM stepSample
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -743,6 +743,30 @@ extension WhoopStore {
         }
     }
 
+    /// How many migrations the store records as applied (`grdb_migrations`, upstream identifiers included).
+    public func appliedMigrationCount() async throws -> Int {
+        try syncRead { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM grdb_migrations") ?? 0
+        }
+    }
+
+    /// The oldest heart-rate sample of any device, nil on an empty table: where the raw history an analysis
+    /// rebuild can score from begins. Walks the distinct device ids through the primary key, one seek each,
+    /// instead of scanning the table.
+    public func earliestHeartRateSampleTs() async throws -> Int? {
+        try syncRead { db in
+            try Int.fetchOne(db, sql: """
+                WITH RECURSIVE ids(id) AS (
+                    SELECT MIN(deviceId) FROM hrSample
+                    UNION ALL
+                    SELECT (SELECT MIN(deviceId) FROM hrSample WHERE deviceId > ids.id) FROM ids
+                    WHERE ids.id IS NOT NULL)
+                SELECT MIN((SELECT MIN(ts) FROM hrSample WHERE deviceId = ids.id)) FROM ids
+                WHERE ids.id IS NOT NULL
+                """)
+        }
+    }
+
     /// Kotlin twin: `WhoopRepository.stepTimestampCoverage`.
     public func stepTimestampCoverage(deviceId: String, from: Int, to: Int) async throws
         -> (first: Int?, last: Int?) {
@@ -775,8 +799,8 @@ extension WhoopStore {
         }
     }
 
-    public func respSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RespSample] {
-        try syncRead { db in
+    public nonisolated func respSamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [RespSample] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT ts, raw FROM respSample
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
@@ -820,8 +844,8 @@ extension WhoopStore {
         }
     }
 
-    public func streamPresence(deviceId: String, from: Int, to: Int) async throws -> StreamPresence {
-        try syncRead { db in
+    public nonisolated func streamPresence(deviceId: String, from: Int, to: Int) async throws -> StreamPresence {
+        try await asyncRead { db in
             let row = try Row.fetchOne(db, sql: """
                 SELECT
                   EXISTS(SELECT 1 FROM hrSample WHERE deviceId = ? AND ts >= ? AND ts <= ?) AS hr,
@@ -836,8 +860,8 @@ extension WhoopStore {
         }
     }
 
-    public func rawSampleCountsByDevice(from: Int, to: Int) async throws -> [(String, Int)] {
-        try syncRead { db in
+    public nonisolated func rawSampleCountsByDevice(from: Int, to: Int) async throws -> [(String, Int)] {
+        try await asyncRead { db in
             try Row.fetchAll(db, sql: """
                 SELECT deviceId, SUM(n) AS total FROM (
                     SELECT deviceId, COUNT(*) AS n FROM hrSample WHERE ts >= ? AND ts <= ? GROUP BY deviceId
@@ -859,17 +883,24 @@ extension WhoopStore {
         }
     }
 
-    public func gravitySamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [GravitySample] {
-        try syncRead { db in
-            try Row.fetchAll(db, sql: """
+    public nonisolated func gravitySamples(deviceId: String, from: Int, to: Int, limit: Int) async throws -> [GravitySample] {
+        try await asyncRead { db in
+            // A cursor builds each sample as its row is stepped. `Row.fetchAll(...).map` first copied every row
+            // into an array of `Row`s, then built the samples: a whole night of 1 Hz gravity held twice over.
+            // Same rows, same order, same values.
+            let rows = try Row.fetchCursor(db, sql: """
                 SELECT ts, x, y, z, dynAccel FROM gravitySample
                 WHERE deviceId = ? AND ts >= ? AND ts <= ?
                 ORDER BY ts ASC LIMIT ?
                 """, arguments: [deviceId, from, to, limit])
+            var samples: [GravitySample] = []
+            while let row = try rows.next() {
                 // dynAccel (v31) reads back nil for any pre-v31 row and for any WHOOP 4.0 record. The
                 // sleep stager reads x/y/z only — this column is carried, never scored.
-                .map { GravitySample(ts: $0["ts"], x: $0["x"], y: $0["y"], z: $0["z"],
-                                     dynAccel: $0["dynAccel"]) }
+                samples.append(GravitySample(ts: row["ts"], x: row["x"], y: row["y"], z: row["z"],
+                                             dynAccel: row["dynAccel"]))
+            }
+            return samples
         }
     }
 
@@ -885,8 +916,8 @@ extension WhoopStore {
     /// planner materialize that subquery, walking EVERY index entry for the device. On a 746 MB store
     /// (3.1M hrSample rows) the old shape measured 4.3–5.8 s per call and this one 0.01–0.07 s — the
     /// same answer, verified equal for every device id including one with no rows (both NULL).
-    public func latestHRSampleTs(deviceId: String) async throws -> Int? {
-        try syncRead { db in
+    public nonisolated func latestHRSampleTs(deviceId: String) async throws -> Int? {
+        try await asyncRead { db in
             try Int.fetchOne(db, sql: """
                 SELECT MAX(m) FROM (
                     SELECT (SELECT MAX(ts) FROM hrSample WHERE deviceId = ?) AS m
@@ -894,6 +925,19 @@ extension WhoopStore {
                     SELECT (SELECT MAX(ts) FROM ppgHrSample WHERE deviceId = ?)
                 )
                 """, arguments: [deviceId, deviceId])
+        }
+    }
+
+    /// TEMP DIAGNOSTIC (#freeze-investigation) — census of the `hrSample` partitions: one row per
+    /// `deviceId` with its row count and newest timestamp. This is the direct evidence for which source
+    /// actually holds the recent data (strap under `whoop-<uuid>`, imported Apple Health under
+    /// "apple-health", legacy under "my-whoop"), instead of inferring it. Remove with the FREEZE-DIAG block.
+    public nonisolated func diagHrPartitions() async throws -> [(deviceId: String, count: Int, maxTs: Int)] {
+        try await asyncRead { db in
+            try Row.fetchAll(db, sql: """
+                SELECT deviceId, COUNT(*) AS c, COALESCE(MAX(ts), 0) AS m FROM hrSample
+                GROUP BY deviceId ORDER BY c DESC
+                """).map { (deviceId: $0["deviceId"], count: $0["c"], maxTs: $0["m"]) }
         }
     }
 
@@ -917,6 +961,24 @@ extension WhoopStore {
             var out: [String: Int] = [:]
             for (key, table) in Self.rawTableKeys {
                 if let n = try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)") { out[key] = n }
+            }
+            return out
+        }
+    }
+
+    /// Rows per decoded stream table as each table's highest rowid, keyed as `storageRowCounts()`.
+    ///
+    /// One index seek per table instead of a full scan. On a 5.3 GB store (an owner's iPhone, 2026-11-30)
+    /// the exact counts took 34 seconds on a Mac, and the Test Centre report waited for them before it
+    /// showed anything, so "Report a bug with my log" looked like it did nothing. The raw tables are
+    /// append-mostly rowid tables, so the highest rowid equals the count until rows are deleted and stays
+    /// an upper bound after; a footprint diagnostic needs the order of magnitude, not the last row. The
+    /// `WITHOUT ROWID` streams report their insert counter, which is the same kind of upper bound.
+    public func storageRowEstimates() async throws -> [String: Int] {
+        try syncRead { db in
+            var out: [String: Int] = [:]
+            for (key, table) in Self.rawTableKeys {
+                if let n = try? Int.fetchOne(db, sql: "SELECT \(CompactSampleLayout.frontierSQL(table))") { out[key] = n }
             }
             return out
         }
@@ -950,32 +1012,56 @@ extension WhoopStore {
                 guard let rows = known ?? (try? Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")),
                       rows > 0
                 else { continue }
-                let cols = try? Row.fetchAll(db, sql: "PRAGMA table_info(\(table))")
-                guard let cols, !cols.isEmpty else { continue }
-                // Table and column names come from the schema, never from user input, so interpolating
-                // them is safe here in the same way the COUNT above is.
-                // `typeof()` at runtime, not the DECLARED type, and byte length via CAST rather than
-                // LENGTH: SQLite is dynamically typed, so a column declared INTEGER can hold text, and
-                // LENGTH on text counts CHARACTERS while the store spends bytes. Mirrors the expression
-                // Kotlin already uses in `PushSnapshotPreflight.rowEstimateExpression`.
-                let terms = cols.compactMap { c -> String? in
-                    guard let name = c["name"] as String? else { return nil }
-                    let q = "\"\(name)\""
-                    return "(CASE WHEN \(q) IS NULL THEN 0 "
-                        + "WHEN typeof(\(q)) IN ('text','blob') THEN length(CAST(\(q) AS BLOB)) "
-                        + "ELSE 8 END)"
-                }
-                guard !terms.isEmpty else { continue }
-                let sql = "SELECT AVG(n) FROM (SELECT (\(terms.joined(separator: " + "))) AS n "
-                    // Clamped: SQLite reads a NEGATIVE limit as no limit at all, so an unchecked value
-                    // here would full-scan the very tables the sampling exists to avoid scanning.
-                    + "FROM \(table) LIMIT \(max(1, sampleRows)))"
-                if let mean = try? Double.fetchOne(db, sql: sql), mean.isFinite, mean >= 0 {
-                    out[key] = Int((mean * Double(rows)).rounded())
-                }
+                if let bytes = Self.payloadEstimate(db, table: table, rows: rows, sampleRows: sampleRows) { out[key] = bytes }
             }
             return out
         }
+    }
+
+    /// One table's line in the footprint: its key, its rows and, when it has any, its estimated payload.
+    public struct TableFootprint: Sendable, Equatable {
+        public let key: String
+        public let rows: Int
+        public let bytes: Int?
+    }
+
+    /// How many tables `tableFootprint(at:)` answers for.
+    public static var footprintTableCount: Int { rawTableKeys.count }
+
+    /// The estimates of `storageRowEstimates` and `storageByteEstimates` for ONE table, so a caller can show how
+    /// far it is and stop between tables. `nonisolated`: it reads beside the store's own work instead of queueing
+    /// behind a sync. Nil for an index out of range or a table that could not be read; absent is not zero.
+    public nonisolated func tableFootprint(at index: Int) async -> TableFootprint? {
+        guard Self.rawTableKeys.indices.contains(index) else { return nil }
+        let (key, table) = Self.rawTableKeys[index]
+        return try? await asyncRead { db in
+            let rows = try Int.fetchOne(db, sql: "SELECT \(CompactSampleLayout.frontierSQL(table))") ?? 0
+            return TableFootprint(key: key, rows: rows,
+                                  bytes: rows > 0 ? Self.payloadEstimate(db, table: table, rows: rows, sampleRows: 500) : nil)
+        }
+    }
+
+    /// Mean payload of up to `sampleRows` rows times `rows`.
+    private static func payloadEstimate(_ db: Database, table: String, rows: Int, sampleRows: Int) -> Int? {
+        guard let cols = try? Row.fetchAll(db, sql: "PRAGMA table_info(\(table))"), !cols.isEmpty else { return nil }
+        // Table and column names come from the schema, never from user input, so interpolating them is safe here.
+        // `typeof()` at runtime, not the DECLARED type, and byte length via CAST rather than LENGTH: SQLite is
+        // dynamically typed, so a column declared INTEGER can hold text, and LENGTH on text counts CHARACTERS
+        // while the store spends bytes.
+        let terms = cols.compactMap { c -> String? in
+            guard let name = c["name"] as String? else { return nil }
+            let q = "\"\(name)\""
+            return "(CASE WHEN \(q) IS NULL THEN 0 "
+                + "WHEN typeof(\(q)) IN ('text','blob') THEN length(CAST(\(q) AS BLOB)) "
+                + "ELSE 8 END)"
+        }
+        guard !terms.isEmpty else { return nil }
+        let sql = "SELECT AVG(n) FROM (SELECT (\(terms.joined(separator: " + "))) AS n "
+            // Clamped: SQLite reads a NEGATIVE limit as no limit at all, so an unchecked value here would
+            // full-scan the very tables the sampling exists to avoid scanning.
+            + "FROM \(table) LIMIT \(max(1, sampleRows)))"
+        guard let mean = try? Double.fetchOne(db, sql: sql), mean.isFinite, mean >= 0 else { return nil }
+        return Int((mean * Double(rows)).rounded())
     }
 
     /// The decoded stream tables and the key each reports under. The keys are Android's, verbatim.
@@ -986,6 +1072,7 @@ extension WhoopStore {
         ("sleepState", "sleepStateSample"), ("ppgWaveform", "ppgWaveformSample"),
         ("ecgWaveform", "ecgWaveformSample"),
         ("v18Aux", "v18AuxSample"), ("spo2Pct", "spo2PctSample"),
+        ("whoop4Aux", "whoop4AuxSample"),
     ]
 
     /// The raw outbox alone: batch count and total byteSize, with NO decoded-table counting.
@@ -1026,6 +1113,28 @@ extension WhoopStore {
             }
             let outbox = try Self.rawOutbox(db)
             return (decoded, outbox.batches, outbox.bytes)
+        }
+    }
+
+    /// When the strap last delivered history and when it last delivered anything, in unix seconds; nil when never.
+    ///
+    /// History is what only an offload brings (motion and skin temperature, either is enough: a WHOOP 4.0 banks no
+    /// motion stream every minute). Live heart rate keeps arriving over the standard profile while the offload is
+    /// stalled, which is exactly the state `StrapSyncHealth` exists to name. Each MAX seeks the `(deviceId, ts)` key.
+    ///
+    /// `history` and `live` are when the data was recorded, `arrived` is when an offload last stored something new. After
+    /// days apart the two lie days apart: the strap hands over its oldest data first.
+    public func latestStrapTimes(deviceId: String) async throws -> (history: Int?, live: Int?, arrived: Int?) {
+        try syncRead { db in
+            let row = try Row.fetchOne(db, sql: """
+                SELECT MAX(COALESCE((SELECT MAX(ts) FROM gravitySample WHERE deviceId = :d), 0),
+                           COALESCE((SELECT MAX(ts) FROM skinTempSample WHERE deviceId = :d), 0)) AS h,
+                       COALESCE((SELECT MAX(ts) FROM hrSample WHERE deviceId = :d), 0) AS l,
+                       (SELECT value FROM cursors WHERE name = :c) AS a
+                """, arguments: ["d": deviceId, "c": Self.historyArrivedCursor(deviceId: deviceId)])
+            let history: Int = row?["h"] ?? 0
+            let live: Int = row?["l"] ?? 0
+            return (history > 0 ? history : nil, live > 0 ? live : nil, row?["a"])
         }
     }
 }

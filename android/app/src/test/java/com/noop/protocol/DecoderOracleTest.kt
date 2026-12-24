@@ -15,6 +15,7 @@ import com.noop.data.Spo2Row
 import com.noop.data.StepRow
 import com.noop.data.StreamBatch
 import com.noop.data.V18AuxRow
+import com.noop.data.Whoop4AuxRow
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -198,6 +199,7 @@ class DecoderOracleTest {
         "sleep_state" to b.sleepState.size, "ppg_hr" to b.ppgHr.size,
         "ppg_waveform" to b.ppgWaveform.size, "ecg_waveform" to b.ecgWaveform.size,
         "v18_aux" to b.v18Aux.size,
+        "whoop4_aux" to b.whoop4Aux.size,
         "events" to b.events.size, "battery" to b.battery.size,
     )
 
@@ -235,6 +237,7 @@ class DecoderOracleTest {
             // so an all-null row would still make the LIST non-empty and pass this check while saying
             // nothing about a row that carries data.
             "v18_aux" to StreamBatch(v18Aux = listOf(V18AuxRow(1L, recordIndex = 1L))),
+            "whoop4_aux" to StreamBatch(whoop4Aux = listOf(Whoop4AuxRow(1L, beatConfidence = 255))),
             "events" to StreamBatch(events = listOf(EventEntry(1L, "BOOT", "{}"))),
             "battery" to StreamBatch(battery = listOf(BatteryRow(1L, 50.0, 3900))),
         )

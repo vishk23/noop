@@ -63,6 +63,25 @@ final class DayCycleTests: XCTestCase {
                        .syntheticMidnight)
     }
 
+    /// Falling asleep between 6 and 8 puts the fallback midnight more than 40 h after onset. Between the cap
+    /// and that midnight the window must not start after its own end: it stays on the sleep until the
+    /// midnight has passed.
+    func testCappedWindowNeverStartsAfterItsEnd() {
+        let onset = 6 * 3_600 + 1_800                     // 06:30
+        let sleep = DayCycleWindow(id: "sleep", startInclusive: onset, endExclusive: 0,
+                                   displayDay: "1970-01-01", source: .detectedSleep)
+        let fallback = DayCycleResolver.fallbackMidnight(after: onset, offsetSec: 0)
+        XCTAssertEqual(fallback, 2 * 86_400)
+        let now = onset + 41 * 3_600                       // past the 40 h cap, before that midnight
+        let active = DayCycleResolver.activeWindow(mode: .sleepOnset, latestSleep: sleep, now: now, offsetSec: 0)
+        XCTAssertLessThanOrEqual(active.startInclusive, active.endExclusive)
+        XCTAssertEqual(active.source, .detectedSleep)
+        let later = DayCycleResolver.activeWindow(mode: .sleepOnset, latestSleep: sleep, now: fallback + 60,
+                                                  offsetSec: 0)
+        XCTAssertEqual(later.source, .syntheticMidnight)
+        XCTAssertEqual(later.startInclusive, fallback)
+    }
+
     func testCoverageSegmentsPreferPriorityWithoutCrossingDeviceCounters() {
         let window = PhysiologicalSteps.CycleWindow(sleepId: "night", onset: 100, endExclusive: 500)
         let segments = PhysiologicalSteps.ownerSegmentsFromCoverage(window, coverage: [
@@ -73,5 +92,48 @@ final class DayCycleTests: XCTestCase {
             .init(owner: "secondary", onset: 100, endExclusive: 200),
             .init(owner: "active", onset: 200, endExclusive: 500),
         ])
+    }
+
+    /// A night starting before the 20:00 overnight band still opens the day cycle (abhilashvadnala/noop
+    /// e06c7a29d, upstream #2626).
+    func testEarlyBedtimeBeforeOvernightBandStillOpensTheCycle() {
+        let onset = 1_790_106_300 // 2026-09-22T19:45:00Z
+        let end = onset + 8 * 3_600 + 30 * 60
+        XCTAssertFalse(SleepStageTotals.isOvernightOnset(onset, offsetSec: 0))
+        let classified = PhysiologicalSteps.classifyForCycle(
+            [.init(onset: onset, end: end, id: "early")], offsetSec: 0, habitualMidsleepSec: nil)
+        XCTAssertEqual(classified.map(\.kind), [.mainSleep])
+    }
+
+    /// An overnight night still wins over a longer early-evening sleep on the same day.
+    func testAnOvernightNightIsStillPreferredOverAnEarlierLongSleep() {
+        let early = 1_790_085_600 // 2026-09-22T14:00:00Z, four hours
+        let night = 1_790_118_000 // 2026-09-22T23:00:00Z, three and a half hours
+        let classified = PhysiologicalSteps.classifyForCycle(
+            [.init(onset: early, end: early + 4 * 3_600, id: "early"),
+             .init(onset: night, end: night + 3 * 3_600 + 1_800, id: "night")],
+            offsetSec: 0, habitualMidsleepSec: nil)
+        XCTAssertEqual(classified.first { $0.id == "night" }?.kind, .mainSleep)
+        XCTAssertEqual(classified.first { $0.id == "early" }?.kind, .nap)
+    }
+
+    /// A gap of 40 h or more between two main nights closes at local midnight, so the first window does not
+    /// swallow the middle day.
+    func testALongGapBetweenMainNightsClosesAtMidnight() {
+        let nightA = PhysiologicalSteps.CycleBoundary(sleepId: "night-a", onset: 20 * 3_600)
+        let nightC = PhysiologicalSteps.CycleBoundary(sleepId: "night-c", onset: nightA.onset + 2 * 86_400)
+        let closed = DayCycleResolver.boundariesClosingLongGaps([nightA, nightC], offsetSec: 0)
+        let synthetic = closed.filter { $0.sleepId.hasPrefix("synthetic:") }
+        XCTAssertEqual(synthetic.map(\.onset), [DayCycleResolver.fallbackMidnight(after: nightA.onset, offsetSec: 0)])
+        let windows = PhysiologicalSteps.cycleWindows(closed, now: nightC.onset + 12 * 3_600)
+        let windowA = try! XCTUnwrap(windows.first { $0.sleepId == "night-a" })
+        XCTAssertEqual(windowA.endExclusive, synthetic[0].onset)
+        XCTAssertLessThan(windowA.endExclusive - windowA.onset, DayCycleResolver.absoluteMaxOpenSeconds)
+    }
+
+    /// Ordinary consecutive nights get no synthetic boundary.
+    func testConsecutiveNightsGetNoSyntheticBoundary() {
+        let nights = (0..<3).map { PhysiologicalSteps.CycleBoundary(sleepId: "n\($0)", onset: $0 * 86_400 + 22 * 3_600) }
+        XCTAssertEqual(DayCycleResolver.boundariesClosingLongGaps(nights, offsetSec: 0), nights)
     }
 }

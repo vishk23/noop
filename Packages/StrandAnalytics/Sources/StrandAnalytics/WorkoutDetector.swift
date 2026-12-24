@@ -24,16 +24,31 @@ public struct UserProfile: Equatable, Sendable {
     public var heightCm: Double
     public var age: Double
     public var sex: String   // "male" | "female" | "nonbinary"
+    /// Optional user-tested/manual maximum heart rate. Consumers fall back to `MaxHeartRate` (Gellish from age) only when nil.
+    public var maxHR: Double?
     /// Counter ticks per real step for the @57 motion counter (#139). The WHOOP 5/MG
     /// counter overcounts and its true tick rate is unknown, so the daily-steps total
     /// divides by this. 1.0 = raw pass-through (default); the engine clamps ≥ 0.5.
     public var stepTicksPerStep: Double
+    /// The basal formula `Calories.bmrKcalPerDay(profile:)` evaluates. Harris–Benedict by default so a
+    /// profile built without one keeps the rate it always had; the app passes the wearer's choice.
+    public var basalFormula: BasalFormula
+    /// Body fat in force on the day this profile describes, for Katch–McArdle. Nil = no reading.
+    public var bodyFatPercent: Double?
+    /// A measured resting rate's ratio to Mifflin–St Jeor (`MeasuredRestingRate.factor`), for `.measured`.
+    public var measuredBasalFactor: Double?
     public init(weightKg: Double = 70.0, heightCm: Double = 170.0,
                 age: Double = 30.0, sex: String = "nonbinary",
-                stepTicksPerStep: Double = 1.0) {
+                stepTicksPerStep: Double = 1.0, maxHR: Double? = nil,
+                basalFormula: BasalFormula = .revisedHarrisBenedict, bodyFatPercent: Double? = nil,
+                measuredBasalFactor: Double? = nil) {
+        self.measuredBasalFactor = measuredBasalFactor
         self.weightKg = weightKg; self.heightCm = heightCm
         self.age = age; self.sex = sex
         self.stepTicksPerStep = stepTicksPerStep
+        self.maxHR = maxHR
+        self.basalFormula = basalFormula
+        self.bodyFatPercent = bodyFatPercent
     }
 
     /// Every stored field, for a cache key that must change when the profile does (the per-cycle load
@@ -42,6 +57,9 @@ public struct UserProfile: Equatable, Sendable {
     /// bit pattern, so the key is exact and locale-free. Twin of Kotlin `UserProfile.cacheKey`.
     public var cacheKey: String {
         "w=\(weightKg.bitPattern),h=\(heightCm.bitPattern),a=\(age.bitPattern),s=\(sex),t=\(stepTicksPerStep.bitPattern)"
+            + ",b=\(basalFormula.rawValue),f=\(bodyFatPercent?.bitPattern.description ?? "-")"
+            // Only when set, so every profile without a measurement keeps the key it always had.
+            + (measuredBasalFactor.map { ",m=\($0.bitPattern)" } ?? "")
     }
 }
 
@@ -59,7 +77,7 @@ public struct ExerciseSession: Equatable, Sendable {
     public let avgHRRPct: Double?
     /// Effective HRmax used for zone math (bpm), or nil.
     public let hrmax: Double?
-    /// "caller" | "observed" | "tanaka" | "unknown".
+    /// "caller", or the `MaxHeartRate.Source` word when the detector resolved it ("gellish" | "default").
     public let hrmaxSource: String
     public let caloriesKcal: Double?
     public let caloriesKJ: Double?
@@ -352,9 +370,14 @@ public enum WorkoutDetector {
     /// always lands HR samples in the gap (the strap streams 1 Hz), so it fails the
     /// elevation test and the two workouts stay separate. Runs must arrive sorted by
     /// start (they do — built from a sorted timeline).
+    ///
+    /// A gap that overlaps one of `hrBreaks` (#84: a long run of WHOOP 4.0 HR seconds with no beats behind
+    /// them, `HRBeatSupport`) is never bridged: its HR was left out because it is not trusted, so the empty
+    /// gap is missing data that ends the span, not a dropout inside one.
     static func bridgeRuns(_ runs: [(Int, Int)],
                            hrSeg: [(ts: Int, bpm: Double)],
-                           hrFloor: Double) -> [(Int, Int)] {
+                           hrFloor: Double,
+                           hrBreaks: [ClosedRange<Int>] = []) -> [(Int, Int)] {
         guard runs.count > 1 else { return runs }
         var merged: [(Int, Int)] = []
         var curStart = runs[0].0
@@ -362,7 +385,8 @@ public enum WorkoutDetector {
         for next in runs.dropFirst() {
             let gap = Double(next.0 - curEnd)
             var bridge = false
-            if gap <= bridgeGapS {
+            if gap <= bridgeGapS,
+               !HRBeatSupport.breakOverlaps(hrBreaks, from: curEnd + 1, to: next.0 - 1) {
                 // HR samples strictly between the two runs (the lull itself).
                 let gapHR = hrSeg.filter { $0.ts > curEnd && $0.ts < next.0 }.map { $0.bpm }
                 if gapHR.isEmpty {
@@ -414,21 +438,33 @@ public enum WorkoutDetector {
     ///   - hr: heart-rate stream (required; empty → []).
     ///   - gravity: gravity stream (required; empty → []).
     ///   - restingHR: day resting-HR baseline (bpm). nil → derived as the 10th
-    ///     percentile of the day's HR.
+    ///     percentile of the day's HR. Decides where a bout begins and whether it qualifies.
+    ///   - effortRestingHR: the resting HR a found bout is scored against (`EffortRestingHR`): its Effort,
+    ///     zones and mean intensity. nil → `restingHR`'s value. Detection itself never reads it, so a bout
+    ///     is found exactly as before and only measured on Effort's yardstick.
     ///   - maxHR: HRmax (bpm). nil → estimated via StrainScorer.estimateHRmax.
-    ///   - age: used only for the Tanaka fallback when maxHR is nil.
+    ///   - age: used only for the `MaxHeartRate` fallback when maxHR is nil.
     ///   - profile: when provided, per-bout calories are estimated.
+    /// The sport a bout is priced as: the detector sees heart rate and motion, never what the activity
+    /// was, so a bout takes the generic curve and, without a ceiling, the table's unnamed-session MET.
+    static let detectedSport = "detected"
+
     public static func detect(hr: [HRSample],
                               gravity: [GravitySample],
                               restingHR: Double? = nil,
+                              effortRestingHR: Double? = nil,
                               maxHR: Double? = nil,
                               age: Double? = nil,
                               profile: UserProfile? = nil,
-                              // #1545: TRIMP recipe for each bout's Effort. Defaults to Edwards so every
-                              // existing caller and test is byte-identical; the app threads the user's
-                              // choice so a bout and the day it sits in are never scored by different
-                              // recipes, which would be worse than either one being "wrong".
-                              effortMethod: StrainScorer.Method = .edwards,
+                              // The day's aerobic ceiling (`PeakMETResolver`), so a detected bout is
+                              // priced on the curve the day's energy model uses. Nil prices it from the
+                              // table MET of an unnamed session.
+                              peakMET: Double? = nil,
+                              // #84: runs of WHOOP 4.0 HR seconds without beat support
+                              // (`HRBeatSupport.gate(...).breaks`), ascending. `hr` should already be the
+                              // gated HR. No motion inside a break counts as active, and no run or bridge
+                              // spans one. Empty (the default) keeps every existing caller byte-identical.
+                              hrBreaks: [ClosedRange<Int>] = [],
                               // #1545: receives the gate-by-gate counts for THIS call. nil (the default)
                               // keeps every existing caller and test byte-identical — nothing is computed
                               // that the detector was not already computing, the counters just record it.
@@ -446,18 +482,21 @@ public enum WorkoutDetector {
         if hrSeg.isEmpty || motion.isEmpty { return [] }
 
         let restHR = restingHR ?? deriveRestingHR(hrSeg)
+        let scoreRestHR = effortRestingHR ?? restHR
         let hrFloor = restHR + hrMarginBPM
         f.restingHR = restHR
         f.hrFloor = hrFloor
 
+        // The day's value from the caller; without one, the same resolver the day would use. The detector's
+        // own observed-percentile estimate is gone (#2438 step 0): a bout must be held to its day's maximum.
         let effMaxHR: Double?
         let hrmaxSource: String
         if let m = maxHR {
             effMaxHR = m; hrmaxSource = "caller"
         } else {
-            let (est, src) = StrainScorer.estimateHRmax(hrSeg.map { $0.bpm }, age: age)
-            effMaxHR = est == 0.0 ? nil : est
-            hrmaxSource = src
+            let resolved = MaxHeartRate.resolve(override: nil, age: age ?? 0)
+            effMaxHR = resolved.bpm
+            hrmaxSource = resolved.source.rawValue
         }
 
         let hrTs = hrSeg.map { $0.ts }
@@ -473,6 +512,9 @@ public enum WorkoutDetector {
             // Split the HR rejection two ways: no sample within tolerance is a SENSOR GAP, a sample at or
             // below the floor is a body that simply was not working. They read identically in a bout count
             // of zero and call for opposite responses.
+            // #84: inside a break the HR was left out as untrusted; a neighbour within tolerance must not
+            // stand in for it. Counted as missing HR, which is what it is.
+            if HRBeatSupport.breakOverlaps(hrBreaks, from: p.ts, to: p.ts) { f.hrMissing += 1; continue }
             guard let bpm = nearest(hrTs, hrBpm, p.ts, alignToleranceS) else { f.hrMissing += 1; continue }
             guard bpm > hrFloor else { f.hrTooLow += 1; continue }
             activeTs.append(p.ts)
@@ -485,7 +527,10 @@ public enum WorkoutDetector {
         var runStart = activeTs[0]
         var prev = activeTs[0]
         for ts in activeTs.dropFirst() {
-            if Double(ts - prev) > mergeGapS { runs.append((runStart, prev)); runStart = ts }
+            if Double(ts - prev) > mergeGapS
+                || HRBeatSupport.breakOverlaps(hrBreaks, from: prev + 1, to: ts - 1) {
+                runs.append((runStart, prev)); runStart = ts
+            }
             prev = ts
         }
         runs.append((runStart, prev))
@@ -494,7 +539,7 @@ public enum WorkoutDetector {
         // Second pass (#303): bridge adjacent runs across a brief, still-elevated-HR
         // lull so a sustained effort isn't shattered by coasting / junctions / sensor
         // gaps. Runs over a genuine rest (HR falls to resting) are NOT bridged.
-        runs = bridgeRuns(runs, hrSeg: hrSeg, hrFloor: hrFloor)
+        runs = bridgeRuns(runs, hrSeg: hrSeg, hrFloor: hrFloor, hrBreaks: hrBreaks)
         f.bridged = runs.count
         // Measured on the BRIDGED runs, before any qualification gate: this is the shape of what the
         // detector was offered, which is the thing a `kept=0` day has to be judged against.
@@ -515,22 +560,28 @@ public enum WorkoutDetector {
             let core = hrSeg.filter { $0.ts >= start && $0.ts <= end }
             if core.isEmpty { f.droppedNoHR += 1; continue }
 
-            var zonePct: [Int: Double] = [:]
-            var avgHRR: Double? = nil
+            // Qualified on the detection baseline, described on Effort's (`effortRestingHR`).
+            var gate: ([Int: Double], Double?) = ([:], nil)
             if let m = effMaxHR, m > restHR {
-                (zonePct, avgHRR) = boutIntensity(core, restingHR: restHR, maxHR: m)
+                gate = boutIntensity(core, restingHR: restHR, maxHR: m)
             }
 
             // Intensity qualification: require ≥ MIN_INTENSITY_Z2PLUS in zone 2+.
-            if !zonePct.isEmpty {
-                let z2plus = (2...5).reduce(0.0) { $0 + (zonePct[$1] ?? 0.0) } / 100.0
+            if !gate.0.isEmpty {
+                let z2plus = (2...5).reduce(0.0) { $0 + (gate.0[$1] ?? 0.0) } / 100.0
                 if z2plus < minIntensityZ2Plus { f.droppedLowIntensity += 1; continue }
+            }
+            var (zonePct, avgHRR) = gate
+            if scoreRestHR != restHR {
+                (zonePct, avgHRR) = effMaxHR.map { boutIntensity(core, restingHR: scoreRestHR, maxHR: $0) } ?? ([:], nil)
             }
 
             // Qualified → back-date the start over the warm-up and report stats on the full window (#148).
             // Never back-date past the previous run's end: a continuous-motion stretch whose HR dipped to
             // resting BETWEEN two efforts (so bridgeRuns kept them separate) must not overlap the earlier one.
-            let floor = idx > 0 ? runs[idx - 1].1 + 1 : Int.min
+            // Nor back over a break (#84): the warm-up search must not reach into untrusted HR.
+            let floor = max(idx > 0 ? runs[idx - 1].1 + 1 : Int.min,
+                            HRBeatSupport.lastBreakEnd(before: start, in: hrBreaks).map { $0 + 1 } ?? Int.min)
             let effStart = max(Self.backdatedStart(start, motionTs, smooth), floor)
             let window = hrSeg.filter { $0.ts >= effStart && $0.ts <= end }
             if window.isEmpty { f.droppedNoHR += 1; continue }
@@ -540,16 +591,18 @@ public enum WorkoutDetector {
             var kcal: Double? = nil
             var kj: Double? = nil
             if let profile = profile {
-                let (k, j) = Calories.estimateBoutCalories(hrSamples, profile: profile,
-                                                           hrmax: effMaxHR, restingHR: restHR)
-                kcal = k; kj = j
+                let k = WorkoutEnergyEstimate.boutKcal(hrSamples, sport: detectedSport, profile: profile,
+                                                       hrMax: effMaxHR, restingHR: restHR,
+                                                       peakMET: peakMET)
+                kcal = k; kj = k * 4.184
             }
 
             guard !bpms.isEmpty else { f.droppedNoHR += 1; continue }   // degenerate bout, no HR samples
             let avg = bpms.reduce(0, +) / Double(bpms.count)
             let peak = Int(bpms.max()!.rounded())
-            let strain = StrainScorer.strain(hrSamples, maxHR: effMaxHR, restingHR: restHR,
-                                             method: effortMethod, sex: profile?.sex ?? "male")
+            // A bout is a workout: its time below 50 % HRR counts too (#2438).
+            let strain = StrainScorer.strain(hrSamples, maxHR: effMaxHR, restingHR: scoreRestHR,
+                                             lowIntensity: .counted)
 
             sessions.append(ExerciseSession(
                 start: effStart, end: end, avgHR: avg, peakHR: peak, strain: strain,
@@ -664,9 +717,52 @@ public enum Calories {
     }
 
     static func restingKcalPerS(_ c: Coeffs, weightKg: Double, heightCm: Double, age: Double) -> Double {
+        max(0.0, bmrKcalPerDay(c, weightKg: weightKg, heightCm: heightCm, age: age)) / 86_400.0
+    }
+
+    /// The revised Harris–Benedict basal metabolic rate for a WHOLE day (kcal/24 h).
+    ///
+    /// Split out of `restingKcalPerS`, which has always computed exactly this and then divided by
+    /// 86 400 — so this is not a new formula, it is the same one at its natural unit. That matters:
+    /// NOOP must have ONE basal rate. A second formula anywhere would let two screens disagree about
+    /// the same body.
+    ///
+    /// APPROXIMATE, like everything in this file: a population regression on age/sex/height/weight,
+    /// not a measurement of this person's metabolism.
+    static func bmrKcalPerDay(_ c: Coeffs, weightKg: Double, heightCm: Double, age: Double) -> Double {
         let heightM = heightCm / 100.0
-        let bmr = c.restingAlpha + c.restingWeight * weightKg + c.restingHeight * heightM - c.restingAge * age
-        return max(0.0, bmr) / 86_400.0
+        return c.restingAlpha + c.restingWeight * weightKg + c.restingHeight * heightM - c.restingAge * age
+    }
+
+    /// The whole-day BMR for a profile, with the same defaults `estimateDayCalories` applies to a
+    /// blank profile (70 kg / 170 cm / 30 y). Nil when the profile carries no usable body data at
+    /// all — an invented basal rate is worse than an absent one, because everything downstream
+    /// (total burn, maintenance, a calorie target) would inherit the invention silently.
+    ///
+    /// `public`: the EnergyEngine is the first caller outside this file, and it must not re-derive
+    /// the formula.
+    ///
+    /// Evaluates `profile.basalFormula` (`BasalRate`). Every energy path — the day total, the strap
+    /// bucket model, the day's timeline, a session's tile — reads the basal rate through here, so one
+    /// choice reaches all of them; before this the Energy Plan's formula choice changed only the
+    /// Energy Plan. Katch–McArdle without a body-fat reading in force falls back to Mifflin–St Jeor,
+    /// the more accurate of the two height-and-weight regressions, rather than returning nothing.
+    public static func bmrKcalPerDay(profile: UserProfile) -> Double? {
+        guard profile.weightKg > 0, profile.heightCm > 0, profile.age > 0 else { return nil }
+        // Katch–McArdle without a body-fat reading, or "measured" without a measurement, falls back to
+        // Mifflin–St Jeor rather than to nothing.
+        let formula: BasalFormula
+        switch profile.basalFormula {
+        case .katchMcArdle where profile.bodyFatPercent == nil: formula = .mifflinStJeor
+        case .measured where profile.measuredBasalFactor == nil: formula = .mifflinStJeor
+        default: formula = profile.basalFormula
+        }
+        return BasalRate.kcalPerDay(formula, weightKg: profile.weightKg, heightCm: profile.heightCm,
+                                    age: profile.age, sex: profile.sex,
+                                    bodyFatPercent: profile.bodyFatPercent,
+                                    measuredFactor: profile.measuredBasalFactor)
+            ?? BasalRate.kcalPerDay(.mifflinStJeor, weightKg: profile.weightKg,
+                                    heightCm: profile.heightCm, age: profile.age, sex: profile.sex)
     }
 
     /// Uth–Sørensen VO2max estimate (ml·kg⁻¹·min⁻¹) ≈ 15.3 · HRmax / HRrest. Returns nil when no
@@ -750,6 +846,39 @@ public enum Calories {
             }
         }
         return (totalKcal, totalKcal * 4.184)
+    }
+
+    /// Gross bout energy from a stored AVERAGE heart rate, for a session whose sample series is not
+    /// worth reading.
+    ///
+    /// Same Keytel rate and same activity gate as `estimateBoutCalories`, evaluated once at the mean
+    /// instead of per sample. It is the weaker of the two and deliberately so: a session's average
+    /// flattens the intervals inside it, and Keytel is not linear in heart rate, so a hard interval
+    /// workout comes out low here. It exists for the callers that already HOLD an average — the
+    /// workout list reconciles one onto every row — and for whom reading the window again would mean
+    /// a per-session query on a path that already has a documented cost problem.
+    ///
+    /// Gross, like its sibling: below the activity gate the whole window is priced at the resting
+    /// rate, above it at the exercise rate, and neither subtracts the resting share.
+    public static func estimateBoutCalories(averageHR: Int, durationSeconds: Double,
+                                            profile: UserProfile,
+                                            hrmax: Double?, restingHR: Double?) -> Double? {
+        guard durationSeconds > 0, durationSeconds.isFinite, averageHR > 0 else { return nil }
+        let weightKg = profile.weightKg > 0 ? profile.weightKg : 70.0
+        let heightCm = profile.heightCm > 0 ? profile.heightCm : 170.0
+        let age = profile.age > 0 ? profile.age : 30.0
+        let coeffs = resolveCoeffs(profile.sex)
+        let effHRmax = hrmax ?? 220.0
+        let effResting = restingHR ?? 60.0
+        let activeThreshold = effResting + activeHRRFraction * (effHRmax - effResting)
+        let bpm = Double(averageHR)
+        guard bpm >= activeThreshold else {
+            return restingKcalPerS(coeffs, weightKg: weightKg, heightCm: heightCm, age: age)
+                * durationSeconds
+        }
+        let vo2max = vo2maxFor(hrmax: effHRmax, restingHR: restingHR)
+        return activeKcalPerS(coeffs, hr: bpm, hrmax: effHRmax, weightKg: weightKg, age: age,
+                              vo2max: vo2max) * durationSeconds
     }
 
     /// APPROXIMATE whole-day resting + active energy estimate from the full day's HR samples.

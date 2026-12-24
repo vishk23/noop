@@ -229,12 +229,17 @@ extension WhoopStore {
                     evict.append(rowid)
                 }
             }
-            if !evict.isEmpty {
-                let placeholders = evict.map { _ in "?" }.joined(separator: ",")
+            // In chunks: one SQL variable per row, and a backlog past the connection's variable limit
+            // (32,766 by default) failed the whole prune, so the outbox never shrank again.
+            var start = 0
+            while start < evict.count {
+                let chunk = evict[start..<min(start + 500, evict.count)]
+                let placeholders = chunk.map { _ in "?" }.joined(separator: ",")
                 try db.execute(
                     sql: "DELETE FROM rawBatch WHERE rowid IN (\(placeholders))",
-                    arguments: StatementArguments(evict))
+                    arguments: StatementArguments(Array(chunk)))
                 pruned += db.changesCount
+                start += 500
             }
             return pruned
         }

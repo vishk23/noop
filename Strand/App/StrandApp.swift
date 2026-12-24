@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import StrandDesign
 import UserNotifications
@@ -5,6 +6,27 @@ import UserNotifications
 @main
 struct StrandApp: App {
     init() {
+        // The scores' translated names, when the wearer chose them, before anything reads a string (`ScoreNaming`).
+        ScoreNamesBundle.installIfChosen()
+        #if os(iOS)
+        // The widgets read the switch from the App Group, so they name the scores as the app does.
+        UserDefaults(suiteName: WidgetSnapshot.suiteName)?.set(ScoreNaming.inAppLanguage(), forKey: ScoreNaming.inAppLanguageKey)
+        #endif
+
+        // A restore stages the coach's own backup entry and the next launch applies it — here, before
+        // any coach store exists whose in-memory state would be written back over it (`CoachBackup`).
+        // Idempotent and silent: with nothing staged this does nothing at all.
+        CoachBackup.applyStagedRestoreIfPresent()
+
+        // One-time migration off the retired card/button/both Coach-entry picker onto the three
+        // independent entry toggles (banner/header-icon/floating-button). No-op after the first launch
+        // that has them. Must run before any Today/RootTabView reads its @AppStorage default.
+        CoachEntryPrefs.migrateIfNeeded()
+
+        // One-time migration of the retired Liquid-on/off bool onto the four-way dashboard style
+        // (Classic/Liquid/Trends/Overview). Must run before any Today host reads its @AppStorage.
+        TodayDashboardStyle.migrateLegacyBoolIfNeeded()
+
         // #1008: pin the pre-change Overnight-only default for existing installs before
         // anything reads it. Idempotent; a no-op on fresh installs and after the first launch.
         PuffinExperiment.migrateContinuousHrvOvernightDefault()
@@ -22,13 +44,24 @@ struct StrandApp: App {
         // Foreground presentation: without a delegate, macOS suppresses a notification's banner while the
         // app is frontmost, so a reminder tested with NOOP open would show nothing. Mirrors iOS.
         UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
-        // K5: tapping a scheduled morning-brief notification routes to Coach via the shared NavRouter.
+        // Register the check-in's action buttons before any notification can arrive — a category a
+        // notification names but nobody registered simply shows no buttons, silently.
+        CoachCheckIn.registerCategory()
+        GoalEventNotifier.registerCategory()
+        ActivitySuggestionNotifier.registerCategories()
+        JournalReminder.registerCategory()
+        // A tapped notification opens its page through the shared NavRouter.
         let router = NavRouter()
         _router = StateObject(wrappedValue: router)
-        NotificationPresenter.shared.onCoachBriefTapped = { [weak router] in router?.openCoach() }
+        NotificationPresenter.shared.onTapped = { [weak router] tap in
+            Task { @MainActor in router?.open(notification: tap) }
+        }
+        JournalReminder.refresh()
     }
 
-    @StateObject private var model = AppModel()
+    /// Held, not observed (`AppModelOwner`): the views that show the model's state observe it themselves.
+    @StateObject private var owner = AppModelOwner()
+    private var model: AppModel { owner.model }
     /// Shared cross-screen navigation hook (e.g. Live → Devices). The macOS shell (`RootView`)
     /// observes it and drives the sidebar selection.
     @StateObject private var router: NavRouter
@@ -37,19 +70,22 @@ struct StrandApp: App {
     @Environment(\.scenePhase) private var scenePhase
     /// Appearance preference (System/Light/Dark). Default follows the OS; the Settings picker writes it.
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
-    /// Chart data-colour style (Titanium / Classic throwback). Re-colours gauges + charts.
-    @AppStorage(ChartStyle.storageKey) private var chartStyleRaw = ChartStyle.titanium.rawValue
-    /// Chrome accent colour (mint / WHOOP blue / custom). Chrome only — never the data colour worlds.
-    @AppStorage(AccentColor.storageKey) private var accentRaw = AccentColor.mint.rawValue
+    /// Chart data-colour style (Apple Health by default). Re-colours gauges and charts.
+    @AppStorage(ChartStyle.storageKey) private var chartStyleRaw = ChartStyle.health.rawValue
+    /// Chrome accent colour (system blue / mint / WHOOP blue / custom). Chrome only — never data colours.
+    @AppStorage(AccentColor.storageKey) private var accentRaw = AccentColor.systemBlue.rawValue
     @AppStorage(AccentColor.customHexKey) private var accentCustomHex = AccentColor.defaultCustomHex
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.liveHR)
                 .environmentObject(model.ble)   // #334: Today pull-to-sync reads BLEManager (no HR churn)
                 .environmentObject(model.live)
                 .environmentObject(model.repo)
+                .environmentObject(model.session)
+                .dashboardPresentationScope(model: model)
                 .environmentObject(model.profile)
                 .environmentObject(model.behavior)
                 .environmentObject(model.intelligence)
@@ -76,27 +112,63 @@ struct StrandApp: App {
                 // a safe no-op on rapid re-focusing. Mirrors the iOS scenePhase == .active handler.
                 // Single-param form (not the two-param `{ _, phase in }`) — that overload needs macOS 14,
                 // this target is macOS 13.
+                // Quitting a Mac app need not pass through `.background`, so the stress check-in's outstanding
+                // state is also written as the process ends (it is otherwise written at most once a minute).
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    model.saveStressState()
+                }
                 .onChange(of: scenePhase) { phase in
-                    if phase == .active { model.ble.requestSync(.foreground) }
+                    if phase == .background { model.saveStressState() }
+                    if phase == .active {
+                        model.ble.requestSync(.foreground)
+                        // Re-learn the wake-time-tracking check-in from fresh sleep. No-op unless the
+                        // check-in is on and set to .afterWake; keeps the repeating trigger in step with
+                        // the user's actual wake time rather than a clock time that drifts.
+                        Task { await CoachCheckIn.refreshDynamicScheduleIfNeeded(repo: model.repo) }
+                        // The dial governs every notification (decision 3): plan the reminders again when it changed.
+                        Task { await VoiceGate.refresh() }
+                        Task {
+                            await PlanReconciliationCoordinator.reconcile(repo: model.repo)
+                            await GoalTrackingStore.shared.refresh(repo: model.repo)
+                        }
+                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 820)
+        .commands {
+            // Goals sit right under Today in the sidebar; Command-3 reaches them from anywhere (goals
+            // plan §2a). On the goals page itself Command-N starts a new goal.
+            CommandGroup(after: .sidebar) {
+                Button("Goals") { router.openGoals() }
+                    .keyboardShortcut("3", modifiers: .command)
+            }
+        }
 
         // Menu-bar extra: glanceable live HR + a compact popover.
         MenuBarExtra {
             MenuBarContent()
                 .environmentObject(model)
+                .environmentObject(model.liveHR)
                 .environmentObject(model.repo)
+                .dashboardPresentationScope(model: model)
                 .environmentObject(model.live)
                 .environment(\.locale, AppLanguage.activeLocale)
         } label: {
-            MenuBarLabel()
-                .environmentObject(model)
-                .environmentObject(model.repo)
-                .environmentObject(model.live)
+            MenuBarLabel(model: model)
                 .environment(\.locale, AppLanguage.activeLocale)
         }
         .menuBarExtraStyle(.window)
     }
+}
+
+/// Keeps the one `AppModel` for the life of the app without the app's scenes observing it.
+///
+/// A scene that observes the model is re-evaluated on each of its published changes, and every re-evaluation renders
+/// the menu-bar label into the status item again, which repaints the item in every menu bar (`MenuBarReading`). The
+/// scene body reads only the model's subsystems, which are `let`s, never its published state, so observing it bought
+/// nothing. An owner that never publishes keeps `@StateObject`'s guarantee that the model is built once.
+@MainActor
+private final class AppModelOwner: ObservableObject {
+    let model = AppModel()
 }

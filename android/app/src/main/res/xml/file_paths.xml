@@ -9,4 +9,8 @@
     <cache-path name="reports" path="reports/" />
     <cache-path name="exports" path="exports/" />
     <cache-path name="recaps" path="recaps/" />
+    <!-- food/ : the nutrition-label photo read on the phone and deleted after (ForgeFoodScan) -->
+    <cache-path name="food" path="food/" />
+    <!-- coach-camera/ : a photo taken for the coach chat, read once and copied into the chat's own store -->
+    <cache-path name="coach-camera" path="coach-camera/" />
 </paths>

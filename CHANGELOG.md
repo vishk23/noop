@@ -17,126 +17,192 @@ approximate; downloads are on the [Releases](https://github.com/NoopApp/noop/rel
 
 ---
 
-## 12.0.0: Today your way, heart rate any app can read, and Italian (all platforms)
+## Unreleased: German wording corrected throughout
 
-A major release about choice and about honesty. Today can be drawn two different ways, a WHOOP 4.0 can
-hand its heart rate to any app on your phone, daytime stress is measured against your own baseline
-rather than a population's, and NOOP speaks a tenth language. Behind that, a long run of readouts that
-had been claiming slightly more than they could attribute now say only what they know.
+- **A tester went through the German catalogue by hand.** Pilleus corrected what an automatic pass had
+  got wrong: “GEBÜHR” where Charge was meant, “Zollbetrag” for a custom amount, “Name des Unternehmens”
+  for renaming an entry, “Drehzahl” for speed, “Jede Partitur trägt ein Ehrlichkeitslabel” for a score's
+  honesty label, six changelog titles reading “Polnisch” (the language) where polish was meant, and a
+  number of strings and sentence fragments left in English.
+- **Wording only.** No number, threshold, unit or stored value changes; the same strings in the Apple
+  catalogue were corrected with them, so the two platforms read the same.
+- Thanks to Pilleus for the pass.
 
-**Today, drawn your way**
+**Analysis migration required: no.** Translated text only; no scoring, window, precedence or stored
+value is touched.
 
-- **Ring gauges or liquid vessels (#2311, #2320, thanks @andigandhi).** Today's gauges can be rings or
-  the liquid vessels, chosen per device, on Android and on Apple. Reduce Motion is honoured in both.
-- **The hero ring, cleaned up (#2410, #2374, #2421, thanks @mailingjash).** It draws flat rather than
-  through a bloom stand-in, its label sits centred on the ring rather than beside it, and the active
-  strap's own battery appears in the Liquid header.
-- **Nothing redraws while nothing moves (#2444, thanks @UtkuDenizAltiok),** so the sky and the rings
-  stop re-rendering between ticks.
-- **A Today-only Key Metrics view (#2601, thanks @kavemang),** and the Key Metrics header no longer
-  names a window it is not drawing (#2377, thanks @andremiliano).
-- **Swipe the day the same way on both platforms (#2379, thanks @andremiliano).**
+## Unreleased: Clearer iPhone navigation and adaptive surfaces
 
-**Your strap's heart rate, in any app**
+- **More and Settings now use page-based groups.** Profile stays at the top, common destinations remain
+  one tap away, and every existing setting is still reachable and searchable without repeating the
+  word “Settings” throughout search results.
+- **Cards and hero surfaces respond to their surroundings.** Grouped settings lose the heavy grey
+  outline, the Liquid hero adapts its edge to appearance, transparency and contrast settings, and
+  warning text uses a high-contrast foreground while amber remains available for fills and accents.
+- **Dense screens disclose detail when it is useful.** Device caveats, pairing help, workout filters and
+  secondary comparisons remain available without competing with the primary status or action.
+- **Cards have four kinds.** Navigation cards rest on their fill alone, data cards lose the grey rim
+  in light mode and keep a soft shadow, hero cards keep their adaptive edge, and warning cards carry a
+  thin rim in their own tint. Transparent cards get a hairline back so their edge survives, and
+  Increase Contrast strengthens the edge of every kind. Dark appearance and macOS are unchanged.
+- **Accent colours stay readable as text.** Yellow, orange and green labels on light cards are darkened
+  to at least 4.5:1 contrast; the bright accents remain for fills, rings and dots.
+- **Explore shows each measurement once.** A measurement available from several sources has one row
+  with its sources as chips, and the Energy introduction shows its three routes with icons.
+- **The Liquid hero is a white card in light appearance.** The grey block behind the rings is gone on the
+  plain canvas, with or without card transparency; with a sky or photograph behind the cards, and in dark
+  appearance, the hero keeps its dark glass. Today cards and metric tiles lose their grey rim, share one
+  softer shadow, and the progress tracks lose their outline in light appearance.
+- **Pink is reserved for heart rate.** Weight uses the body-measurement purple and run-down or alert
+  states use the status red.
 
-- **Direct Bluetooth heart-rate broadcast on WHOOP 4.0 (#2400, thanks @don86nl).** A 4.0 can advertise
-  the standard heart-rate profile, so another app on your phone reads it live. The Today row says
-  Partly rather than Yes, because the 4.0 offers the broadcast and not the rest of what a strap does.
-- **A link that reports its shape (#2399, #2429, #2436, #2411).** The epitaph carries the signal shape
-  rather than only its last reading, a false start-of-frame is rejected by its own header checksum, the
-  peripheral is asked for again once the radio is up instead of scanning for one already bonded, and an
-  OS-level strap link is adopted from either WHOOP family.
-- **A strap last seen low** that has not been heard from since now says so, rather than going quiet.
+**Analysis migration required: no.** These changes affect presentation and navigation only; stored
+samples, settings, source precedence and derived analysis values are unchanged.
 
-**Daytime stress, measured against you**
+## Unreleased: Nutrition totals from Apple Health (Apple platforms)
 
-- **A personal daytime lens (#2125, #2430, #2431, #2432, #2452, thanks @bartmuskala).** Resolved once a
-  day instead of once per surface and anchored to real local days. The line ramps down the chart rather
-  than across the day, and hours masked by activity now say why they are masked.
-- **Today honours the same baseline the detail screen does (#2450, #2504, thanks @kavemang),** and it
-  loads faster. It stays opt-in and off until you ask for it.
-- **The LF/HF ratio prints through the same arithmetic on both platforms (#2369, thanks @ayiskakov).**
+- **NOOP remains a planner rather than a food diary.** It reads daily calories and macros from the
+  nutrition app already connected to Apple Health, with manual daily totals and CSV as fallbacks.
+- **Duplicate Health writers are never summed.** One source supplies a day's calories and macros; when
+  several overlap, the Energy screen asks which source to use. Manual corrections override only the
+  fields entered and can be removed to reveal imported values again.
+- **Zero, missing and failed syncs stay distinct.** “No intake this day” records a real zero, a blank day
+  stays unknown, and an incomplete Health query cannot erase the last complete import. A save is shown
+  as successful only after the database returns the same entry.
 
-**ECG on WHOOP MG**
+**Analysis migration required: no.** Nutrition and adaptive expenditure are resolved at read time, so
+no persisted analysis row becomes stale; a successful Health sync replaces its own imported window.
 
-- **The R17 layout corrected,** along with its wrist values and its START list.
-- **Android drives the turn-on probe Apple already had,** an in-flight offload is cleared before a
-  realtime trace is requested, and the capture-may-be-running latch survives an app restart and reaches
-  the Devices card.
+## Unreleased: Kilograms or pounds for training (Apple platforms)
 
-**Language**
+- **Training has its own weight-unit setting.** The logger, routines, history, estimated 1RM, increments
+  and plate calculator now use kilograms or pounds independently from body-measurement units.
+- **Changing units does not rewrite workouts.** Weights remain stored in kilograms; an active field is
+  redrawn from that canonical value when the unit changes. Metric and imperial increments, plate lists
+  and equipment profiles remain separate, with native defaults of 2.5 kg and 5 lb.
+- **The choice survives backup and restore.** Existing users continue in kilograms until they change it.
 
-- **Italian (#2454).** NOOP's tenth language.
-- **Russian that counts properly.** Grammatical plurals across the app, the Watch complications and the
-  Apple catalogues, so counts take the right form instead of always one. Eight mistranslated Android
-  strings are corrected, and the copy a widened scanner surfaced is localised.
-- **The coverage gate is diff-scoped again (#524, thanks @digitalerdude),** and a push is compared
-  against the tip before it rather than against itself (#2329).
+**Analysis migration required: no.** Input and presentation convert around the same stored kilogram
+values, so no derived score or historical strength result becomes stale.
 
-**Sleep**
+## Unreleased: One training session across NOOP, Apple Health and Hevy (Apple platforms)
 
-- **A deep base prior of 0.15, on PSG evidence (#2576, thanks @UtkuDenizAltiok),** scored subject by
-  subject rather than in aggregate.
-- **The hypnogram read-out matches its own rows,** in order and in value, and stage rows align with
-  chart depth.
-- **Two sources recording one night are collapsed (#2550, thanks @kavemang),** and the dedup heal's
-  bank-recency witness is handed to the computed id alone (#2372).
+**Training sources now cooperate**
 
-**Oura**
+- **One real workout appears as one canonical session.** NOOP keeps each source record intact, then
+  automatically links clear Apple Health / Hevy / NOOP twins by time and activity family. Ambiguous
+  matches stay separate until the wearer reviews them on Training Load.
+- **Every current Apple Health workout activity remains importable and keeps a stable activity family.**
+  Endurance sessions and intermittent conditioning are presented separately; mobility, recreation,
+  multisport and future unknown activities remain available without being relabelled as running.
+- **Cardio Load is additive TRIMP.** A sufficiently complete NOOP-band heart-rate trace wins. Heart rate
+  explicitly attached to the imported HealthKit workout is used only when that trace is incomplete;
+  the two sources are never stitched or added together. The compressed 0–21 Effort remains a session
+  presentation and is never totalled. One physical bout is priced once: while a suspected duplicate is
+  still awaiting review both records stay visible, but only one of them contributes its minutes of heart
+  rate. Totals also stay on ONE axis — a part-measured history reports TRIMP and leaves unmeasured
+  sessions out rather than adding a compressed Effort to a raw TRIMP. A library with no measured trace
+  at all — recorded through Apple Health, or with the strap left off — reports its stored session Effort
+  instead of reading zero, and says which of the two it is showing.
+- **Cardio keeps every session it used to show.** Endurance and intermittent conditioning have their own
+  sections, and multisport, recreation and still-unclassified activities are listed beside them instead
+  of disappearing from the screen because their family is new.
+- **The page's statement now knows both lanes.** It used to stop at the first rule that matched and
+  name a single lane, so a block of heavy cardio beside strength work that was falling away was
+  reported as cardio alone — and strength building beside cardio falling away read as "your build is
+  working". Every pair of verdicts is now resolved together: when the lanes point in opposite
+  directions the card names both and runs from the colour of the lane that is behind to the colour of
+  the one ahead.
+- **Imported strength sessions can be completed without logging them twice.** Apple Health supplies the
+  time envelope and any associated heart rate; the Strength screen asks only for exercises, work sets,
+  primary muscle and optional RPE or RIR. The entry stays editable: the session keeps its card, and
+  re-opening it starts from what was saved instead of a blank form. Strength Load remains effort-weighted
+  working sets, while whole-session load remains the wearer's independent `RPE × minutes` entry — counted
+  once per canonical session even when the same workout was rated from two of its source records.
 
-- **A ring that keeps its place (#2442, #2455, #2457, #2433, #2443, thanks @pipiche38).** A sleep-window
-  stash survives a reconnect, an interrupted drain banks its resume cursor so the next connect does not
-  store again what it already holds, and a night the drain served twice is readable.
-- **A hypnogram tail that is padding, not time (#2564, thanks @pipiche38),** so a pass no longer shifts
-  early, and the ring's final pass no longer loses to an older one.
-- **A read crossing wake keeps the daytime beats (#2624, thanks @pipiche38),** chosen per hour so a
-  day-wide read does not swap channels.
-- **Experimental all-day heart rate and HRV** holds its daytime arming for the learned night rather than
-  for every screen-off (#2412).
+**Training Load only claims what it measured**
 
-**Charge**
+- **A gap in our measurement is no longer reported as a drop in your training.** A day that held a real
+  session nobody could price — no usable heart-rate trace, and nothing else that day to cover it — now
+  leaves the comparison instead of counting as a rest day. Sessions too short to be priced, and
+  duplicates whose twin already described the same minutes, stay ordinary days. When a whole recent week
+  is unmeasurable, no comparison is offered at all rather than one made from the days that happen to
+  remain.
+- **One quiet week is a quiet week.** Cardio used to be called detraining the first day it dropped below
+  your usual level. It now waits a fortnight, which is roughly how long aerobic capacity holds through
+  reduced training; strength keeps its three weeks, because maximal force decays more slowly. A deload,
+  a work trip or a cold no longer reads as lost fitness.
+- **Half a point of effort no longer moves a set by half.** The weighting from RPE to load ran as a step
+  at RPE 5 — two people rating the same set 5 and 5.5 got materially different weekly loads. It is now a
+  straight line with no step in it.
+- **Rating more of your sets no longer changes your load on its own.** An unrated set is now priced at
+  the median of the sets you did rate, so starting to log your easy sets no longer makes your training
+  look lighter. The fixed default applies only when nothing at all is rated.
+- **The week no longer helps define its own baseline.** The recent seven days are compared with up to
+  28 days immediately before them. This removes the coupled ratio's built-in correlation; the familiar
+  bands remain explicitly labelled as monitoring conventions rather than safety limits.
+- **e1RM uses logged reserve.** When a set has RPE or RIR, Epley uses completed repetitions plus the
+  recorded repetitions in reserve. Unrated sets retain the previous completed-repetition estimate, and
+  any adjusted set beyond the 12-repetition validity boundary is withheld.
+- **A VO₂max direction needs a change worth naming.** An estimate carries about a point of error, so a
+  half-point drift over eight weeks described the estimator rather than you. Below that floor the
+  direction stays unclear and the readings are still shown.
+- **Recovery is read over a week, not a weekend.** Three nights meant one poor night beside one mediocre
+  one already counted as strained — and that reading decides whether a heavy strength week is called
+  productive or overreaching. It now reads seven nights, and needs half of the nights it could read.
+- **How much of a verdict was measured is said at the verdict.** When a lane rests mostly on unrated sets
+  or on stored Effort rather than a measured trace, the ring says so, instead of leaving that in a card
+  further down the page.
 
-- **A breakdown that agrees with its headline (#2466, thanks @andremiliano).** It reads the headline's
-  own baselines rather than resolving a second set, and there is now a written rule for which nights a
-  Charge baseline reads.
-- **An old WHOOP import no longer anchors the baselines (#2666, thanks @DX23876).**
+**Three new figures, none of them a verdict**
 
-**A quicker Apple app**
+- **The shape of a week, beside its size.** Monotony and strain (Foster) describe how evenly a week was
+  spread — 600 units in one session is not 100 units on six days — and a plain week-over-week percentage
+  sits next to the ratio, with no threshold to look up and no overlap between the two weeks compared.
+- **Weekly working sets with qualified research context.** The Strength screen compared each muscle
+  with your own habit, which is honest and also circular. Complete weeks now also show logged working
+  sets beside the 10–20 range studied for challenging hypertrophy sets. When RPE is missing NOOP cannot
+  verify proximity to failure, so the range is explicitly rough context, not a target, safety limit, or
+  range for strength or power work.
+- **Where the week's intensity actually sat.** The Cardio screen shows time in each heart-rate zone for
+  the displayed week, using your own zone settings, and states how many sessions it could read — and
+  when part of the split comes from Apple Health's one averaged reading per minute, which cannot resolve
+  shorter intervals. No ideal distribution is implied.
 
-- **Ten performance changes (#2633, #2634, #2635, #2636, #2637, #2639, #2640, #2641, #2642, thanks
-  @AlexSchmidt1999).** Live Today Effort computes off the main actor, resolved Trends windows are reused
-  across unrelated publications, HealthKit observer deltas are bounded to the recent sync window, shared
-  chart styles resolve once per content update, full-resolution chart selection uses a date-ordered
-  lookup, and the shared panel background composites fewer layers.
-- **Re-score passes that behave in the background (#2612, #2616, thanks @UtkuDenizAltiok and
-  @kavemang),** spaced at least thirty minutes apart and claiming their pass before a store await.
+These seven corrections and three figures change displayed numbers but nothing stored, and need no
+rescore of their own.
 
-**Shortcuts, Health and the Lock Screen**
+**Analysis migration required: yes.** Recipe v5 performs the existing resumable 21-day maintenance pass
+before advancing its cursor. Raw workouts, source metadata, heart-rate samples, manual strength details
+and session-RPE entries are preserved. Canonical links are idempotent and are built from retained source
+rows, so opening the expanded history safely enriches older sessions as well.
 
-- **A recorded GPS route through Shortcuts (#2340, thanks @rodrigosa7),** as GPX or FIT, and the picker
-  says what a FIT leaves out.
-- **Apple Health export names its chart heart-rate sources** and refreshes write authorization.
-- **Android reads your profile weight from Health Connect (thanks @paradix86).**
-- **One Lock Screen switch per thing NOOP shows,** each touching only its own.
+**Energy counts the sessions you logged (Apple platforms)**
 
-**Smaller corrections**
+- **A day nothing measured now counts your workouts.** Energy chose one source per day and, when no
+  device had recorded any, fell back to step count alone — so a day of lifting, cycling or rowing
+  contributed almost nothing, because those sessions produce few steps. Logged sessions now count on
+  such a day, from what they recorded, or from their average heart rate, or from the activity's
+  published energy cost when they recorded neither. A day a device DID measure is untouched: those
+  sessions are already inside the measurement, and adding them again would count them twice.
+- **Your step estimate is now yours.** It used a flat constant per step. It now prices steps through
+  your own measured step length on the same published speed-to-effort curve the strap model uses, so
+  the same 10 000 steps cost a tall walker and a short one different amounts, as they should.
+- **The card no longer blames a strap that simply hasn't synced.** "No device recorded energy today"
+  was shown to anyone whose strap had not offloaded yet, which is a different thing entirely. Today's
+  figure is also rebuilt on first read rather than only when the Energy screen is opened.
+- **Energy says how much came from your sessions.** The detail screen breaks the figure out and marks
+  it when NOOP had to estimate a session rather than read it.
+- **The energy your food costs to digest is now shown.** Roughly a tenth of a day, more on a
+  high-protein diet, computed from what you logged. It appears beside intake on the planning page and
+  deliberately NOT in the day's burn: no wearable measures digestion, and a measurement should not
+  quietly become part calculation.
 
-- **Android honours your selected accent in Material controls (#2627)** and rejects a malformed custom
-  RGB value.
-- **Vital dates carry their weekday (#2622, thanks @kavemang).**
-- **Today explains when Start session is available,** and the Sleep movement strip says its scale is
-  per-night.
-- **Deep Timeline zoom and pan stop snapping back (#2368, #2382, thanks @andigandhi),** with x-axis
-  labels and per-minute zoom ticks on both platforms.
-- **Saved-workout overlap suppression is measured rather than guessed at (#2527, thanks @kavemang),**
-  ahead of choosing a duration-aware threshold.
+Because energy is computed each time it is read, earlier days that had only steps will show higher
+totals than before. Nothing stored changed, and no rescore runs.
 
-**Still open**
-
-WHOOP 5/MG history remains unsolved, and the cause is now established rather than suspected: the strap
-refuses the pairing handshake outright, so it is never given a clock, and an un-clocked 5/MG does not
-persist sensor data to flash. Its offloads complete empty. Live heart rate works; the backfill cannot,
-until the handshake does.
+**Analysis migration required: no.** The day's total is derived at read time and is not persisted,
+used as a score input, or cached as a derived value.
 
 ---
 
@@ -3489,3 +3555,15 @@ killed standard-0x2A37 live HR).
 - Pair directly with a WHOOP strap over Bluetooth — no WHOOP account, no cloud.
 - Compute recovery, strain, HRV and sleep locally on your own device.
 - Bring your history: import a WHOOP export, an Apple Health export, or Android Health Connect.
+
+## Unreleased — Apple Health synchronization
+
+- Preserve historical activity and vitals while importing older body measurements.
+- Resolve overlapping sleep sources and attribute the full night to its wake day.
+- Use persistent HealthKit sync versions, save replacements before retiring legacy records, and
+  retry pending workout/sleep/body-measurement changes and late heart-rate offloads across restarts.
+- Reconcile imported workout deletions by UUID, retain data on query errors, resume read-only consent,
+  and export every retained local workout source with captured pauses and route associations.
+- Analysis migration required: **yes** — **AI-19** repairs retained Apple daily projections in resumable
+  batches. Historical Health sleep totals are refreshed through bounded 31-day imports; raw samples and
+  manual sleep/workout corrections are preserved. Android parity is not applicable in this Apple-only fork.

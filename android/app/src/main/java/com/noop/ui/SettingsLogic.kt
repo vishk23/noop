@@ -1,6 +1,5 @@
 package com.noop.ui
 
-import android.content.SharedPreferences
 import kotlin.math.roundToInt
 
 // MARK: - Waist stepper (optional VO₂max input)
@@ -75,9 +74,14 @@ internal fun strapStatusDetail(
     else -> "No strap connected. Put your WHOOP nearby and tap Re-scan to pair."
 }
 
+/**
+ * The canonical charge bands, iOS's `StrapBatteryDisplayState.tone`. Android carried the older pair
+ * (`<=15` / `<=30`) that iOS retired when its dashboard control was found disagreeing with Today: the
+ * same strap at 32 % read amber here and green there. One reading, one band.
+ */
 internal fun batteryTone(pct: Double): StrandTone = when {
-    pct <= 15 -> StrandTone.Critical
-    pct <= 30 -> StrandTone.Warning
+    pct < 15 -> StrandTone.Critical
+    pct < 35 -> StrandTone.Warning
     else -> StrandTone.Positive
 }
 
@@ -85,24 +89,3 @@ internal fun batteryTone(pct: Double): StrandTone = when {
 
 internal data class SexOption(val tag: String, val label: String)
 
-internal val SEX_OPTIONS = listOf(
-    SexOption("male", "Male"),
-    SexOption("female", "Female"),
-    SexOption("nonbinary", "Non-binary"),
-)
-
-// MARK: - Advanced disclosure persistence (S3)
-
-/**
- * The persisted open/closed state of the Settings "Advanced" disclosure. Keyed identically to the iOS
- * `@AppStorage("settingsAdvancedOpen")` (here under the `noop.` SharedPreferences namespace), and it
- * DEFAULTS to false so a first-run user lands collapsed. Pulled out so the default is a single testable
- * fact: a regression that ships it defaulting open would dump the full wall of cards on first run again.
- */
-internal object SettingsDisclosurePrefs {
-    const val KEY = "noop.settingsAdvancedOpen"
-    const val DEFAULT_OPEN = false
-
-    fun read(prefs: SharedPreferences): Boolean = prefs.getBoolean(KEY, DEFAULT_OPEN)
-    fun write(prefs: SharedPreferences, open: Boolean) { prefs.edit().putBoolean(KEY, open).apply() }
-}

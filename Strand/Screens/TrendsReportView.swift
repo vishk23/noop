@@ -1,6 +1,7 @@
 import SwiftUI
 import StrandDesign
 import StrandAnalytics
+import StrandCore
 import WhoopStore
 import Foundation
 
@@ -23,134 +24,7 @@ import Foundation
 // Honesty: an empty range (no metric carried a reading) renders a friendly
 // "not enough data in this range yet" state, never a blank or fabricated page.
 
-// MARK: - Range options
-
-/// The export window choices offered in the picker. Mirrors the Trends range ethos
-/// (trailing N days, or all history) but is its own type so the report's wording is
-/// self-contained.
-enum ReportRange: Int, CaseIterable, Identifiable {
-    case days30 = 30, days90 = 90, days180 = 180, days365 = 365, all = 0
-    var id: Int { rawValue }
-
-    /// Short pill label.
-    var label: String {
-        switch self {
-        case .days30:  return String(localized: "30d")
-        case .days90:  return String(localized: "90d")
-        case .days180: return String(localized: "6M")
-        case .days365: return String(localized: "1Y")
-        case .all:     return String(localized: "All")
-        }
-    }
-
-    /// Long human label for the report title / picker description.
-    var longName: String {
-        switch self {
-        case .days30:  return String(localized: "Last 30 days")
-        case .days90:  return String(localized: "Last 90 days")
-        case .days180: return String(localized: "Last 6 months")
-        case .days365: return String(localized: "Last year")
-        case .all:     return String(localized: "All history")
-        }
-    }
-
-    /// Trailing-day window, or nil for "all history".
-    var days: Int? { self == .all ? nil : rawValue }
-}
-
 // MARK: - Report data builder (pure glue over the engine)
-
-/// Builds a `RangeReport` for a `ReportRange` from a DailyMetric history, plus the raw
-/// per-metric sparkline series the page draws. Pure: no Repository, no I/O — give it the
-/// `days` array and today's local day key.
-enum TrendsReportData {
-
-    /// The nine day→value maps the engine consumes, keyed by ReportMetric.
-    ///
-    /// `stressByDay` is the persisted daily stress series ("yyyy-MM-dd" → 0–3), the same
-    /// stored series the Stress screen prioritises (#457). It isn't carried on `DailyMetric`,
-    /// so the caller loads it and passes it in; absent days simply stay out of the report.
-    static func metricMaps(from days: [DailyMetric],
-                           stressByDay: [String: Double] = [:]) -> [ReportMetric: [String: Double]] {
-        var workouts: [String: Double] = [:]
-        var recovery: [String: Double] = [:]
-        var sleepHours: [String: Double] = [:]
-        var hrv: [String: Double] = [:]
-        var restingHr: [String: Double] = [:]
-        var strain: [String: Double] = [:]
-        var respRate: [String: Double] = [:]
-        var skinTempDev: [String: Double] = [:]
-        for d in days {
-            // Workouts logged that day (#457). The count is always present on a recorded day
-            // (0 on a rest day), so the row reflects the full window's activity cadence.
-            if let c = d.exerciseCount { workouts[d.day] = Double(c) }
-            if let v = d.recovery { recovery[d.day] = v }
-            // Sleep is reported in HOURS to match the metric's unit; totalSleepMin is the
-            // persisted minutes asleep. Days with no in-bed sleep stay absent.
-            if let m = d.totalSleepMin, m > 0 { sleepHours[d.day] = m / 60.0 }
-            if let v = d.avgHrv { hrv[d.day] = v }
-            if let v = d.restingHr { restingHr[d.day] = Double(v) }
-            if let v = d.strain { strain[d.day] = v }
-            // In-sleep physiology (v7 columns). Absent on days the strap didn't measure them.
-            if let v = d.respRateBpm { respRate[d.day] = v }
-            if let v = d.skinTempDevC { skinTempDev[d.day] = v }
-        }
-        // Daily stress score (#457), clamped to its 0–3 scale. Stored-only — the report never
-        // re-derives a stress value (unlike the live Stress screen), so a day with no banked
-        // stress simply has no Stress row contribution.
-        let stress = stressByDay.mapValues { Swift.min(Swift.max($0, 0), 3) }
-        return [
-            .workouts: workouts, .stress: stress,
-            .recovery: recovery, .sleepHours: sleepHours, .hrv: hrv,
-            .restingHr: restingHr, .strain: strain,
-            .respRate: respRate, .skinTempDev: skinTempDev,
-        ]
-    }
-
-    /// The inclusive [start, end] "yyyy-MM-dd" window for a range, anchored to today's
-    /// LOCAL day (so a 30-day export is the last 30 calendar days, not the last 30 rows —
-    /// matching TrendsView's window rule). For `.all`, start is the earliest day present.
-    static func window(for range: ReportRange, days: [DailyMetric],
-                       today: String) -> (start: String, end: String) {
-        let end = today
-        guard let n = range.days else {
-            // All history: from the earliest recorded day (or today if the history is empty).
-            let start = days.map(\.day).min() ?? today
-            return (start, end)
-        }
-        // Trailing N calendar days ending today, computed via the local-day key so the
-        // window matches TrendsView (Calendar-based, phone-local), then clamped to the
-        // ISO string the engine compares on.
-        let startDate = Calendar.current.date(byAdding: .day, value: -(n - 1), to: Date()) ?? Date()
-        // Local-zone "yyyy-MM-dd" matching Repository.localDayKey, but self-contained so this stays a
-        // nonisolated static (localDayKey is @MainActor-isolated and this runs off the main actor).
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        let start = f.string(from: startDate)
-        return (start, end)
-    }
-
-    /// Build the full report for a range from a DailyMetric history (+ the stored daily
-    /// stress series, for the Stress row — #457).
-    static func report(for range: ReportRange, days: [DailyMetric],
-                       today: String, stressByDay: [String: Double] = [:],
-                       units: ReportDisplayUnits = .stored) -> RangeReport {
-        let (start, end) = window(for: range, days: days, today: today)
-        return RangeReportEngine.build(metrics: metricMaps(from: days, stressByDay: stressByDay),
-                                       start: start, end: end, units: units)
-    }
-
-    /// The in-range sparkline series (chronological values) for one metric — the same
-    /// window the engine summarised, so the line and the stats agree.
-    static func series(_ metric: ReportMetric, from days: [DailyMetric],
-                       start: String, end: String, stressByDay: [String: Double] = [:]) -> [Double] {
-        let map = metricMaps(from: days, stressByDay: stressByDay)[metric] ?? [:]
-        return map.filter { $0.key >= start && $0.key <= end }
-            .sorted { $0.key < $1.key }
-            .map(\.value)
-    }
-}
 
 // MARK: - Metric → colour world
 
@@ -196,6 +70,8 @@ struct TrendsReportPage: View {
     /// SwiftUI environment lookup is not guaranteed to carry the live value. Defaults to `.stored`
     /// so a preview or a caller that has not resolved them still renders.
     var units: ReportDisplayUnits = .stored
+    /// The wearer's own records, when they added some (`AppointmentReportSections`).
+    var records: AppointmentReport.Content? = nil
 
     /// The fixed page width used for the PDF render. ~ A4 portrait at 72dpi-ish density.
     static let pageWidth: CGFloat = 612
@@ -209,6 +85,7 @@ struct TrendsReportPage: View {
                 headlines
                 metricCards
             }
+            if let records, !records.sections.isEmpty { AppointmentReportSections(content: records) }
             footer
         }
         .padding(NoopMetrics.space8)
@@ -418,7 +295,7 @@ struct TrendsReportPage: View {
     }
 
     func round1Text(_ x: Double) -> String {
-        String(format: "%.1f", (x * 10).rounded() / 10)
+        UnitFormatter.localizedMark(String(format: "%.1f", (x * 10).rounded() / 10))
     }
 
     /// "Jun 15" from "2026-06-15", via a pure ISO parse (no Calendar/locale). Reuses the
@@ -447,6 +324,9 @@ struct TrendsReportSheet: View {
     /// Stored daily stress series ("yyyy-MM-dd" → 0–3), for the Stress row (#457). Loaded
     /// once from the same "my-whoop" series the Stress screen reads; empty until it arrives.
     @State private var stressByDay: [String: Double] = [:]
+    /// The own records the wearer added to the report, remembered; none until they choose.
+    @AppStorage(AppointmentReportChoices.key) private var recordParts = ""
+    @State private var records: AppointmentReport.Content?
     // The same three keys every other screen reads, so the exported page agrees with what the user
     // has been looking at all month (#1637). Temperature has its own override on top of the
     // length/mass system, which is why both are needed to resolve it.
@@ -491,10 +371,15 @@ struct TrendsReportSheet: View {
         return f.string(from: Date())
     }
 
-    private func page(for report: RangeReport) -> TrendsReportPage {
+    private func readRecords() async -> AppointmentReport.Content? {
+        await repo.appointmentReport(parts: AppointmentReport.Part.chosen(recordParts),
+                                     from: range == .all ? "0000-01-01" : report.start, to: report.end)
+    }
+
+    private func page(for report: RangeReport, records: AppointmentReport.Content?) -> TrendsReportPage {
         TrendsReportPage(report: report, range: range,
                          series: seriesMap(start: report.start, end: report.end),
-                         generatedOn: generatedOn, units: units)
+                         generatedOn: generatedOn, units: units, records: records)
     }
 
     var body: some View {
@@ -519,11 +404,13 @@ struct TrendsReportSheet: View {
                         .foregroundStyle(StrandPalette.textTertiary)
                 }
 
+                AppointmentReportChoices(stored: $recordParts, content: records)
+
                 // A scaled-down live preview of the page so the user sees exactly what
                 // they'll get before exporting.
                 VStack(alignment: .leading, spacing: NoopMetrics.space2) {
                     Text("Preview").strandOverline()
-                    page(for: rpt)
+                    page(for: rpt, records: records)
                         .scaleEffect(0.46, anchor: .topLeading)
                         .frame(width: TrendsReportPage.pageWidth * 0.46,
                                height: 760 * 0.46, alignment: .topLeading)
@@ -531,7 +418,7 @@ struct TrendsReportSheet: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(StrandPalette.hairline, lineWidth: 1)
+                                .noopRestingRim()
                         )
                 }
 
@@ -555,8 +442,9 @@ struct TrendsReportSheet: View {
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         #endif
         .background(StrandPalette.surfaceBase)
+        #if os(macOS)
         .frame(width: 460, height: 640)
-        #if os(iOS)
+        #else
         .noopSheetPresentation(largeFirst: true)
         #endif
         // Load the stored daily stress series for the Stress row (#457). The same
@@ -565,6 +453,10 @@ struct TrendsReportSheet: View {
             let pts = await repo.series(key: "stress", source: "my-whoop")
             stressByDay = Dictionary(pts.map { ($0.day, $0.value) }, uniquingKeysWith: { _, b in b })
         }
+        .task(id: [recordParts, "\(range.rawValue)"]) {
+            let next = await readRecords()
+            if !Task.isCancelled { records = next }
+        }
     }
 
     @MainActor
@@ -572,7 +464,16 @@ struct TrendsReportSheet: View {
         guard !exporting else { return }
         exporting = true
         let name = "NOOP-trends-\(report.start)_to_\(report.end).pdf"
-        TrendsReportRenderer.exportPDF(page: page(for: report), suggestedName: name)
+        Task { @MainActor in
+            // Read again for the file: the choice may have changed a moment ago, and what is shared is what is chosen.
+            let records = await readRecords()
+            write(report, records: records, name: name)
+        }
+    }
+
+    @MainActor
+    private func write(_ report: RangeReport, records: AppointmentReport.Content?, name: String) {
+        TrendsReportRenderer.exportPDF(page: page(for: report, records: records), suggestedName: name)
         exporting = false
         #if os(macOS)
         // macOS NSSavePanel is modal and has already returned by now, so closing the report sheet is fine.

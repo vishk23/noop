@@ -120,7 +120,12 @@ public struct DailyMetricRow: Equatable, Sendable {
     public let skinTempDevC: Double?
     public let respRateBpm: Double?
     public let steps: Int?
+    /// The retired whole-day estimate: Harris-Benedict plus Keytel, and a basal-inclusive TOTAL despite
+    /// its name. Kept for continuity; `activeKcal` is the figure the app shows.
     public let activeKcalEst: Double?
+    /// The day's active energy from the strap energy model (sum of its five-minute buckets, the device
+    /// with the most buckets that day). Nil when the model has not priced the day.
+    public var activeKcal: Double? = nil
 }
 
 public struct SleepSessionRow: Equatable, Sendable {
@@ -192,11 +197,19 @@ public final class ReadonlyNoopStore {
 
     public func dailyMetrics(deviceId: String, from: String, to: String) throws -> [DailyMetricRow] {
         guard tableNames.contains("dailyMetric") else { return [] }
+        // The model's active energy, from the buckets of the device that priced the day most fully.
+        let modelActive = tableNames.contains("whoopEnergyBucket") ? """
+            (SELECT SUM(b.activeKcal) FROM whoopEnergyBucket b
+             WHERE b.day = dailyMetric.day AND b.deviceId = (
+                SELECT b2.deviceId FROM whoopEnergyBucket b2 WHERE b2.day = dailyMetric.day
+                GROUP BY b2.deviceId ORDER BY COUNT(*) DESC LIMIT 1))
+            """ : "NULL"
         return try dbQueue.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT day, totalSleepMin, efficiency, deepMin, remMin, lightMin, disturbances,
                        restingHr, avgHrv, recovery, strain, exerciseCount,
-                       spo2Pct, skinTempDevC, respRateBpm, steps, activeKcalEst
+                       spo2Pct, skinTempDevC, respRateBpm, steps, activeKcalEst,
+                       \(modelActive) AS activeKcal
                 FROM dailyMetric
                 WHERE deviceId = ? AND day >= ? AND day <= ?
                 ORDER BY day ASC
@@ -210,7 +223,7 @@ public final class ReadonlyNoopStore {
                                    strain: $0["strain"], exerciseCount: $0["exerciseCount"],
                                    spo2Pct: $0["spo2Pct"], skinTempDevC: $0["skinTempDevC"],
                                    respRateBpm: $0["respRateBpm"], steps: $0["steps"],
-                                   activeKcalEst: $0["activeKcalEst"])
+                                   activeKcalEst: $0["activeKcalEst"], activeKcal: $0["activeKcal"])
                 }
         }
     }
@@ -345,7 +358,7 @@ public final class ReadonlyNoopStore {
             let decodedTables = [
                 "hrSample", "rrInterval", "event", "battery", "spo2Sample",
                 "skinTempSample", "respSample", "gravitySample", "ppgHrSample", "stepSample",
-                "sleepStateSample", "ppgWaveformSample", "v18AuxSample",
+                "sleepStateSample", "ppgWaveformSample", "v18AuxSample", "whoop4AuxSample",
                 // v34: durable `@82` SpO2 percentages. Small (~100k rows/year) but UNBOUNDED — it is the
                 // one table here deliberately exempt from every prune — so it belongs in the readout for
                 // exactly the reason the comment above gives: growth that nothing prunes still has to be
@@ -363,12 +376,6 @@ public final class ReadonlyNoopStore {
                 ? (try Int.fetchOne(db, sql: "SELECT COALESCE(SUM(byteSize), 0) FROM rawBatch") ?? 0)
                 : 0
             return StorageStats(decodedRows: decodedRows, rawBatches: rawBatches, rawBytes: rawBytes)
-        }
-    }
-
-    internal func writeProbeForTest() throws {
-        try dbQueue.write { db in
-            try db.execute(sql: "CREATE TABLE __noop_local_access_write_probe(id INTEGER)")
         }
     }
 
@@ -648,6 +655,7 @@ private func dailyJSON(_ row: DailyMetricRow, source: String) -> JSONValue {
         "respRateBpm": optionalDouble(row.respRateBpm),
         "steps": optionalInt(row.steps),
         "activeKcalEst": optionalDouble(row.activeKcalEst),
+        "activeKcal": optionalDouble(row.activeKcal),
     ])
 }
 

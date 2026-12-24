@@ -18,9 +18,41 @@ public struct DeviceRegistryStore: Sendable {
     public init(dbQueue: any DatabaseWriter) { self.dbQueue = dbQueue }
 
     public func all() throws -> [PairedDevice] {
-        try dbQueue.read { db in
-            try Row.fetchAll(db, sql: "SELECT * FROM pairedDevice ORDER BY addedAt ASC").map(Self.decode)
+        try dbQueue.read { db in try Self.devices(db) }
+    }
+
+    /// Folds an Apple Watch row an older build wrote back under its old id into the one watch
+    /// (`AppleWatchDeviceIdMigration`). Returns whether there was one; a registry without it is only read.
+    @discardableResult
+    public func foldOldWatchRow() throws -> Bool {
+        let stale = try dbQueue.read { db in
+            try Bool.fetchOne(db, sql: "SELECT 1 FROM pairedDevice WHERE id = ? AND sourceKind = 'liveAppleWatch'",
+                              arguments: [AppleWatchDeviceIdMigration.oldId]) ?? false
         }
+        guard stale else { return false }
+        try dbQueue.write { db in try AppleWatchDeviceIdMigration.migrate(db) }
+        return true
+    }
+
+    /// The device list inside a read the caller already holds. One decode path, so a reader that needs
+    /// the rows mid-transaction (`WhoopRowFold.offer`) cannot see them differently from `all()`.
+    static func devices(_ db: Database) throws -> [PairedDevice] {
+        try Row.fetchAll(db, sql: "SELECT * FROM pairedDevice ORDER BY addedAt ASC").map(Self.decode)
+    }
+
+    /// Whether extra WHOOP entries can be folded into the one WHOOP entry, and which strap would stay
+    /// connected (`WhoopRowFold.offer`).
+    public func whoopFoldOffer() throws -> WhoopRowFold.Offer {
+        try dbQueue.read { db in try WhoopRowFold.offer(in: db) }
+    }
+
+    /// One WHOOP entry at pairing (`WhoopRowFold.takeOver`): the strap that replaces the previous one
+    /// takes over the canonical row.
+    @discardableResult
+    public func takeOverWhoopEntry(peripheralId: String, model: String, nickname: String?,
+                                   makeActive: Bool) throws -> WhoopRowFold.TakeOver {
+        try WhoopRowFold.takeOver(writer: dbQueue, peripheralId: peripheralId, model: model,
+                                  nickname: nickname, makeActive: makeActive)
     }
 
     /// The one query that answers "which strap is active".
@@ -31,11 +63,24 @@ public struct DeviceRegistryStore: Sendable {
     /// strap a night belongs to, and the Android twin already keeps it in exactly one place
     /// (`DeviceRegistryDao`).
     ///
-    /// `LIMIT 1` with no `ORDER BY` is deliberate but only safe because single-active is an invariant
-    /// the writers maintain (demote every active row, then promote one, in that order). If two rows were
-    /// ever active at once the pick would be arbitrary, so the invariant is what makes this total, not
-    /// the query.
-    static let activeDeviceIdSQL = "SELECT id FROM pairedDevice WHERE status = 'active' LIMIT 1"
+    /// The order `keepOneActive` keeps a row by, and the order this query reads one in - the same text,
+    /// used in both places, so the row every reader sees is the row the repair would keep: a real
+    /// pairing before the seeded `my-whoop` alias, one that has adopted a strap before one that has not,
+    /// then the one seen last, then the older pairing, then by id so the answer is never arbitrary.
+    static let activePreferenceOrder =
+        "ORDER BY (id = 'my-whoop'), (COALESCE(peripheralId, '') = ''), lastSeenAt DESC, addedAt DESC, id"
+
+    /// `LIMIT 1` used to carry no `ORDER BY`, on the grounds that single-active is an invariant the
+    /// writers maintain (demote every active row, then promote one, in that order). The field has now
+    /// broken that invariant twice - an Android backup converted on top of the seeded `my-whoop` (#42),
+    /// and an upstream backup imported beside a strap this phone had already adopted (#53, finding 3) -
+    /// and each time the arbitrary pick was the damage: the link banked under one strap while the
+    /// screens read the other, and the one the reader happened to get held no days, so Today said "No
+    /// data" beside a strap that was syncing. An invariant that has been broken is not what should make
+    /// a read total. Ordered, two active rows cost a stale row in the list and nothing else, and every
+    /// reader at least agrees which strap it is.
+    static let activeDeviceIdSQL =
+        "SELECT id FROM pairedDevice WHERE status = 'active' \(activePreferenceOrder) LIMIT 1"
 
     public func activeDeviceId() throws -> String? {
         try dbQueue.read { db in
@@ -43,13 +88,57 @@ public struct DeviceRegistryStore: Sendable {
         }
     }
 
+    /// Restores the single-active invariant where a store broke it, and returns the id left active.
+    ///
+    /// A new store seeds an active `my-whoop`, and an Android backup converted into one (`RoomStoreAdoption`) then
+    /// brings its own active strap beside it: two active rows, so `activeDeviceIdSQL` picked either, the link banked
+    /// under one strap while screens read the other, and the Devices list showed a WHOOP nobody had paired. The row
+    /// kept is `preferring` when it is active, else a real pairing before the seeded alias, one that has adopted a
+    /// strap before one that has not, then the one seen last. The rest become paired, never removed with their data.
+    /// Only the seeded alias goes, and only while another WHOOP is registered and it never adopted a strap, never
+    /// learned its model and holds no data: it has nothing to show and is not a strap anyone paired.
+    @discardableResult
+    public static func keepOneActive(_ db: Database, preferring: String? = nil) throws -> String? {
+        let active = try String.fetchAll(db, sql: """
+            SELECT id FROM pairedDevice WHERE status = 'active' \(activePreferenceOrder)
+            """)
+        let kept = active.first { $0 == preferring } ?? active.first
+        for id in active where id != kept {
+            try db.execute(sql: "UPDATE pairedDevice SET status = 'paired' WHERE id = ?", arguments: [id])
+        }
+        let emptySeed = try Bool.fetchOne(db, sql: """
+            SELECT 1 FROM pairedDevice
+            WHERE id = 'my-whoop' AND status != 'active' AND COALESCE(peripheralId, '') = '' AND model = 'WHOOP'
+              AND EXISTS (SELECT 1 FROM pairedDevice WHERE id != 'my-whoop' AND brand = 'WHOOP' COLLATE NOCASE)
+            """) ?? false
+        if emptySeed, try !holdsData(db, deviceId: "my-whoop") {
+            try db.execute(sql: "DELETE FROM pairedDevice WHERE id = 'my-whoop'")
+            try db.execute(sql: "DELETE FROM device WHERE id = 'my-whoop'")
+        }
+        return kept
+    }
+
+    /// Whether any device-scoped table has a row under `deviceId` itself; its computed sibling does not count, the
+    /// engine writes that under the canonical id whichever strap is active.
+    static func holdsData(_ db: Database, deviceId: String) throws -> Bool {
+        for table in deviceScopedTables where try db.tableExists(table) {
+            if try Bool.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE deviceId = ? LIMIT 1", arguments: [deviceId]) ?? false {
+                return true
+            }
+        }
+        return false
+    }
+
     public func add(_ d: PairedDevice) throws {
         try dbQueue.write { db in try Self.upsert(db, d) }
     }
 
-    /// I1: promoting one device demotes whatever was active, atomically (single write transaction).
+    /// I1: promoting one device demotes whatever was active, atomically (single write transaction). An id the
+    /// registry does not hold changes nothing, so the registry never ends up with no active device.
     public func setActive(_ id: String) throws {
         try dbQueue.write { db in
+            guard try Bool.fetchOne(db, sql: "SELECT 1 FROM pairedDevice WHERE id = ?", arguments: [id]) ?? false
+            else { return }
             try db.execute(sql: "UPDATE pairedDevice SET status = 'paired' WHERE status = 'active'")
             try db.execute(sql: "UPDATE pairedDevice SET status = 'active', lastSeenAt = ? WHERE id = ?",
                            arguments: [Int(Date().timeIntervalSince1970), id])
@@ -108,6 +197,13 @@ public struct DeviceRegistryStore: Sendable {
     /// CBPeripheral.identifier.uuidString on iOS/Mac; passing nil un-adopts it.
     public func setPeripheralId(_ id: String, peripheralId: String?) throws {
         try dbQueue.write { db in
+            // The system gave the same strap a new identifier: its pairing goes with it, so this is no new one.
+            if let peripheralId, !peripheralId.isEmpty {
+                try db.execute(sql: """
+                    UPDATE strapPairing SET peripheralId = :new WHERE strapId = :id AND lower(peripheralId) =
+                        (SELECT lower(peripheralId) FROM pairedDevice WHERE id = :id AND peripheralId != '')
+                    """, arguments: ["new": peripheralId, "id": id])
+            }
             try db.execute(sql: "UPDATE pairedDevice SET peripheralId = ? WHERE id = ?",
                            arguments: [peripheralId, id])
         }
@@ -135,7 +231,17 @@ public struct DeviceRegistryStore: Sendable {
         "hrSample", "rrInterval", "spo2Sample", "skinTempSample", "respSample", "gravitySample",
         "stepSample", "ppgHrSample", "event", "battery", "dailyMetric", "sleepSession",
         "journal", "workout", "appleDaily", "metricSeries", "dayOwnership",
-        "scoreInputProvenance",
+        "scoreInputProvenance", "whoopDailyEnergy", "whoopEnergyHourly", "whoopEnergyBucket",
+        "energyCalibrationModel",
+        // v72: where a workout's energy came from; keyed like `workout`, so it goes with it.
+        "workoutEnergySource",
+        // v73: heart rate NOOP filled into a workout; keyed like `workout`, so it goes with it.
+        "workoutHeartRateFill",
+        // v121: the phases of an interval workout; keyed like `workout`, so they go with it.
+        "workoutLap",
+        // v130: what sensors measured during a workout and the lengths of a pool swim; keyed like `workout`, so they go
+        // with it.
+        "sessionSeries", "sessionPoolLength",
         // Added: device-keyed tables introduced by later migrations that the list previously missed, so a
         // "delete all of this device's data" left raw captures (rawBatch), user-entered lab/blood markers
         // (labMarker), banked band sleep-state (sleepStateSample) and live coaching sessions
@@ -143,6 +249,14 @@ public struct DeviceRegistryStore: Sendable {
         // asserts this list covers every deviceId-keyed table in Database.swift so future migrations
         // can't reintroduce the gap.
         "rawBatch", "labMarker", "sleepStateSample", "liveSession",
+        // v75: the live recording evidence of a workout; keyed like `workout`, so it goes with it.
+        "workoutRecording",
+        // v78: the height a workout climbed; keyed like `workout`, so it goes with it.
+        "workoutElevation",
+        // v83: activity-detection suggestions found in this strap's streams; they go with the streams.
+        "activityCandidate",
+        // v84: Android's tombstones for this strap's deleted nights and dismissed bouts.
+        "dismissedSleep", "dismissedWorkout",
         // v25-oura-raw: the opt-in Oura cloud-import raw archive is deviceId-keyed too, so "delete this
         // device's data" must clear it — else an imported Oura source's payloads would survive deletion.
         "ouraRaw",
@@ -164,7 +278,20 @@ public struct DeviceRegistryStore: Sendable {
         // v31-deep-capture-channels: the banked 5/MG v18 auxiliary fields are deviceId-keyed per-second
         // rows like every stream above, so a "delete all of this device's data" must clear them too.
         "v18AuxSample",
-        // v38-apple-step-hour: the hourly Apple Health step buckets are deviceId-keyed ("apple-health"),
+        // v114 (#85): the WHOOP 4.0 v24 per-second fields, deviceId-keyed like every stream above.
+        "whoop4AuxSample",
+        // v38-day-scan-fingerprint: the analyze scan's per-day skip records. These MUST go with the data
+        // they describe — a fingerprint that outlives its raw rows says "this day is unchanged" about a
+        // day whose inputs were just deleted, and the next pass would skip re-deriving it. Deleting them
+        // is free: absence means "scan it".
+        "dayScanFingerprint",
+        // v40-analysis-input-revision: cache-invalidation metadata is device data too. A delete must not
+        // leave revisions behind that describe raw rows which no longer exist.
+        "analysisInputRevision", "analysisDeviceRevision",
+        // v104-v111: the push's insert log names which hours of this device's streams hold rows; it goes
+        // with the rows it describes.
+        "rawStreamBucket",
+        // v41-apple-step-hour (upstream v38): the hourly Apple Health step buckets are deviceId-keyed ("apple-health"),
         // so forgetting that source must clear them — otherwise an imported phone's hour-by-hour step
         // history survives the delete (the same privacy defect this list exists to close).
         "appleStepHour",
@@ -173,6 +300,16 @@ public struct DeviceRegistryStore: Sendable {
         // here more important, not less. A wipe that cleared `v18AuxSample` but left this behind would
         // leave years of blood-oxygen readings on the device after the user asked for them to be gone.
         "spo2PctSample",
+        // v42-body-weight: weigh-ins the user typed into NOOP are deviceId-keyed like `labMarker`
+        // above, and are exactly the kind of personal record a "forget this source" must remove.
+        // They are stored under the FIXED `noop-weight` id (not a strap's) — they are the person's own
+        // records, not any device's recordings — which is also the id their daily `metricSeries`
+        // projection uses. So one `deleteAllData(deviceId: "noop-weight")` clears the book and its
+        // projection together, and forgetting a strap correctly leaves them alone.
+        "bodyWeightEntry",
+        // v45: locally aggregated Apple Health calibration evidence must disappear when the Apple
+        // Health source is forgotten; otherwise a later reconnect could train on supposedly deleted data.
+        "healthEnergyBucket",
         // v46-lift-log: every table in the strength log is deviceId-keyed, including the child rows
         // (liftProgramItem, liftSet). They are joined to their parents by id, not by a foreign key, so
         // if the children were left off this list a "delete all of this device's data" would strip the
@@ -180,6 +317,10 @@ public struct DeviceRegistryStore: Sendable {
         // privacy defect this list exists to close, and one the deviceId-column guard test could not
         // catch for a child table keyed only by its parent.
         "liftExercise", "liftProgram", "liftProgramItem", "liftSession", "liftSet",
+        // v77-ecg-reading: saved MG ECG readings. Their packet rows cascade with the reading.
+        "ecgReading",
+        // The marks of imported workouts the wearer removed go with the import they belong to.
+        "removedImport",
     ]
 
     /// deviceId-keyed tables deliberately EXCLUDED from `deviceScopedTables` — a normal "delete this
@@ -205,13 +346,28 @@ public struct DeviceRegistryStore: Sendable {
     /// deliberately NOT among these tables — see `deviceScopedTableExemptions`.
     public func deleteAllData(deviceId: String) throws {
         try dbQueue.write { db in
+            var changed = false
             for table in Self.deviceScopedTables {
                 try db.execute(sql: "DELETE FROM \(table) WHERE deviceId = ?", arguments: [deviceId])
+                changed = changed || db.changesCount > 0
             }
+            try db.execute(sql: "DELETE FROM cursors WHERE name = ?",
+                           arguments: [WhoopStore.activityCandidateDataThroughCursor(deviceId)])
+            // What this strap brought from before it was paired is this strap's data too.
+            try db.execute(sql: """
+                DELETE FROM olderStrapRecord WHERE pairingId IN (SELECT id FROM strapPairing WHERE strapId = ?)
+                """, arguments: [deviceId])
+            try db.execute(sql: "UPDATE strapPairing SET keepSince = NULL, scoreFrom = NULL WHERE strapId = ?",
+                           arguments: [deviceId])
             // Provenance also references the physical/import source separately from its computed
             // namespace. Forgetting a provider must remove those associations too.
             try db.execute(sql: "DELETE FROM scoreInputProvenance WHERE sourceId = ?",
                            arguments: [deviceId])
+            changed = changed || db.changesCount > 0
+            // Sensor rows just disappeared, so the analyze gate must not report "nothing changed" —
+            // every score derived from this device's data is now stale. Same in-transaction bump as
+            // the ingest and heal paths (see `WhoopStore.bumpSensorWriteSeq`).
+            if changed { try WhoopStore.markAnalysisDeviceChanged(db, deviceId: deviceId) }
         }
     }
 
@@ -267,10 +423,30 @@ public struct DeviceRegistryStore: Sendable {
                     try db.execute(sql: "DELETE FROM \(table) WHERE deviceId = ?", arguments: [from])
                 }
             }
+            try StrapPairing.reKey(db, from: activeId, to: serialId)
             // Drop ONLY the provisional CB-UUID registry rows; other oura-* pairings are left as-is.
             try db.execute(sql: "DELETE FROM pairedDevice WHERE id = ?", arguments: [activeId])
             try db.execute(sql: "DELETE FROM device WHERE id = ?", arguments: [activeId])
+            // The rows did not vanish, but they now live under a DIFFERENT deviceId — which is exactly
+            // what `resolveDayOwner` reads by, so the scores must be recomputed against the new owner.
+            try WhoopStore.markAnalysisDeviceChanged(db, deviceId: serialId)
             return true
+        }
+    }
+
+    /// Android parity (plan 1.3): the same data move as `adoptSerialIdentity` when the host keeps the registry
+    /// itself. Both id shapes move, canonical rows win a clash, and the new owner is marked for analysis.
+    public func reKeyDeviceData(from: String, to: String) throws {
+        guard from != to else { return }
+        try dbQueue.write { db in
+            for (a, b) in [(from, to), (from + Self.computedSuffix, to + Self.computedSuffix)] {
+                for table in Self.deviceScopedTables {
+                    try db.execute(sql: "UPDATE OR IGNORE \(table) SET deviceId = ? WHERE deviceId = ?", arguments: [b, a])
+                    try db.execute(sql: "DELETE FROM \(table) WHERE deviceId = ?", arguments: [a])
+                }
+            }
+            try StrapPairing.reKey(db, from: from, to: to)
+            try WhoopStore.markAnalysisDeviceChanged(db, deviceId: to)
         }
     }
 

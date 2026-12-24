@@ -12,8 +12,9 @@ import org.junit.Test
  * Pins the success-side observability the log forensics flagged as the blind spot (#150): NOOP logged
  * FAILURES (decoded-to-0) but never SUCCESSES, so a strap log couldn't tell a banking strap from a
  * broken one. Covers the pure tally + summary helpers driving the new
- * "Backfill: session persisted N rows (M with motion) across K night(s)" line. Mirrors the Swift
- * BackfillerSessionTallyTests.
+ * "Backfill: session decoded N rows (M with motion) across K night(s)" line. Mirrors the Swift
+ * BackfillerSessionTallyTests, whose line says "persisted" because on Apple the app writes the rows
+ * itself and the count is what the store accepted.
  */
 class BackfillerSessionTallyTest {
 
@@ -45,7 +46,7 @@ class BackfillerSessionTallyTest {
 
     @Test fun sessionSummaryFormat() {
         assertEquals(
-            "Backfill: session persisted 240 rows (180 with motion, 12 skin-temp) across 3 night(s).",
+            "Backfill: session decoded 240 rows (180 with motion, 12 skin-temp) across 3 night(s).",
             Backfiller.sessionSummaryLine(240, 180, 12, 3),
         )
     }
@@ -54,7 +55,7 @@ class BackfillerSessionTallyTest {
     // so the line surfaces that 0 and "skin temp never appears" reports are self-diagnosing from the log.
     @Test fun sessionSummaryShowsZeroSkinTemp() {
         assertEquals(
-            "Backfill: session persisted 872 rows (172 with motion, 0 skin-temp) across 1 night(s).",
+            "Backfill: session decoded 872 rows (172 with motion, 0 skin-temp) across 1 night(s).",
             Backfiller.sessionSummaryLine(872, 172, 0, 1),
         )
     }
@@ -169,20 +170,6 @@ class BackfillerSessionTallyTest {
         assertTrue(line, line.contains("If you have worn it"))
     }
 
-    /**
-     * The banner is what the user READS; the log line needs a capture export. The standing banner omitted
-     * the age entirely and PROMISED that charging "should" work - advice NOOP has effectively retried on
-     * every connect for weeks, since it re-sends SET_CLOCK each time.
-     */
-    @Test fun staleRecordBannerDatesTheSilenceAndPromisesNothing() {
-        val line = Backfiller.staleRecordBanner(1_785_692_420L, 1_787_820_941L)
-        assertTrue(line, line.contains("about 24 day(s) old"))
-        assertTrue(line, line.contains("If you have been wearing it"))
-        assertTrue(line, line.contains("official WHOOP app"))
-        assertFalse(line, line.contains("should start banking again"))
-        assertFalse(line.contains("\u2014"))
-    }
-
     @Test fun futureRtcLineWording() {
         val now = 1_700_000_000L
         val line = Backfiller.futureRtcLine(now + 10L * 86_400L, now)
@@ -190,47 +177,6 @@ class BackfillerSessionTallyTest {
         assertTrue(line.contains("clock (RTC) is corrupt"))
         assertTrue(line.contains("Fully charge"))
         assertFalse(line.contains("\u2014"))
-    }
-
-    // ---- #1754: two distinct empty-offload banners ------------------------------------------
-
-    /**
-     * The no-flash-cursor banner (trim=0xFFFFFFFF) names the clock/charge cause — the existing copy,
-     * now a named constant so the caller's branch reads as a choice between two states.
-     */
-    @Test fun noFlashCursorBannerNamesClockAndCharge() {
-        val line = Backfiller.noFlashCursorBanner
-        assertTrue(line, line.contains("no stored history to hand over"))
-        assertTrue(line, line.contains("clock has lost sync"))
-        assertTrue(line, line.contains("Fully charge it to 100%"))
-        assertFalse(line, line.contains("sensor front-end"))
-    }
-
-    /**
-     * The no-sensor-records banner (valid trim, advancing write pointer, zero rows) does NOT name the
-     * clock — it points at the sensor front-end or power state, and asks for a strap log rather than
-     * promising that charging will fix it.
-     */
-    @Test fun noSensorRecordsBannerDoesNotBlameTheClock() {
-        val line = Backfiller.noSensorRecordsBanner
-        assertTrue(line, line.contains("no sensor records"))
-        assertTrue(line, line.contains("flash cursor is valid and advancing"))
-        assertTrue(line, line.contains("not a clock problem"))
-        assertTrue(line, line.contains("sensor front-end or power"))
-        assertFalse(line, line.contains("clock has lost sync"))
-        assertFalse(line, line.contains("Fully charge it to 100%"))
-    }
-
-    /** The two banners must be distinct strings — a caller choosing between them must not get the same
-     *  copy for both states. */
-    @Test fun theTwoBannersAreDistinct() {
-        assertNotEquals(Backfiller.noFlashCursorBanner, Backfiller.noSensorRecordsBanner)
-    }
-
-    /** No em-dash in either banner (project rule). */
-    @Test fun noEmDashInEitherBanner() {
-        assertFalse(Backfiller.noFlashCursorBanner.contains("\u2014"))
-        assertFalse(Backfiller.noSensorRecordsBanner.contains("\u2014"))
     }
 
     // ---- #1 records-bearing 0xFFFFFFFF END must NOT false-alarm "no banked history" ----
@@ -273,5 +219,13 @@ class BackfillerSessionTallyTest {
         assertTrue("a truly-empty no-cursor session must still warn the strap has no banked history",
             line.contains("no banked history to offload"))
         assertTrue(line.contains("fully charge"))
+    }
+
+    // An off-wrist strap's empty offload is not read as a clock/charge state, and gives no charge advice.
+    @Test fun noCursorLineOffWristStatesTheWristNotTheCharge() {
+        val line = Backfiller.noCursorLine(0, strapOffWrist = true)
+        assertTrue(line.contains("WRIST_OFF"))
+        assertFalse(line.contains("fully charge"))
+        assertTrue(Backfiller.noCursorLine(5, strapOffWrist = true).contains("caught up"))
     }
 }

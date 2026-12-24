@@ -25,6 +25,70 @@ import WhoopProtocol
 
 public enum HRVAnalyzer {
 
+    /// Why an SDNN candidate must not leave NOOP under HealthKit's SDNN identifier.
+    public enum SdnnExportRejection: String, Equatable, Sendable {
+        case insufficientCleanBeats
+        case duplicateBeatCoverage
+        case inaccurateBeatTiming
+    }
+
+    /// Auditable result for Apple Health's SDNN-only HRV type. NOOP's own recovery metric remains RMSSD;
+    /// this result exists specifically so the bridge never relabels that RMSSD as SDNN.
+    public struct TrustedSdnnResult: Equatable, Sendable {
+        public let sdnn: Double?
+        public let rejection: SdnnExportRejection?
+        public let nInput: Int
+        public let nClean: Int
+        public let coverage: Double
+        public let collapsedCoverage: Double
+        public let beatAccurateFraction: Double
+        public init(sdnn: Double?, rejection: SdnnExportRejection?, nInput: Int, nClean: Int,
+                    coverage: Double, collapsedCoverage: Double, beatAccurateFraction: Double) {
+            self.sdnn = sdnn
+            self.rejection = rejection
+            self.nInput = nInput
+            self.nClean = nClean
+            self.coverage = coverage
+            self.collapsedCoverage = collapsedCoverage
+            self.beatAccurateFraction = beatAccurateFraction
+        }
+    }
+
+    /// Compute SDNN with the same cleaning and two independent trust gates used by the nightly
+    /// diagnostics. The timestamps are part of the contract: duplicate coverage and banked/coarse record
+    /// timing can both make the spread physiologically meaningless even when the arithmetic succeeds.
+    public static func trustedSdnnForExport(_ rr: [RRInterval]) -> TrustedSdnnResult {
+        let ts = rr.map(\.ts)
+        let values = rr.map { Double($0.rrMs) }
+        let analysis = analyze(rawRR: values)
+        let coverage = rrCoverage(tsSec: ts, rrMs: values)
+        let collapsed = collapsedCoverage(tsSec: ts, rrMs: values)
+        let accurate = beatAccurateFraction(tsSec: ts, rrMs: values)
+
+        guard let sdnn = analysis.sdnn else {
+            return .init(sdnn: nil, rejection: .insufficientCleanBeats,
+                         nInput: analysis.nInput, nClean: analysis.nClean,
+                         coverage: coverage, collapsedCoverage: collapsed,
+                         beatAccurateFraction: accurate)
+        }
+        guard beatSpreadIsTrustworthy(classifyCoverage(coverage: coverage, collapsed: collapsed)) else {
+            return .init(sdnn: nil, rejection: .duplicateBeatCoverage,
+                         nInput: analysis.nInput, nClean: analysis.nClean,
+                         coverage: coverage, collapsedCoverage: collapsed,
+                         beatAccurateFraction: accurate)
+        }
+        guard beatValuesAreTrustworthy(beatAccurateFraction: accurate) else {
+            return .init(sdnn: nil, rejection: .inaccurateBeatTiming,
+                         nInput: analysis.nInput, nClean: analysis.nClean,
+                         coverage: coverage, collapsedCoverage: collapsed,
+                         beatAccurateFraction: accurate)
+        }
+        return .init(sdnn: sdnn, rejection: nil,
+                     nInput: analysis.nInput, nClean: analysis.nClean,
+                     coverage: coverage, collapsedCoverage: collapsed,
+                     beatAccurateFraction: accurate)
+    }
+
     /// Minimum plausible RR interval (ms) — 300 ms ≈ 200 bpm.
     public static let rrMinMs: Double = 300
     /// Maximum plausible RR interval (ms) — 2000 ms ≈ 30 bpm.
@@ -159,6 +223,8 @@ public enum HRVAnalyzer {
     public struct CleanSeries: Equatable, Sendable {
         public let nn: [Double]
         public let contiguous: [Bool]
+        /// Indices into the unfiltered input, including distinct occurrences of equal RR values.
+        public let originalIndices: [Int]
     }
 
     /// Clean the RR series (range filter then Malik ectopic rejection, exactly like `cleanRR`) while
@@ -202,7 +268,7 @@ public enum HRVAnalyzer {
         // A survivor is contiguous with its predecessor only when their ORIGINAL indices are adjacent.
         var contiguous: [Bool] = []; contiguous.reserveCapacity(keptVal.count)
         for i in 0..<keptVal.count { contiguous.append(i > 0 && keptOrig[i] == keptOrig[i - 1] + 1) }
-        return CleanSeries(nn: keptVal, contiguous: contiguous)
+        return CleanSeries(nn: keptVal, contiguous: contiguous, originalIndices: keptOrig)
     }
 
     /// Task Force RMSSD that counts a successive difference only when the two beats were adjacent in the
@@ -241,6 +307,63 @@ public enum HRVAnalyzer {
             i += 1
         }
         return pairs < 1 ? nil : Double(nn50) / Double(pairs) * 100.0
+    }
+
+    // MARK: - Successive-difference correlation readout (report-only)
+
+    /// Fewest lag-1 pairs (three adjacent cleaned beats each) `successiveDiffAcf1` judges a series on.
+    /// Below it the estimate is noisier than what it is meant to show.
+    public static let minAcf1Pairs = 30
+
+    /// Lag-1 autocorrelation of the gap-aware successive differences (the same ΔNN that `rmssdGapAware`
+    /// squares), or nil with fewer than `minAcf1Pairs` lag-1 pairs or no spread. REPORT-ONLY: nothing
+    /// gates or scores on it.
+    ///
+    /// Reference values, each under its own assumption: uncorrelated beat-to-beat changes give about 0,
+    /// and slow drift pushes it towards +1. White noise on the interval values gives −0.5, and white noise
+    /// on the beat times gives −2/3, because each timing error enters two intervals with opposite signs. A
+    /// pure breathing sinusoid sampled once per beat gives cos(2πf), with f in breaths per beat: about 0 at
+    /// 15 breaths/min and 60 bpm, and −0.5 only at one breath every 3 beats. Real series mix these, and how
+    /// the series is built matters too: missed or merged beats, and beats joined across a gap whose
+    /// timestamps don't line up, can also push it negative. So it describes how successive changes relate,
+    /// not where they come from. It does not measure timing error or its share of RMSSD, and no validated
+    /// cut-off exists, so it is a number in the diagnostic log and not a gate.
+    ///
+    /// A difference needs two adjacent beats and a lag-1 pair needs three, so a dropped beat breaks both.
+    /// It is the Pearson correlation of the matched pairs only: each side is centred on its own mean over
+    /// those pairs, so a difference that belongs to no pair has no effect, and the result stays in −1...1
+    /// however fragmented the series is.
+    /// Core only: Android reads the diagnostic line from the shared core and has no Kotlin copy.
+    public static func successiveDiffAcf1(_ nn: [Double], _ contiguous: [Bool]) -> Double? {
+        precondition(nn.count == contiguous.count, "nn and contiguous must be the same length")
+        guard nn.count >= 3 else { return nil }
+        var diff = [Double](repeating: 0, count: nn.count)
+        for i in 1..<nn.count where contiguous[i] { diff[i] = nn[i] - nn[i - 1] }
+        // Pass 1: the means of the current and previous differences over the matched pairs only.
+        var curSum = 0.0
+        var prevSum = 0.0
+        var pairs = 0
+        for i in 2..<nn.count where contiguous[i] && contiguous[i - 1] {
+            curSum += diff[i]
+            prevSum += diff[i - 1]
+            pairs += 1
+        }
+        guard pairs >= minAcf1Pairs else { return nil }
+        let curMean = curSum / Double(pairs)
+        let prevMean = prevSum / Double(pairs)
+        // Pass 2: Pearson correlation of those pairs.
+        var lagSum = 0.0
+        var curSq = 0.0
+        var prevSq = 0.0
+        for i in 2..<nn.count where contiguous[i] && contiguous[i - 1] {
+            let a = diff[i] - curMean
+            let b = diff[i - 1] - prevMean
+            lagSum += a * b
+            curSq += a * a
+            prevSq += b * b
+        }
+        guard curSq > 0, prevSq > 0 else { return nil }
+        return lagSum / (curSq * prevSq).squareRoot()
     }
 
     // MARK: - Windowed analysis
@@ -303,7 +426,9 @@ public enum HRVAnalyzer {
     /// ACROSS sleep stages and can read 2-3× higher — the index reflects SHORT-TERM variability, so it is
     /// window-comparable to a wearable's short SDNN reading (e.g. Apple Watch's ~1-min
     /// `heartRateVariabilitySDNN` samples) and is the value that can be honestly cross-checked against one.
-    /// Segments with fewer than `minBeats` clean intervals are skipped; nil when no segment qualifies.
+    /// Segments with fewer than `minBeats` clean intervals are skipped, as are segments refused by the
+    /// existing beat-spread or beat-value quality gates. A banked or over-counted segment must not supply
+    /// a daily SDNN merely because its values survived cleaning. nil when no segment qualifies.
     /// Pure, deterministic. Kotlin twin: `HrvAnalyzer.sdnnIndex`.
     public static func sdnnIndex(_ rr: [RRInterval], segmentSec: Int = 300) -> Double? {
         guard segmentSec > 0, let first = rr.map(\.ts).min(), let last = rr.map(\.ts).max(),
@@ -311,13 +436,50 @@ public enum HRVAnalyzer {
         var segStart = first
         var segmentSDNNs: [Double] = []
         while segStart <= last {
-            if let sd = analyze(rr, windowStart: segStart, windowEnd: segStart + segmentSec - 1).sdnn {
+            let segment = rr.filter { $0.ts >= segStart && $0.ts < segStart + segmentSec }.sortedByTsStable()
+            let times = segment.map(\.ts)
+            let values = segment.map { Double($0.rrMs) }
+            let coverage = rrCoverage(tsSec: times, rrMs: values)
+            // Both over-count verdicts refuse SDNN, so no duplicate-collapse sort is needed to tell
+            // them apart. Use the same existing gates the timestamp-aware SDNN callers must apply.
+            let verdict = classifyCoverage(coverage: coverage, collapsed: coverage)
+            let accurate = beatAccurateFraction(tsSec: times, rrMs: values)
+            if beatSpreadIsTrustworthy(verdict), beatValuesAreTrustworthy(beatAccurateFraction: accurate),
+               let sd = analyze(rawRR: values).sdnn {
                 segmentSDNNs.append(sd)
             }
             segStart += segmentSec
         }
         guard !segmentSDNNs.isEmpty else { return nil }
         return segmentSDNNs.reduce(0, +) / Double(segmentSDNNs.count)
+    }
+
+    /// The beats of a night that may be handed to another app as beat-to-beat data (Apple Health's heartbeat
+    /// series), cut into the same five-minute segments `sdnnIndex` scores. A reader computes its own
+    /// successive-difference HRV from them, so a segment is kept only when it clears both gates NOOP applies
+    /// before trusting that statistic itself: no over-counted beats (`successiveDiffIsTrustworthy`) and
+    /// individually accurate values rather than a record period decomposed across one timestamp
+    /// (`beatValuesAreTrustworthy`). A refused segment drops out on its own and the rest of the night is kept.
+    /// Segments come back in time order, each sorted stably by `ts`. Pure.
+    public static func exportableBeatSegments(_ rr: [RRInterval], segmentSec: Int = 300) -> [[RRInterval]] {
+        guard segmentSec > 0, let first = rr.map(\.ts).min(), let last = rr.map(\.ts).max() else { return [] }
+        let sorted = rr.sortedByTsStable()
+        var out: [[RRInterval]] = []
+        var segStart = first
+        while segStart <= last {
+            let segment = sorted.filter { $0.ts >= segStart && $0.ts < segStart + segmentSec && $0.rrMs > 0 }
+            segStart += segmentSec
+            guard !segment.isEmpty else { continue }
+            let times = segment.map(\.ts)
+            let values = segment.map { Double($0.rrMs) }
+            let verdict = classifyCoverage(coverage: rrCoverage(tsSec: times, rrMs: values),
+                                           collapsed: collapsedCoverage(tsSec: times, rrMs: values))
+            guard successiveDiffIsTrustworthy(verdict),
+                  beatValuesAreTrustworthy(beatAccurateFraction: beatAccurateFraction(tsSec: times, rrMs: values))
+            else { continue }
+            out.append(segment)
+        }
+        return out
     }
 
     // MARK: - Rolling / windowed rMSSD timeline (#803)

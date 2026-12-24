@@ -4,13 +4,25 @@ import StrandAnalytics
 import WhoopProtocol
 import WhoopStore
 import OuraProtocol
+import StrandCore
 
 /// Observable snapshot of the live connection + biometric state, driven by FrameRouter
 /// (from decoded frames) and BLEManager (from CoreBluetooth callbacks).
 /// `@MainActor` so SwiftUI views observe it safely; mutators are called on the main queue.
 @MainActor
 public final class LiveState: ObservableObject {
-    @Published public var connected: Bool = false
+    @Published public var connected: Bool = false {
+        // When the current link came up, for `StrapSyncHealth`: a new link gets time to offload before a missing
+        // history counts. Set here rather than at each of the write sites, so none can forget it.
+        didSet {
+            guard connected != oldValue else { return }
+            connectedAt = connected ? Date() : nil
+            onLinkChange?(connected)
+        }
+    }
+    /// Told when a link comes up or ends (`BLEManager.noteLink`), for the same reason as above.
+    var onLinkChange: ((Bool) -> Void)?
+    public private(set) var connectedAt: Date?
     // NOTE: do NOT auto-clear `pairingHint` when `bonded` flips true. On a 5/MG, `bonded` is also set by
     // the live-HR shortcut (BLEManager — HR over the unbonded standard profile), so clearing the hint
     // there hides the still-accurate "free the strap" guidance from users who are streaming HR but never
@@ -296,7 +308,7 @@ public final class LiveState: ObservableObject {
 
     // MARK: - R-R transport snapshot (#2117)
 
-    /// What this device has banked versus what its unit policy can actually score.
+    /// When this device first banked an R-R beat, and first banked one on a unit-labelled channel.
     ///
     /// Banked here for the same reason `strapRange` is: the export assembler turns it into a UNIVERSAL
     /// line that rides EVERY Test Centre report, so a wearer whose HRV went blank self-diagnoses without
@@ -307,20 +319,20 @@ public final class LiveState: ObservableObject {
     public struct RRTransport: Equatable, Sendable {
         public var strictWhoop5: Bool
         public var firstRecordedUnix: Int?
-        public var firstScorableUnix: Int?
-        public init(strictWhoop5: Bool, firstRecordedUnix: Int?, firstScorableUnix: Int?) {
+        public var firstLabelledUnix: Int?
+        public init(strictWhoop5: Bool, firstRecordedUnix: Int?, firstLabelledUnix: Int?) {
             self.strictWhoop5 = strictWhoop5
             self.firstRecordedUnix = firstRecordedUnix
-            self.firstScorableUnix = firstScorableUnix
+            self.firstLabelledUnix = firstLabelledUnix
         }
     }
     @Published public private(set) var rrTransport: RRTransport?
 
     /// Bank the device's R-R transport facts. Two indexed MINs at the call site, so this is cheap enough
     /// to refresh on connect rather than being cached across links.
-    public func setRRTransport(strictWhoop5: Bool, firstRecordedUnix: Int?, firstScorableUnix: Int?) {
+    public func setRRTransport(strictWhoop5: Bool, firstRecordedUnix: Int?, firstLabelledUnix: Int?) {
         rrTransport = RRTransport(strictWhoop5: strictWhoop5, firstRecordedUnix: firstRecordedUnix,
-                                  firstScorableUnix: firstScorableUnix)
+                                  firstLabelledUnix: firstLabelledUnix)
     }
 
     /// Clear the banked facts. Deliberately NOT called from `clearBiometrics` the way `clearStrapRange`
@@ -406,6 +418,10 @@ public final class LiveState: ObservableObject {
     /// cleared on disconnect so a stale version can't outlive the link. Twin of the Android
     /// LiveState.strapFirmware.
     @Published public var strapFirmware: String? = nil
+    /// The lock state the strap reported in its revision-3 hello (`HelloLockState`): "locked", "unlocked" or
+    /// "not_initialised"; nil until a 5/MG answers it, and cleared on disconnect with the firmware. Twin of
+    /// the Android `LiveState.strapLockState`.
+    @Published public var strapLockState: String? = nil
     /// True while a user-initiated reboot (#166) is in flight — from sending REBOOT_STRAP until the strap
     /// reconnects (or the settle timeout gives up). Combined with `!connected` it drives the Devices
     /// card's transient "Reconnecting…" pill so the restart reads as intentional. Twin of the Android
@@ -473,6 +489,11 @@ public final class LiveState: ObservableObject {
     /// Wrist-wear state from WRIST_ON/WRIST_OFF events. Defaults true so wear-gated features work
     /// before the first event arrives; flipped by FrameRouter on a real event.
     @Published public var worn: Bool = true
+    /// The last wrist event on the CURRENT link (true = WRIST_ON, false = WRIST_OFF), nil until one arrives.
+    /// `worn` survives a disconnect, and a strap put back on while unlinked sends its WRIST_ON only as history;
+    /// so a verdict that excuses an empty offload as off-wrist reads this, which `BLEManager` clears at every
+    /// connect, and never `worn`. Adapted from ayiskakov/noop (W06-109).
+    public var wristEventThisLink: Bool?
 
     /// #580 — true when a connected WHOOP 5/MG streams live HR fine but its firmware hands over no history
     /// offload (consecutive empty backfills). Lets the home state read "connected, history sync is
@@ -509,6 +530,9 @@ public final class LiveState: ObservableObject {
     @Published public var sensorSpeedKmh: Double? = nil
     /// Instantaneous cadence — running steps/min (RSC) or crank rpm (CSC/CPS) — from a connected sensor.
     @Published public var sensorCadence: Double? = nil
+    /// Provenance and receive time for cadence warnings; never substitute wrist steps for a sensor.
+    public var sensorCadenceKind: String?
+    public var sensorCadenceReceivedAt: Date?
     /// Instantaneous power in watts from a connected cycling-power (CPS) sensor.
     @Published public var sensorPowerWatts: Int? = nil
 
@@ -517,6 +541,8 @@ public final class LiveState: ObservableObject {
     public func clearSensorMetrics() {
         sensorSpeedKmh = nil
         sensorCadence = nil
+        sensorCadenceKind = nil
+        sensorCadenceReceivedAt = nil
         sensorPowerWatts = nil
     }
 
@@ -618,6 +644,10 @@ public final class LiveState: ObservableObject {
     /// anyway, so persisting a stale error across launches would outlive its relevance.
     @Published public var lastSyncError: String? = nil
 
+    /// What the system last said about Bluetooth (`StrapRadioState`), written only by `BLEManager` from its central's
+    /// state updates. Setup and Today's strap warning name the cause from here; it ends with the next update.
+    @Published public var strapRadio: StrapRadioState = .unknown
+
     /// True while a historical offload session is running, so screens can say "Syncing strap
     /// history…" instead of presenting half-loaded data as final (#77).
     @Published public var backfilling = false
@@ -631,6 +661,23 @@ public final class LiveState: ObservableObject {
     /// Chunks acked during the current offload session — an honest progress signal (total pending is
     /// unknowable from the protocol, so a count, never a percent).
     @Published public var syncChunksThisSession: Int = 0
+    /// The newest record the history download has banked (`Backfiller.historyFrontierUnix`), set at each acked
+    /// chunk. With `strapRange` it gives the first sync's percent (`FirstWeekLine.historyPercent`). Display only.
+    @Published public var historyFrontierUnix: Int?
+    /// A post-offload scoring pass is waiting out the chain or running. Twin of the Android
+    /// `LiveState.analyzingHistory`, which has published this since its own pacing landed.
+    ///
+    /// The Sleep page needs it. It used to infer "a pass is about to start" from `lastSyncedAt` being
+    /// less than five seconds old, which was tuned to the two-second debounce; with the pass now waiting
+    /// for the chunks to go quiet (see `PostBackfillPacing`) that guess expires mid-wait and the page
+    /// would fall through to its "waiting for last night's sleep" verdict while the night was in fact
+    /// being offloaded. A guess at a state nobody published; now it is published.
+    @Published public var analyzingHistory = false
+    /// Monotonic uptime at which the last historical chunk landed, nil until one has. What
+    /// `PostBackfillPacing` waits on, so the scoring pass follows the CHAIN rather than the two-second
+    /// quiet window on `lastSyncedAt`, which is stamped once per session and fires in the middle of an
+    /// auto-continued offload. Spans sessions on purpose; cleared with the link.
+    @Published public var lastBackfillChunkAt: TimeInterval?
 
     /// Undecodable HISTORICAL_DATA record frames seen this offload session whose raw bytes WERE
     /// preserved to the on-device archive (#77 / #91). Drives the honest "saved on this Mac" sync
@@ -683,6 +730,15 @@ public final class LiveState: ObservableObject {
     /// low-bandwidth 0x2A37 standard Heart Rate profile, so live HR can still flow on a radio that otherwise
     /// looped forever. Informational note for the Live screen; cleared on a clean reconnect or Live re-open.
     @Published public var standardHRMode: String? = nil
+
+    /// Whether the strap is broadcasting its heart rate to anything in range — the strap's OWN answer, not
+    /// what the app's switch says.
+    ///
+    /// Three states, and the third is the point: nil means nobody has asked this strap, which is NOT "off".
+    /// The setting lives on the strap and survives a reinstall, a new phone or an off that never reached
+    /// it, so a wearer can hold a strap that broadcasts around the clock while every switch in the app
+    /// reads off. Written only by a read-back the strap answered (`BLEManager.noteStrapSharingState`).
+    @Published public var strapSharingOn: Bool? = nil
 
     public init() {}
 
@@ -754,10 +810,14 @@ public final class LiveState: ObservableObject {
         rrSeq += 1
         let valid = intervals.filter { $0 > 0 }
         guard !valid.isEmpty else { return }
-        rrRecent.append(contentsOf: valid)
-        if rrRecent.count > recentLimit {
-            rrRecent.removeFirst(rrRecent.count - recentLimit)
+        // Built aside and assigned once: an append and a trim on the published array were two change
+        // notifications per packet, each a pass over every view that observes this object.
+        var recent = rrRecent
+        recent.append(contentsOf: valid)
+        if recent.count > recentLimit {
+            recent.removeFirst(recent.count - recentLimit)
         }
+        rrRecent = recent
     }
 
     /// Blank the live heart rate and the latest R-R packet while the link stays up: the strap reported itself
@@ -859,11 +919,25 @@ public final class LiveState: ObservableObject {
     /// Still hard-bounded (never exceeds `maxLogLines + trimSlack`).
     private static let trimSlack = 256
 
+    /// The device clock of the newest "Clock correlated:" line, nil before one was logged this session.
+    private(set) var clockCorrelatedDevice: Int?
+
     public func append(log line: String, domain: TestDomain? = nil) {
-        // Tag inert when nil (today's behaviour, byte-identical). When tagged, prefix a compact,
-        // parseable marker the export filters on. Redaction is STILL the only scrub point
-        // (redactPii below); tagging happens BEFORE redaction so the scrub covers the whole line.
-        let tagged = domain.map { "[\($0.id)] " + line } ?? line
+        // Every line gets a wall-clock stamp here unless the caller already wrote one. Most of report.txt
+        // comes through `BLEManager.log()`, which stamps "[HH:mm:ss] " itself; everything that reaches this
+        // sink directly (the Display monitor's frame/hitch digests, the re-score line, the dashboard-cache
+        // refresh) used to land with NO time at all. That is fine until someone has to explain a 128 ms
+        // hitch: the one question a frame trace exists to answer is "what else was the app doing in that
+        // second", and an unstamped `frameSummary` cannot be lined up against the stamped backfill line
+        // above it. Stamping at the single sink fixes the whole class of them at once.
+        // The stamp goes OUTSIDE the domain tag ("[15:56:56] [display] frameSummary ..."), for two reasons:
+        // every line in report.txt then opens with a time, and the tag stays glued to the line body so the
+        // many `contains("[battery] bank soc=...")`-shaped readers keep matching. `taggedTail` steps over
+        // the stamp before its prefix test.
+        // Tag inert when nil (today's behaviour). Redaction is STILL the only scrub point (redactPii
+        // below); tagging happens BEFORE redaction so the scrub covers the whole line.
+        let stamp = Self.hasLeadingTimestamp(line) ? "" : "[\(Self.logStamp())] "
+        let tagged = stamp + (domain.map { "[\($0.id)] " + line } ?? line)
         let safe = Self.redactPii(tagged)
         logBuffer.append(safe)
         // Batched trim: overrun by `trimSlack`, then trim back to the cap in one shot (amortized O(1)/line).
@@ -874,6 +948,11 @@ public final class LiveState: ObservableObject {
         // BEFORE the coalesced publish and never inside it: capture is per line, only the notification waits.
         Self.archive.append(safe)
         publishLogCoalesced()
+        // The newest clock correlation is kept as it is logged; scanning the whole buffer for it on every
+        // redraw of the Devices and Test Centre screens cost a main-thread pass over up to 5,000 lines.
+        if safe.contains("Clock correlated:") {
+            clockCorrelatedDevice = ConnectionReadout.clockCorrelatedDevice(logLines: [safe])
+        }
         // #990: fold the Backfiller's per-session "session persisted N rows" summary into the persisted
         // ALL-TIME drained-rows tally, right here at the single log sink (no new BLE seam). The summary
         // is emitted unconditionally whenever rows landed (#150), so the cumulative counter accrues on
@@ -882,6 +961,36 @@ public final class LiveState: ObservableObject {
         if line.contains("session persisted"), let rows = ConnectionReadout.drainedRowsFromSummary(line) {
             TestCentre.noteDrainedRows(rows)
         }
+    }
+
+    /// The "HH:mm:ss" stamp `append` prefixes, matching `BLEManager.log()`'s formatter exactly so a
+    /// sink-stamped line and a caller-stamped line are indistinguishable in report.txt. The formatter is
+    /// cached (building one per line is the expensive part) and safe to share: the whole class is
+    /// `@MainActor`, so every append runs on one thread.
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+
+    static func logStamp(_ date: Date = Date()) -> String { logTimeFormatter.string(from: date) }
+
+    /// True when `line` already opens with a "[HH:mm:ss]" stamp, so the sink never double-stamps a line
+    /// that came through `BLEManager.log()`. Shape-checked over UTF-8 (a fixed 10-byte prefix: bracket,
+    /// two digits, colon, two digits, colon, two digits, bracket) rather than parsed, so the common path
+    /// is a handful of byte compares and no allocation.
+    static func hasLeadingTimestamp(_ line: String) -> Bool {
+        let b = Array(line.utf8.prefix(10))
+        guard b.count == 10, b[0] == UInt8(ascii: "["), b[9] == UInt8(ascii: "]"),
+              b[3] == UInt8(ascii: ":"), b[6] == UInt8(ascii: ":") else { return false }
+        for i in [1, 2, 4, 5, 7, 8] where !(b[i] >= UInt8(ascii: "0") && b[i] <= UInt8(ascii: "9")) {
+            return false
+        }
+        return true
+    }
+
+    /// `line` without its leading "[HH:mm:ss] " stamp (unchanged when it carries none), so a reader that
+    /// keys on what the line STARTS with is unaffected by stamping.
+    static func withoutLeadingTimestamp(_ line: String) -> String {
+        hasLeadingTimestamp(line) ? String(line.dropFirst(11)) : line
     }
 
     /// How often at most the log publishes, however fast lines arrive. Matches the Android twin's 250ms.
@@ -955,7 +1064,7 @@ public final class LiveState: ObservableObject {
     /// strips it (the tag is prepended before the scrub, which only touches identifiers). (Group E)
     public func taggedTail(domain: TestDomain) -> [String] {
         let prefix = "[\(domain.id)] "
-        return log.filter { $0.hasPrefix(prefix) }
+        return log.filter { Self.withoutLeadingTimestamp($0).hasPrefix(prefix) }
     }
 
     // MARK: - The log on disk
@@ -987,7 +1096,6 @@ public final class LiveState: ObservableObject {
     /// `LiveState` instance. Mirrors `exportableLogText()`'s header so a scheduled drop reads the same as a
     /// manual share (this is a `static` so a background task needs no main-actor instance).
     nonisolated public static func scheduledExportText(extraHeaderLines: [String] = []) -> String {
-        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         #if os(iOS)
         let osName = "iOS"
         #else
@@ -1014,11 +1122,16 @@ public final class LiveState: ObservableObject {
     /// The bundle id matters because the `.ipa` ships unsigned and a re-signer can rewrite it, which changes
     /// how Apple Health identifies this app as a source and which background-task identifiers iOS accepts.
     ///
-    /// The version and build identify nobody. The bundle id is the app's own identifier and normally does
-    /// not either, but `Config/BundleId.xcconfig` exists so someone building from source can set their own
-    /// `BUNDLE_ID_PREFIX`, and that string is whatever they chose. It is printed anyway, and NOT routed
-    /// through `redactPii`, because seeing the real id IS the diagnostic and masking it would defeat the
-    /// point on exactly the builds most likely to need it.
+    /// The version and build identify nobody. The bundle id did, and that is why only its LAST component
+    /// is printed now: `Config/BundleId.xcconfig` lets whoever builds from source set `BUNDLE_ID_PREFIX`,
+    /// and people put their own name there. The owner's did, so his real name rode out in every strap
+    /// log, every scheduled export and every bug report, and the one place it could never be taken back
+    /// from is somebody else's copy of the file (2026-11-16, at his request).
+    ///
+    /// The diagnostic survives the masking, which is why this is not the loss the earlier note feared:
+    /// what it has to answer is whether a re-signer rewrote the id, and a rewrite changes the last
+    /// component too, or replaces it with something that is plainly not this app's. `…noopai` says as
+    /// much about that as the whole string did, without saying who built it.
     ///
     /// Shared by both header builders on purpose: the two used to construct the same `App:` line
     /// independently, which is how a field goes into one export and not the other.
@@ -1026,8 +1139,43 @@ public final class LiveState: ObservableObject {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        let bundleID = Bundle.main.bundleIdentifier ?? "?"
-        return "\(version) (\(build)) \(bundleID)"
+        return "\(version) (\(build)) · \(buildStamp ?? "no build stamp") · \(Self.maskedBundleID)"
+    }
+
+    /// The bundle id with everything before its last component dropped: `com.someone.noopai` prints as
+    /// `…noopai`. An id with no dot in it is masked whole, because then the single component IS whatever
+    /// the builder chose to call it.
+    nonisolated static var maskedBundleID: String {
+        guard let full = Bundle.main.bundleIdentifier, !full.isEmpty else { return "?" }
+        guard let last = full.split(separator: ".").last, full.contains(".") else { return "…" }
+        return "…\(last)"
+    }
+
+    /// WHICH BUILD this is, not just which version — the channel, the commit and the date, as the builder
+    /// supplied them (`NOOP_BUILD_STAMP` → the `NOOPBuildStamp` Info.plist key; every CI build passes it,
+    /// testing builds and releases alike).
+    ///
+    /// Since 2026-11-18 the string LEADS with its channel, `testing` or `release`, so About and the log
+    /// header say which kind of build this is. Nothing else could: a testing build and the release of the
+    /// same train both read "13.0.0" here, and every workflow stamped the bare commit and date. The word
+    /// is the builder's to supply and this property's only to print, as with the rest of the stamp.
+    ///
+    /// Neither number above identifies a build: `MARKETING_VERSION` is the release train, the iOS
+    /// `CURRENT_PROJECT_VERSION` moves once per release and the macOS app's `CFBundleVersion` is a
+    /// literal that has not changed in months. A tester's log therefore read the same whether or not it
+    /// carried the fix the report was about, and the only way to tell was to ask (#47). Android's twin is
+    /// `BuildIdentity`, and both the log header and the About card read this one property, so a log and a
+    /// screenshot of one install cannot name different builds.
+    ///
+    /// Nil on a build that was not stamped, which the readouts say rather than leaving the field out: an
+    /// absent stamp is itself the diagnostic ("not built by CI").
+    nonisolated static var buildStamp: String? {
+        let raw = (Bundle.main.infoDictionary?["NOOPBuildStamp"] as? String) ?? ""
+        let stamp = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An unexpanded "$(NOOP_BUILD_STAMP)" means the setting reached the plist undefined. That is not a
+        // stamp, and printing it would name a build nobody can look up.
+        guard !stamp.isEmpty, !stamp.hasPrefix("$(") else { return nil }
+        return stamp
     }
 
     /// Scrub personal identifiers from a strap-log line so it's safe to share publicly (#445): BLE MAC
@@ -1114,7 +1262,7 @@ public final class LiveState: ObservableObject {
     ///
     /// Anything not on this list is DROPPED, which is the point: a naming shape nobody anticipated loses
     /// by default. Kotlin twin: `SAFE_DEVICE_NAME_TOKEN_RE`.
-    private static let safeDeviceNameToken = try? NSRegularExpression(
+    private nonisolated static let safeDeviceNameToken = try? NSRegularExpression(
         pattern: "^(whoop|mg|polar|verity|sense|wahoo|tickr|garmin|hrm|forerunner|fenix|vantage|ignite|amazfit|huami|zepp|xiaomi|mi|band|coospo|magene|suunto|scosche|rhythm|kickr|tacx|elite|cateye|decathlon|kalenji|geonaute|h6|h7|h9|h10|h64|h808s|oh1|dual|\\d+(\\.\\d+)?)$", options: [.caseInsensitive])
 
     /// A device name reduced to what is safe to put in a shared log: the MODEL, never the person.
@@ -1143,7 +1291,7 @@ public final class LiveState: ObservableObject {
         return safe.isEmpty ? "<name>" : "<name> " + safe.joined(separator: " ")
     }
 
-    private static let hexRunRegex = try? NSRegularExpression(pattern: "[0-9a-fA-F]{16,}")
+    private nonisolated static let hexRunRegex = try? NSRegularExpression(pattern: "[0-9a-fA-F]{16,}")
 
     nonisolated static func redactPii(_ s: String) -> String {
         var out = s
@@ -1231,7 +1379,6 @@ public final class LiveState: ObservableObject {
     /// session log. Shared so BOTH the Live screen's log card AND a macOS Settings shortcut (#507 — a 4.0
     /// owner couldn't find the log on Mac) build the SAME text. Call on the main thread (button taps).
     func exportableLogText(extraHeaderLines: [String] = []) -> String {
-        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         #if os(iOS)
         let osName = "iOS"
         #else
@@ -1247,6 +1394,12 @@ public final class LiveState: ObservableObject {
         let healthLines = HealthSyncStats.summaryLines()
         if !healthLines.isEmpty { header += healthLines.joined(separator: "\n") + "\n" }
         #endif
+        // Which strap events kicked a sync this session (see StrapEventStats). Silent when none arrived.
+        let eventLines = StrapEventStats.summaryLines()
+        if !eventLines.isEmpty { header += eventLines.joined(separator: "\n") + "\n" }
+        // What the energy model's refreshes cost this session (see EnergyRefreshStats). Silent when none ran.
+        let energyLines = EnergyRefreshStats.summaryLines()
+        if !energyLines.isEmpty { header += energyLines.joined(separator: "\n") + "\n" }
         // #453: the BODY is scrubbed as it is appended, but these header lines come from the diagnostics
         // block and never pass through that path - and they carry device ids, which embed a BLE address
         // for a re-added or second strap. Same redactor, so one export cannot be safe while the other leaks.
@@ -1311,5 +1464,46 @@ public enum LiveConsoleReadout {
         // half-away-from-zero and Kotlin's Math.round is half-up, identical over the 0...100 this sees.
         if activeIsWhoop { return whoopPct.map { Int($0.rounded()) } }
         return ringPct
+    }
+
+    /// Intervals the rolling RMSSD reads, and the fewest it will answer over.
+    public static let rmssdWindow = 12
+    public static let rmssdMinimumIntervals = 3
+
+    /// The console's rolling RMSSD over the recent R-R buffer, in ms, or nil until enough intervals land.
+    ///
+    /// One place, because the console states this figure on more than one surface and a second spelling
+    /// of it could drift from the first without anyone noticing — the same reason the alarm times resolve
+    /// through one funnel. The arithmetic is `HRVAnalyzer.rmssdRaw`, which is how the whole app measures
+    /// HRV; nothing here re-derives it.
+    ///
+    /// Deliberately the RAW figure over the last `rmssdWindow` intervals: a live indicator, not a clinical
+    /// one. It is gap-unaware on purpose and is blanked on disconnect by `clearBiometrics`, so a reading
+    /// never outlives the stream it came from.
+    public static func rollingRMSSD(_ rr: [Int]) -> Double? {
+        let values = rr.suffix(rmssdWindow).map(Double.init)
+        guard values.count >= rmssdMinimumIntervals else { return nil }
+        return HRVAnalyzer.rmssdRaw(Array(values))
+    }
+
+    /// Whether the console is looking at a live link: a bonded WHOOP, or a ring actually streaming HR.
+    ///
+    /// #218 again, resolved once. A ring streams live HR WITHOUT a WHOOP bond, so `activeConnection` is
+    /// false for it by construction and every surface that forgot the second half read "—" mid-stream.
+    /// `streamingLiveHR` is Oura-only, so this never widens what counts as a link for a WHOOP.
+    public static func isLiveLink(activeConnection: Bool, connected: Bool, streamingLiveHR: Bool) -> Bool {
+        activeConnection || (connected && streamingLiveHR)
+    }
+
+    /// Whether the wearer has the device ON, for the surfaces that say so in a word.
+    ///
+    /// A ring reports a precise live wear state (live-HR presence, charger state, a removal watchdog), so
+    /// it wins when it is there: it drops the moment the ring comes off, unlike a lingering stream flag.
+    /// A WHOOP has no such signal, so it keeps the worn flag with the stream as a fallback — which is what
+    /// stops a stale WRIST_OFF from a previous source reading "off" mid-stream (#218).
+    public static func isWorn(ouraWearState: OuraWearState?, worn: Bool, connected: Bool,
+                              streamingLiveHR: Bool) -> Bool {
+        if let ouraWearState { return ouraWearState == .worn }
+        return worn || (connected && streamingLiveHR)
     }
 }

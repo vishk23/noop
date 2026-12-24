@@ -98,19 +98,21 @@ public enum OuraRingGen: String, Sendable, CaseIterable, Codable {
         return gen(after: "gen") ?? gen(after: "ring")
     }
 
-    /// Authoritative generation from the ring's GetProductInfo hardware id (e.g. "BLB_03"). The trailing
-    /// "_NN" encodes the generation — validated on-device on a Gen3 ("BLB_03" → gen3, 2026-07-24); the gen4/5
-    /// codes are unconfirmed, so an unrecognised suffix returns nil (never a guess — honest-data). Unlike
+    /// Authoritative generation from the ring's GetProductInfo hardware id (e.g. "BLB_03"). The PREFIX names
+    /// the hardware family, the "_NN" after it is a board revision, not the generation: a Ring 4 reports
+    /// "ORE_06" (captured on a Ring 4, fw 2.12.3), which the earlier "_NN = generation" reading turned into
+    /// no generation at all. Prefix table from open_oura (`crates/oura-protocol/src/device.rs`, MIT,
+    /// Copyright (c) 2026 Thomas Marchand), see ATTRIBUTION.md: BLB_ Gen 3 (BLB_03 validated on-device here
+    /// 2026-07-24), KTH_/ORE_/JAD_ Gen 4, COR_ Ring 5. Older (GPS_, PRC_, NMC_, SMB_) and prototype families
+    /// are not a generation NOOP drives and return nil, as does anything unrecognised (never a guess). Unlike
     /// `recognise(advertisedName:)`, this reads the generation FROM THE RING, so it is trustworthy (#772).
     public static func from(hardwareId: String) -> OuraRingGen? {
-        guard let underscore = hardwareId.lastIndex(of: "_") else { return nil }
-        let digits = hardwareId[hardwareId.index(after: underscore)...].prefix(while: \.isNumber)
-        switch Int(digits) {
-        case 3: return .gen3
-        case 4: return .gen4
-        case 5: return .gen5
-        default: return nil
-        }
+        let families: [(prefix: String, gen: OuraRingGen)] = [
+            ("BLB_", .gen3),
+            ("KTH_", .gen4), ("ORE_", .gen4), ("JAD_", .gen4),
+            ("COR_", .gen5),
+        ]
+        return families.first { hardwareId.hasPrefix($0.prefix) && hardwareId.count > $0.prefix.count }?.gen
     }
 
     /// Recover the generation from a stored PairedDevice.model string ("Oura Ring 3/4/5"). Defaults

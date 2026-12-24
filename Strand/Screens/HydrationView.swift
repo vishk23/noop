@@ -34,7 +34,7 @@ struct HydrationView: View {
     @State private var importedML: Double = 0
     @State private var editingEntry: HydrationEntry?
     /// #798 - the user's custom container size (ml), editable from the custom-size sheet. Persisted local-only.
-    @AppStorage(HydrationStore.customSizeKey) private var customSizeML = HydrationGoal.cupML
+    @AppStorage(HydrationStore.customSizeKey) private var customSizeML = HydrationStore.localCupML
     @State private var showCustomSizeSheet = false
 
     /// "Card transparency" (0–100, default 100): fades the hydration cards in lockstep with the frosted
@@ -48,17 +48,25 @@ struct HydrationView: View {
 
     var body: some View {
         ScreenScaffold(title: "Hydration",
-                       subtitle: "Your fluid intake today, on \(Platform.deviceNounPhrase) only.",
+                       subtitle: classicOnlySubtitle("Your fluid intake today, on \(Platform.deviceNounPhrase) only."),
                        onRefresh: { await reload() },
                        // Liquid finish: the same full-bleed day-of-sky backdrop Today + the other liquid
                        // tabs carry, so Hydration sits in one atmosphere.
                        topBackground: liquidScaffoldSky()) {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
-                ringSection
-                logSection
-                entriesSection
-                historySection
-                todayTotalSection
+                if NoopVisualStyle.skin == .forge {
+                    forgeHero
+                    forgeAddCard
+                    forgeDrinks
+                    ForgeSectionHeading("Last 7 days")
+                    historySection
+                } else {
+                    ringSection
+                    logSection
+                    entriesSection
+                    historySection
+                    todayTotalSection
+                }
                 Text("A simple goal that adjusts to your effort. General wellness guidance, not medical advice.")
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textTertiary)
@@ -90,6 +98,103 @@ struct HydrationView: View {
         }
     }
 
+    // MARK: - New design
+
+    /// The day's water as a glass filling toward the goal, the figure under it.
+    private var forgeHero: some View {
+        card(padding: 18) {
+            VStack(spacing: NoopMetrics.space3) {
+                ForgeWaterGlass(fraction: heroFraction)
+                    .frame(width: 104, height: 136)
+                    .accessibilityHidden(true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    CountUpText(value: HydrationGoal.litres(fromML: totalML),
+                                format: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) },
+                                font: StrandFont.rounded(44, weight: .bold),
+                                color: StrandPalette.textPrimary)
+                    Text(String(localized: "of \(UnitFormatter.localizedMark(String(format: "%.1f", HydrationGoal.litres(fromML: Double(goalML))))) L"))
+                        .font(StrandFont.title2)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
+                Text("\(percent)% of today's goal")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private var forgeAddCard: some View {
+        card(padding: 18) {
+            VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                Text("Add a drink")
+                    .font(StrandFont.headline)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                HStack(spacing: NoopMetrics.space2) {
+                    forgeDrinkButton("Sip", systemImage: "drop", ml: HydrationGoal.sipML)
+                    forgeDrinkButton("Cup", systemImage: "cup.and.saucer.fill", ml: HydrationStore.localCupML)
+                    forgeDrinkButton("Bottle", systemImage: "waterbottle.fill", ml: HydrationGoal.bottleML)
+                }
+                HStack(spacing: NoopMetrics.space2) {
+                    Button { Task { await add(ml: customSizeML) } } label: {
+                        Label("Custom \(customSizeML) ml", systemImage: "drop.circle")
+                            .font(StrandFont.subhead.weight(.semibold))
+                            .foregroundStyle(StrandPalette.textPrimary)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(StrandPalette.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(LiquidPressStyle())
+                    .accessibilityLabel("Log custom \(customSizeML) millilitres")
+                    Button { showCustomSizeSheet = true } label: {
+                        Image(systemName: "pencil")
+                            .font(StrandFont.subhead.weight(.semibold))
+                            .foregroundStyle(StrandPalette.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .background(StrandPalette.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Set custom container size")
+                }
+                Text("Sip \(HydrationGoal.sipML) ml · Cup \(HydrationStore.localCupML) ml · Bottle \(HydrationGoal.bottleML) ml")
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+            }
+        }
+    }
+
+    private func forgeDrinkButton(_ title: LocalizedStringKey, systemImage: String, ml: Int) -> some View {
+        Button { Task { await add(ml: ml) } } label: {
+            VStack(spacing: 4) {
+                Image(systemName: systemImage).font(StrandFont.subhead)
+                Text(title)
+                    .font(StrandFont.subhead.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(StrandPalette.metricCyan)
+            .frame(maxWidth: .infinity, minHeight: 60)
+            .background(StrandPalette.metricCyan.opacity(0.13), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(LiquidPressStyle())
+        .accessibilityLabel(Text(title))
+    }
+
+    /// The drinks of the day, or what to do when there are none yet.
+    @ViewBuilder private var forgeDrinks: some View {
+        ForgeSectionHeading("Today's drinks")
+        if entries.isEmpty && importedML <= 0 {
+            card(padding: 18) {
+                Text("No drinks logged yet. Tap Sip, Cup or Bottle to start.")
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            entriesSection
+        }
+    }
+
     // MARK: - Hero (the vessel: water filling toward the goal, in litres)
 
     private var ringSection: some View {
@@ -100,15 +205,15 @@ struct HydrationView: View {
                 // litre figure counts up over it; the vessel fills to the SAME animated `heroFraction`
                 // driven on appear / after a log, so the fill and the number roll-up land together.
                 ZStack {
-                    LiquidVessel(value: heroFraction, tint: StrandPalette.accent, animated: true)
+                    LiquidVessel(value: heroFraction, tint: NoopVisualStyle.skin == .forge ? StrandPalette.metricCyan : StrandPalette.accent, animated: true)
                         .frame(width: 184, height: 184)
                     VStack(spacing: 2) {
                         CountUpText(value: HydrationGoal.litres(fromML: totalML),
-                                    format: { String(format: "%.1f", $0) },
+                                    format: { UnitFormatter.localizedMark(String(format: "%.1f", $0)) },
                                     font: StrandFont.rounded(40, weight: .bold),
                                     color: StrandPalette.textPrimary)
-                            .shadow(color: .black.opacity(0.5), radius: 6, y: 1)
-                        Text(String(localized: "of \(String(format: "%.1f", HydrationGoal.litres(fromML: Double(goalML)))) L"))
+                            .shadow(color: NoopVisualStyle.skin == .forge ? .clear : .black.opacity(0.5), radius: 6, y: 1)
+                        Text(String(localized: "of \(UnitFormatter.localizedMark(String(format: "%.1f", HydrationGoal.litres(fromML: Double(goalML))))) L"))
                             .font(StrandFont.subhead)
                             .foregroundStyle(StrandPalette.textSecondary)
                     }
@@ -116,7 +221,7 @@ struct HydrationView: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Hydration today")
-                .accessibilityValue("\(String(format: "%.1f", HydrationGoal.litres(fromML: totalML))) of \(String(format: "%.1f", HydrationGoal.litres(fromML: Double(goalML)))) litres")
+                .accessibilityValue("\(UnitFormatter.localizedMark(String(format: "%.1f", HydrationGoal.litres(fromML: totalML)))) of \(UnitFormatter.localizedMark(String(format: "%.1f", HydrationGoal.litres(fromML: Double(goalML))))) litres")
 
                 Text("\(percent)% of today's goal")
                     .font(StrandFont.footnote)
@@ -141,8 +246,8 @@ struct HydrationView: View {
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             HStack(spacing: NoopMetrics.gap) {
                 logButton("Sip", systemImage: "drop", ml: HydrationGoal.sipML)
-                logButton("Cup", systemImage: "cup.and.saucer.fill", ml: HydrationGoal.cupML)
-                logButton("Bottle", systemImage: "drop.fill", ml: HydrationGoal.bottleML)
+                logButton("Cup", systemImage: "cup.and.saucer.fill", ml: HydrationStore.localCupML)
+                logButton("Bottle", systemImage: "waterbottle.fill", ml: HydrationGoal.bottleML)
             }
             // #798 - a custom container the user sizes themselves. Tapping logs it; the pencil opens the
             // size editor so a one-off mug / flask / glass can be set once and reused.
@@ -163,7 +268,7 @@ struct HydrationView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Set custom container size")
             }
-            Text("Sip \(HydrationGoal.sipML) ml · Cup \(HydrationGoal.cupML) ml · Bottle \(HydrationGoal.bottleML) ml")
+            Text("Sip \(HydrationGoal.sipML) ml · Cup \(HydrationStore.localCupML) ml · Bottle \(HydrationGoal.bottleML) ml")
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
         }
@@ -171,10 +276,11 @@ struct HydrationView: View {
 
     /// One quick-add button using the secondary (no-gold) NoopButton style. Logs the amount and refreshes.
     private func logButton(_ title: LocalizedStringKey, systemImage: String, ml: Int) -> some View {
-        NoopButton(title, systemImage: systemImage, kind: .secondary, fullWidth: true) {
+        // Three across leave no room for "Flasche" beside a symbol in the new design's type.
+        NoopButton(title, systemImage: NoopVisualStyle.skin == .forge ? nil : systemImage, kind: .secondary, fullWidth: true) {
             Task { await add(ml: ml) }
         }
-        .accessibilityLabel("Log \(title)")
+        .accessibilityLabel(Text(title))
     }
 
     // MARK: - Today's logged drinks (#798) - swipe to delete, tap to edit
@@ -185,7 +291,7 @@ struct HydrationView: View {
         if !entries.isEmpty || importedML > 0 {
             card(padding: 18) {
                 VStack(alignment: .leading, spacing: NoopMetrics.gap) {
-                    Text("Today's drinks").strandOverline()
+                    if NoopVisualStyle.skin != .forge { Text("Today's drinks").strandOverline() }
                     if importedML > 0 { importedRow }
                     // #842 — render rows in a plain VStack inside the page ScrollView. The previous nested,
                     // scroll-disabled List with a hardcoded `count * 44 + 8` height clipped every row past
@@ -283,7 +389,7 @@ struct HydrationView: View {
     private var historySection: some View {
         card(padding: 18) {
             VStack(alignment: .leading, spacing: NoopMetrics.gap) {
-                Text("Last 7 days").strandOverline()
+                if NoopVisualStyle.skin != .forge { Text("Last 7 days").strandOverline() }
                 historyBars
             }
         }
@@ -298,18 +404,18 @@ struct HydrationView: View {
             // Scale the bars to the LARGER of the goal and the biggest day, so an over-goal day doesn't clip.
             let ceiling = max(Double(max(goalML, 1)), history.map(\.value).max() ?? 0, 1)
             let lastIndex = history.count - 1
+            let barColor = NoopVisualStyle.skin == .forge ? StrandPalette.metricCyan : StrandPalette.accent
             HStack(alignment: .bottom, spacing: 10) {
                 ForEach(Array(history.enumerated()), id: \.element.day) { idx, bar in
                     VStack(spacing: 6) {
                         ZStack(alignment: .bottom) {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(StrandPalette.textPrimary.opacity(0.10))
+                                .fill(NoopVisualStyle.skin == .forge ? Color.clear : StrandPalette.textPrimary.opacity(0.10))
                                 .frame(height: 96)
                             let frac = min(1.0, max(0.0, bar.value / ceiling))
                             if frac > 0 {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(idx == lastIndex ? StrandPalette.accent
-                                                           : StrandPalette.accent.opacity(0.45))
+                                    .fill(barColor.opacity(idx == lastIndex ? 1 : 0.55))
                                     .frame(height: max(3, 96 * CGFloat(frac)))
                             }
                         }
@@ -319,7 +425,7 @@ struct HydrationView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(weekdayInitial(bar.day)): \(String(format: "%.1f", HydrationGoal.litres(fromML: bar.value))) litres")
+                    .accessibilityLabel("\(weekdayInitial(bar.day)): \(UnitFormatter.localizedMark(String(format: "%.1f", HydrationGoal.litres(fromML: bar.value)))) litres")
                 }
             }
         }
@@ -363,26 +469,17 @@ struct HydrationView: View {
 
     // MARK: - Data
 
-    /// The single-letter weekday for a yyyy-MM-dd key (M T W T F S S), or "·" when unparseable. Mirrors
-    /// the Android `weekdayInitial` (EEE → first letter, US locale).
-    // #perf: fixed-locale formatters, hoisted to static so the history-bar ForEach doesn't allocate two
-    // DateFormatters per bar per render (label + a11y both call this). Locale is pinned (en_US_POSIX /
-    // en_US), so caching is behaviour-identical — no dependence on the device locale.
+    /// The single-letter weekday for a yyyy-MM-dd key in the app's language ("M D M D F S S" in German), or "·" when
+    /// unparseable. It was pinned to English, which a German page showed as "W T F S S M T" (photo round 2026-12-08).
     private static let dayKeyParser: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
-    private static let weekdayAbbrev: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "EEE"
-        return f
-    }()
     private func weekdayInitial(_ dayKey: String) -> String {
         guard let date = Self.dayKeyParser.date(from: dayKey) else { return "·" }
-        return String(Self.weekdayAbbrev.string(from: date).prefix(1))
+        return date.formatted(.dateTime.weekday(.narrow).locale(AppLanguage.activeLocale))
     }
 
     /// Log `ml` (additive day total + a per-entry row, #798) and refresh.
@@ -406,12 +503,12 @@ struct HydrationView: View {
 
     /// Load today's total + the 7-day history + today's per-entry list from the store.
     private func reload() async {
-        totalML = await repo.hydrationTotal(day: Repository.localDayKey(Date()))
+        totalML = await repo.hydrationTotal(day: Repository.logicalDayKey(Date()))
         history = await repo.hydrationHistory(days: 7)
         entries = repo.hydrationEntries()
         // #949: `totalML` already includes this; read it separately so the drinks card can name where
         // the difference came from instead of leaving an unexplained gap between the ring and the list.
-        importedML = await repo.hydrationImportedTotal(day: Repository.localDayKey(Date()))
+        importedML = await repo.hydrationImportedTotal(day: Repository.logicalDayKey(Date()))
     }
 }
 
@@ -481,3 +578,139 @@ private struct HydrationAmountSheet: View {
         #endif
     }
 }
+
+/// A drinking glass filling with water, the new design's picture of the day's fluid. The level rises with the
+/// figure under it (the caller animates `fraction`), and the surface sways for a few seconds after each change
+/// before it settles, so the glass moves when something happened and is still otherwise. Reduce Motion keeps
+/// the surface flat; the level still follows the figure.
+struct ForgeWaterGlass: View {
+    let fraction: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var motion = NoopMotionState.shared
+    /// When the level last changed; the sway fades out over `settle` seconds from here.
+    @State private var stirredAt = Date()
+    @State private var swaying = true
+    private static let settle: TimeInterval = 3.2
+
+    var body: some View {
+        Group {
+            // The clock exists only while the surface sways. At rest, or under the quiet-motion gate (Reduce
+            // Motion, Low Power, a covered window), the still glass is drawn with no timeline behind it.
+            if swaying, !motion.poseStill(reduceMotion) {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+                    let elapsed = timeline.date.timeIntervalSince(stirredAt)
+                    let fade = max(0, 1 - elapsed / Self.settle)
+                    glass(phase: elapsed * 2.4, amplitude: 3.5 * fade * fade)
+                }
+            } else {
+                glass(phase: 0, amplitude: 0)
+            }
+        }
+        // The glass appears in the new design, which is iOS only; the macOS 13 target compiles the
+        // older single-value form.
+        #if os(iOS)
+        .onChange(of: fraction) { _, _ in stir() }
+        #else
+        .onChange(of: fraction) { _ in stir() }
+        #endif
+        .task(id: stirredAt) {
+            // The surface has settled: drop the clock, so nothing redraws until the next drink.
+            try? await Task.sleep(nanoseconds: UInt64(Self.settle * 1_000_000_000))
+            swaying = false
+        }
+    }
+
+    private func stir() {
+        stirredAt = Date()
+        swaying = true
+    }
+
+    private func glass(phase: Double, amplitude: Double) -> some View {
+        // A glass of water in water's colours: a tinted body, a highlight down one side, a few rising
+        // bubbles once there is water, and droplets beside it. An empty glass still reads as a glass.
+        let water = StrandPalette.metricCyan
+        return ZStack {
+            GlassShape().fill(LinearGradient(colors: [water.opacity(0.10), water.opacity(0.04)],
+                                             startPoint: .top, endPoint: .bottom))
+            WaterShape(level: min(1, max(0.035, fraction)), phase: phase,
+                       amplitude: fraction > 0.001 ? amplitude : 0)
+                .fill(LinearGradient(colors: [water.opacity(0.65), water, .blue.opacity(0.85)],
+                                     startPoint: .top, endPoint: .bottom))
+                .clipShape(GlassShape())
+                .shadow(color: water.opacity(0.4), radius: 10, y: 4)
+            if fraction > 0.05 {
+                GeometryReader { geo in
+                    ForEach(0..<5, id: \.self) { i in
+                        Circle().fill(.white.opacity(0.55))
+                            .frame(width: CGFloat(3 + i % 3 * 2), height: CGFloat(3 + i % 3 * 2))
+                            .position(x: geo.size.width * [0.35, 0.55, 0.45, 0.62, 0.40][i],
+                                      y: geo.size.height * (1 - min(fraction, 1) * [0.2, 0.45, 0.65, 0.3, 0.8][i]))
+                    }
+                }
+                .clipShape(GlassShape())
+            }
+            GeometryReader { geo in
+                Capsule().fill(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0)],
+                                              startPoint: .top, endPoint: .bottom))
+                    .frame(width: geo.size.width * 0.07, height: geo.size.height * 0.62)
+                    .rotationEffect(.degrees(-5))
+                    .position(x: geo.size.width * 0.22, y: geo.size.height * 0.42)
+            }
+            GlassShape().stroke(water.opacity(0.55), lineWidth: 2)
+            Image(systemName: "drop.fill").font(.system(size: 18)).foregroundStyle(water)
+                .offset(x: 70, y: -38)
+            Image(systemName: "drop.fill").font(.system(size: 11)).foregroundStyle(water.opacity(0.6))
+                .offset(x: -66, y: 8)
+            Image(systemName: "sparkle").font(.system(size: 12, weight: .bold)).foregroundStyle(water.opacity(0.7))
+                .offset(x: 62, y: 30)
+        }
+    }
+}
+
+/// The glass: wide at the rim, narrowing to a rounded foot.
+private struct GlassShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let size = rect.size
+        let inset = size.width * 0.12
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: size.width, y: 0))
+        path.addLine(to: CGPoint(x: size.width - inset, y: size.height - 8))
+        path.addQuadCurve(to: CGPoint(x: size.width - inset - 8, y: size.height),
+                          control: CGPoint(x: size.width - inset, y: size.height))
+        path.addLine(to: CGPoint(x: inset + 8, y: size.height))
+        path.addQuadCurve(to: CGPoint(x: inset, y: size.height - 8), control: CGPoint(x: inset, y: size.height))
+        path.closeSubpath()
+        return path.offsetBy(dx: rect.minX, dy: rect.minY)
+    }
+}
+
+/// The water in the glass up to `level` (0 to 1 of its height), its surface a sine wave of `amplitude` points.
+/// The level is animatable, so a level change rises smoothly instead of jumping.
+private struct WaterShape: Shape {
+    var level: Double
+    var phase: Double
+    var amplitude: Double
+
+    var animatableData: Double {
+        get { level }
+        set { level = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        guard level > 0 else { return Path() }
+        let surface = rect.height * (1 - level)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        let steps = 24
+        for step in 0...steps {
+            let x = rect.width * Double(step) / Double(steps)
+            let y = surface + amplitude * sin(phase + x / rect.width * .pi * 2.2)
+            path.addLine(to: CGPoint(x: rect.minX + x, y: rect.minY + y))
+        }
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+

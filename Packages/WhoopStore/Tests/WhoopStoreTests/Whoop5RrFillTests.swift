@@ -5,7 +5,7 @@ import WhoopProtocol
 
 /// #2371: a WHOOP 5/MG sends an exact 500 ms R-R interval as a filler at rest, on v18 history (5) and
 /// standard BLE (7). A stored one is MARKED `tsSuspect = 1` when the strap's own heart rate in that second
-/// is under 100 bpm: at ingest by `insert`, and for rows already on disk by `v47-rr-whoop5-fill`. Marked,
+/// is under 100 bpm: at ingest by `insert`, and for rows already on disk by `v74-rr-whoop5-fill` (upstream v47). Marked,
 /// never deleted, so scoring skips it and the raw row stays. Mirrors the Android `Whoop5RrFillTest`.
 final class Whoop5RrFillTests: XCTestCase {
 
@@ -75,12 +75,12 @@ final class Whoop5RrFillTests: XCTestCase {
         XCTAssertEqual(marks.map(\.tsSuspect), [1])
     }
 
-    /// Rows banked before v47 carry no mark. The migration marks exactly the rows the ingest rule would
+    /// Rows banked before v74 carry no mark. The migration marks exactly the rows the ingest rule would
     /// have, and leaves a future-stamped mark (v35) and every other row alone.
     func testV47MarksTheFillsAlreadyStored() async throws {
         let t0 = self.t0
         let dbQueue = try DatabaseQueue()
-        try WhoopStore.makeMigrator().migrate(dbQueue, upTo: "v46-lift-log")
+        try WhoopStore.makeMigrator().migrate(dbQueue, upTo: "v73-workout-heart-rate-fill")
         try await dbQueue.write { db in
             for (ts, bpm) in [(0, 80), (1, 120), (2, 80), (3, 80)] {
                 try db.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('my-whoop', ?, ?)",

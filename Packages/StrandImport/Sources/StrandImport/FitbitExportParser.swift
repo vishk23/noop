@@ -56,7 +56,10 @@ enum FitbitExportParser {
                 var totals: [String: Int] = [:]
                 for e in WearableJSON.array(data)?.compactMap({ $0 as? [String: Any] }) ?? [] {
                     guard let key = dayKey(WearableJSON.str(e, "dateTime")),
-                          let v = WearableJSON.int(e, "value"), v >= 0 else { continue }
+                          let v = WearableJSON.int(e, "value"), v >= 0,
+                          // No intraday event holds a billion steps; the bound keeps the day's sum
+                          // from overflowing on a hostile file.
+                          v < 1_000_000_000 else { continue }
                     totals[key, default: 0] += v
                 }
                 for (key, total) in totals where total > 0 {

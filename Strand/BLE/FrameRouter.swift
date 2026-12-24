@@ -8,6 +8,11 @@ import StrandAnalytics
 @MainActor
 public final class FrameRouter {
     private let state: LiveState
+    /// True from an alarm arm until the readback that answers it (#2893). Only that readback may count a
+    /// "nothing stored" answer toward `alarm.rejectStreak`; one the wearer asks for later can find the alarm
+    /// gone because it was disarmed or already rang, which is not a refusal.
+    static let alarmReadbackOwedKey = "alarm.readbackOwed"
+
     /// Called when the strap pushes an EVENT packet (WHOOP's strap-as-clock catch-up signal). The
     /// BLEManager wires this to a rate-limited requestSync(.strap). nil in pure/unit contexts.
     /// #1193: the WHOOP 4.0 strap serial, decoded from the `GET_HELLO_HARVARD` (35) response. A 4.0 has
@@ -33,8 +38,14 @@ public final class FrameRouter {
         // connection by BLEManager (connectCore), so this is the per-session reset hook.
         didSet {
             rawDumpedRespCmds.removeAll(); loggedFirmwareGate = nil; deviceId = nil
-            rejectTally = FrameRejectTally(); loggedRejectReasons.removeAll()
+            resetLinkTally()
         }
+    }
+
+    /// Start the reject tally afresh for a new link. BLEManager also calls it when a link drops, with a fresh
+    /// reassembler, since a standing reconnect never sets `family`.
+    func resetLinkTally() {
+        rejectTally = FrameRejectTally(); loggedRejectReasons.removeAll()
     }
 
     /// Rejected frames on this connection, per reason, plus the one named counter for the class that
@@ -149,6 +160,13 @@ public final class FrameRouter {
                 UserDefaults.standard.set(fw, forKey: "noop.lastFirmware")
             }
 
+            // The strap's own lock state (revision-3 hello). A state transition is rare-event evidence, so it is
+            // always logged, once per change, with the entitlement time left (never anything else of the reply).
+            if let lock = parsed.parsed["lock_state"]?.stringValue, state.strapLockState != lock {
+                state.strapLockState = lock
+                let days = parsed.parsed["lock_counter_s"]?.intValue.map { " (counter \($0 / 86_400) days)" } ?? ""
+                state.append(log: "Strap lock state: \(lock.uppercased())\(days)", domain: .connection)
+            }
             // #1634: the 5/MG hello decoded no firmware. The guards fail closed by design, so this is the
             // only place that can say WHY - a different generation byte vs a MOVED offset. Logged once per
             // connection (the value is stable), so a capture from an undecoded strap carries the evidence.
@@ -207,6 +225,33 @@ public final class FrameRouter {
                                 + "frame=\(Self.fullFrameHex(frame))",
                              domain: .connection)
             }
+            // Opcode 14 on a 5/MG: whether that family serves the opcode AT ALL is the open question, so a
+            // reply is worth a line. It is not a verdict about the service state — that is the strap's own
+            // `BLE_HR_PROFILE_ENABLED`/`DISABLED` event, handled with the other events below. Same
+            // discipline as the 4.0 branch underneath, which also refuses to read an effect out of an ack.
+            if family == .whoop5, let cmd = parsed.cmdName, cmd.hasPrefix("TOGGLE_GENERIC_HR_PROFILE") {
+                let r = Self.commandResultByte(in: frame, family: family)
+                let rhex = r.map { String(format: "0x%02x", UInt8(truncatingIfNeeded: $0)) } ?? "none"
+                // JUDGE the result, don't print it and then claim support anyway. The 5/MG CommandResult
+                // table is the one the reboot ack above reads: 1 SUCCESS, 2 PENDING, 0 FAILURE,
+                // 3 UNSUPPORTED. Only 3 answers "this family does not serve the opcode"; 0 means served and
+                // refused; 1/2 mean accepted. An earlier draft said "the opcode is served" for EVERY reply,
+                // so a strap answering UNSUPPORTED — the exact shape a real MG gave for haptics opcode 79 —
+                // would have been reported as supporting it, with that being the one question this line
+                // exists to answer.
+                let verdict: String
+                switch r {
+                case 1, 2: verdict = "accepted, so this family serves the opcode"
+                case 0: verdict = "served but REFUSED"
+                case 3: verdict = "UNSUPPORTED on this family"
+                case nil: verdict = "no result byte, which says nothing about support"
+                default: verdict = "a result outside the CommandResult table, meaning unmapped"
+                }
+                state.append(log: "Broadcast HR: the 5/MG answered TOGGLE_GENERIC_HR_PROFILE(14) "
+                             + "resultByte=\(rhex) (\(verdict)); the effect is still the "
+                             + "\(GenericHrProfileGate.enabledEvent)/\(GenericHrProfileGate.disabledEvent) "
+                             + "event, not this reply frame=\(Self.fullFrameHex(frame))")
+            }
             if family == .whoop4, let cmd = parsed.cmdName {
                 if cmd.hasPrefix("TOGGLE_GENERIC_HR_PROFILE") {
                     // #2400: this is evidence that the strap answered opcode 14, not a read-back of the
@@ -259,6 +304,8 @@ public final class FrameRouter {
                         // nothing and leaves the streak alone — advancing would warn about a strap that
                         // was never asked, clearing would hide a real refusal. An unattributed one is a
                         // different case, handled below.
+                        // This readback is the arm's answer, whatever it says; a later one is not.
+                        d.set(false, forKey: Self.alarmReadbackOwedKey)
                         if let sent = d.object(forKey: "alarm.lastArmSentEpoch") as? Int {
                             let verdict = AlarmReadback.verdict(
                                 sentEpoch: sent,
@@ -297,9 +344,37 @@ public final class FrameRouter {
                         // field decodes to 0. This is NOT an undocumented layout; it's the strap telling us
                         // it has no alarm stored, so an arm we just sent did NOT persist. Calling this
                         // "unrecognised payload" (the old branch) hid the single most diagnostic signal in a
-                        // "didn't buzz" report: SET went out, strap kept nothing. Name it plainly. Log-only.
+                        // "didn't buzz" report: SET went out, strap kept nothing. Name it plainly.
+                        //
+                        // #2893 (reported 2026-11-17): it is also a REFUSAL, and it was the one refusal the
+                        // rejection streak never counted — so the Alarms screen's warning, which exists for
+                        // a strap that will not keep an alarm, stayed hidden from the people whose straps
+                        // say so outright. It counts now, through the same attribution every other readback
+                        // passes (`noAlarmVerdict`): unattributed, from another strap, or older than the arm
+                        // it would be judging, and it stays log-only, because a diagnosis may only assert
+                        // what it can attribute.
                         let raw = Self.commandResponsePayloadHex(in: frame) ?? "empty"
-                        state.append(log: "Alarm: strap reports NO alarm currently stored (epoch 0) — the arm did not persist on the strap (raw \(raw))")
+                        let defaults = UserDefaults.standard
+                        let verdict = AlarmReadback.noAlarmVerdict(
+                            sentDeviceId: defaults.string(forKey: "alarm.lastArmDeviceId"),
+                            reportedDeviceId: deviceId,
+                            sentAt: defaults.object(forKey: "alarm.lastArmAt") as? Double,
+                            reportedAt: Date().timeIntervalSince1970)
+                        // Only the readback that answers an arm may count (`alarmReadbackOwedKey`, set by
+                        // the arm, spent here): a check the wearer asks for after a disarm, or after the
+                        // alarm already rang, finds nothing stored for a reason that is not a refusal.
+                        let owed = defaults.bool(forKey: Self.alarmReadbackOwedKey)
+                        defaults.set(false, forKey: Self.alarmReadbackOwedKey)
+                        let counted = owed && defaults.object(forKey: "alarm.lastArmSentEpoch") != nil
+                            && AlarmReadback.countsAsRejection(verdict)
+                        if counted {
+                            defaults.set(defaults.integer(forKey: "alarm.rejectStreak") + 1,
+                                         forKey: "alarm.rejectStreak")
+                        }
+                        state.append(log: owed
+                            ? "Alarm: strap reports NO alarm currently stored (epoch 0) — the arm did not persist on the strap (raw \(raw))"
+                                + (counted ? "" : " — not attributed to an arm of ours, so it is not counted as a refusal")
+                            : "Alarm: strap reports NO alarm currently stored (epoch 0) (raw \(raw)) — not the answer to an arm just sent, so it is not counted as a refusal")
                     } else {
                         state.append(log: "Alarm: strap answered the alarm readback with an unrecognised payload (raw \(Self.commandResponsePayloadHex(in: frame) ?? "empty")) - layout undocumented, log-only")
                     }
@@ -461,12 +536,31 @@ public final class FrameRouter {
                 if ev.hasPrefix("DOUBLE_TAP") {
                     dispatchDoubleTapOnce(eventTimestamp: parsed.parsed["event_timestamp"]?.intValue)
                 }
-                // Strap-pushed event = "I may have new data" → kick a (rate-limited) sync.
+                // Strap-pushed event = "I may have new data" → kick a (rate-limited) sync. Counted by name
+                // for the log header, and named per event in Connection test mode, so which events drive
+                // the kicks can be read before any of them is filtered.
+                StrapEventStats.record(ev)
+                if TestCentre.active(.connection) {
+                    state.append(log: "strap event \(ev) -> sync kick (rate-limited)", domain: .connection)
+                }
                 onSyncTrigger?()
                 // Belt-and-suspenders: a BLE_BONDED event confirms the link is bonded.
                 // (BLEManager also sets bonded=true when the confirmed write succeeds.)
                 if ev.hasPrefix("BLE_BONDED") {
                     state.bonded = true
+                }
+                // The ONLY outcome worth reporting for TOGGLE_GENERIC_HR_PROFILE(14): the strap states the
+                // resulting state of its standard heart-rate service itself. Always on, not gated behind a
+                // test mode — a strap that holds this service off delivers no live heart rate at all, and
+                // this line plus the `Previously Saved HRS State` boot line are the only two places that
+                // say so. It costs nothing when nothing happens, which is the rare-event rule.
+                // `replayedOffload: false` is a FACT here, not an assumption: the backfill drain does not
+                // route through `handle(frame:)` at all, which is the same reason the BATTERY_LEVEL flag
+                // below needs no freshness gate. The parameter is passed anyway so this reads as the twin
+                // of the Android line, which does see replayed events and must pass its own flag.
+                if let hrProfileOn = GenericHrProfileGate.liveStateFromEvent(ev, replayedOffload: false) {
+                    state.append(log: "Strap: standard heart-rate service is now "
+                                 + (hrProfileOn ? "ON" : "OFF") + " (strap event \(ev))")
                 }
                 // BATTERY_LEVEL events carry the only charging flag the strap reports (wire
                 // observation: u8 bit0, ~every 8 min on captured links). Flag only — battery %
@@ -566,7 +660,7 @@ public final class FrameRouter {
 
     /// Offset of the inner `[type][seq][cmd][origin_seq][result][payload…]` in a WHOOP 4.0 frame:
     /// SOF(1) + length(2) + crc8(1). Mirrors `WhoopCommand.frame` / `parseFrame`.
-    private static let whoop4InnerOffset = 4
+    private nonisolated static let whoop4InnerOffset = 4
 
     /// Extract the advertising name from a GET_ADVERTISING_NAME COMMAND_RESPONSE: printable ASCII from
     /// the payload that follows [type,seq,cmd,origin_seq,result] (payload starts at inner+5), up to the
@@ -868,6 +962,7 @@ public final class FrameRouter {
     /// live decides how soon the Live HR banner can show the dash — a WHOOP 5.0 does, about two seconds after it
     /// leaves the wrist (a tester's log, 24 Sep 2026, read from the silence that followed, since nothing named them).
     private func handleWrist(on: Bool, duringSync: Bool) {
+        state.wristEventThisLink = on
         let changes = state.worn != on
         state.append(log: AppModel.stamped("Strap: \(on ? "WRIST_ON" : "WRIST_OFF")"
                                            + (duringSync ? " during a sync" : "")

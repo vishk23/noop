@@ -3,44 +3,11 @@ import XCTest
 
 /// `SleepStagerV2.respRegularity` reads its twiddle factors from a per-night table (`RespDFT`) instead of
 /// evaluating `cos`/`sin` for every epoch. The stage labels hang on this value, so the table must be a pure
-/// speed change: the reference below is the function as it was, and the two must return the SAME Double —
+/// speed change: the reference (`respRegularityRecomputingFactors`, kept in the module so it shares its
+/// optimisation level) is the function as it was, and the two must return the SAME Double —
 /// not a close one — for every window, including the nil cases, with one table reused across windows the way
 /// a night reuses it. Mirrors the Kotlin `SleepStagerRespDftTableTest`.
 final class SleepStagerRespDFTTableTests: XCTestCase {
-
-    /// The function before the table, verbatim.
-    private func respRegularityBeforeTable(_ beats: [(Double, Double)]) -> Double? {
-        if beats.count < 12 { return nil }
-        let t0 = beats.first!.0, tN = beats.last!.0
-        if tN <= t0 { return nil }
-        let n = Int(ceil((tN - t0) / 0.25 - 1e-9))
-        if n < 16 { return nil }
-        var y = [Double](repeating: 0, count: n)
-        var seg = 0
-        for i in 0..<n {
-            let t = t0 + 0.25 * Double(i)
-            while seg < beats.count - 2 && beats[seg + 1].0 < t { seg += 1 }
-            let ta = beats[seg].0, tb = beats[seg + 1].0
-            let va = beats[seg].1, vb = beats[seg + 1].1
-            y[i] = tb <= ta ? va : va + min(max((t - ta) / (tb - ta), 0), 1) * (vb - va)
-        }
-        let mean = y.reduce(0, +) / Double(n)
-        for i in 0..<n { y[i] -= mean }
-        let kLo = Int(ceil(0.15 * 0.25 * Double(n)))
-        let kHi = Int(floor(0.40 * 0.25 * Double(n)))
-        if kHi < kLo || kLo < 0 { return nil }
-        var maxP = 0.0, sumP = 0.0
-        for k in kLo...kHi {
-            var re = 0.0, im = 0.0
-            let w = -2.0 * Double.pi * Double(k) / Double(n)
-            for j in 0..<n { let a = w * Double(j); re += y[j] * cos(a); im += y[j] * sin(a) }
-            let p = re * re + im * im
-            sumP += p
-            if p > maxP { maxP = p }
-        }
-        if sumP == 0 { return nil }
-        return maxP / sumP
-    }
 
     /// A beat window as `features()` builds one: whole-second times over `[e-90, e+120)`, several beats a second
     /// or none, values clamped to 300…2000 ms, sorted by time then value.
@@ -65,7 +32,7 @@ final class SleepStagerRespDFTTableTests: XCTestCase {
             // Mostly full-width windows (as mid-night), some short or sparse ones (session edges, dropout).
             let span = rng.next() % 5 == 0 ? 2 + Int(rng.next() % 208) : 205 + Int(rng.next() % 5)
             let beats = windowForTest(&rng, span: span, density: 30 + Int(rng.next() % 71))
-            let before = respRegularityBeforeTable(beats)
+            let before = SleepStagerV2.respRegularityRecomputingFactors(beats)
             let now = SleepStagerV2.respRegularity(beats, dft: &dft)
             XCTAssertEqual(now?.bitPattern, before?.bitPattern, "window of \(beats.count) beats over \(span) s")
             compared += 1

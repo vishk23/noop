@@ -26,8 +26,13 @@ final class StressPersonalBaselineSurfaceTests: XCTestCase {
             of: #"DaytimeStress\.analyze\([\s\S]*?mode:\s*mode,"#,
             options: .regularExpression
         ))
-        XCTAssertTrue(producer.contains("let mode = await DaytimeStressMode.selected("))
-        XCTAssertTrue(producer.contains("tzOffsetSeconds: tz, mode: mode,"))
+        // The producer's reads and lens live in the shared `DaytimeStressDay` (also the Android core's), and the
+        // producer scores with the mode it selected for the requested lens.
+        let shared = try source("Strand/Data/DaytimeStressMode.swift")
+        XCTAssertTrue(shared.contains("let mode = await DaytimeStressMode.selected("))
+        XCTAssertTrue(shared.contains("personalBaseline: personalBaseline)"))
+        XCTAssertTrue(producer.contains("DaytimeStressDay.inputs(source: repo, now: now, calendar: calendar,"))
+        XCTAssertTrue(producer.contains("tzOffsetSeconds: inputs.tzOffsetSeconds, mode: inputs.mode,"))
         for body in [today, liquidToday] {
             XCTAssertTrue(body.contains(
                 "personalBaseline: PuffinExperiment.stressPersonalBaselineEnabled"
@@ -38,8 +43,18 @@ final class StressPersonalBaselineSurfaceTests: XCTestCase {
         XCTAssertTrue(producer.contains("memos[personalBaseline]"))
     }
 
-    func testWidgetPublisherRetainsTheCheapDefaultMode() throws {
+    /// 2026-12 stress audit: the widget and the coach stayed day-relative while the screen used the personal
+    /// lens, so two readouts of one hour could disagree. Every surface now reads the wearer's lens.
+    func testWidgetAndCoachReadTheWearersLens() throws {
+        let producer = try source("Strand/Data/StressDayCurve.swift")
+        XCTAssertTrue(producer.contains("personalBaseline: Bool = PuffinExperiment.stressPersonalBaselineEnabled"))
         let widget = try source("StrandiOS/Widgets/WidgetPublish.swift")
-        XCTAssertFalse(widget.contains("personalBaseline:"))
+        XCTAssertTrue(widget.contains("StressDayCurve.today(repo: model.repo)"))
+        XCTAssertFalse(widget.contains("personalBaseline: false"))
+        let coachHost = try source("Strand/AI/CoachDataReading+Repository.swift")
+        XCTAssertTrue(coachHost.contains("StressDayCurve.today(repo: self)"))
+        let coach = try source("Strand/AI/AICoach.swift")
+        XCTAssertTrue(coach.contains("await repo.daytimeStressToday()"))
+        XCTAssertFalse(coach.contains("DaytimeStress.analyze("), "the coach must not score a stress of its own")
     }
 }

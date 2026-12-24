@@ -56,6 +56,13 @@ public struct OverviewHRChart: View {
     public var recovery: EdgeMarker?
     public var effort: EdgeMarker?
     public var gradient: Gradient
+    /// When set, the curve is coloured on the pulse scale (`StrandPalette.pulseGradient`): bpm → level 0...5
+    /// from the wearer's zones (`HeartRateColorScale`). Overrides `gradient` for the line and its fill.
+    public var pulseLevel: ((Double) -> Double)?
+    /// A dashed line at the resting pulse, when set.
+    public var restingLine: Double?
+    /// A dot and its value on the highest point of the curve.
+    public var marksPeak: Bool
     public var valueRange: ClosedRange<Double>
     /// Explicit x-axis window. When set, the axis spans exactly this range (so missing data shows as
     /// empty space); when nil, the axis is derived from the data extent.
@@ -88,6 +95,9 @@ public struct OverviewHRChart: View {
         recovery: EdgeMarker? = nil,
         effort: EdgeMarker? = nil,
         gradient: Gradient = Gradient(colors: [StrandPalette.metricRose.opacity(0.55), StrandPalette.metricRose]),
+        pulseLevel: ((Double) -> Double)? = nil,
+        restingLine: Double? = nil,
+        marksPeak: Bool = false,
         valueRange: ClosedRange<Double> = 40...120,
         xRange: ClosedRange<Date>? = nil,
         height: CGFloat = 220,
@@ -106,6 +116,9 @@ public struct OverviewHRChart: View {
         self.recovery = recovery
         self.effort = effort
         self.gradient = gradient
+        self.pulseLevel = pulseLevel
+        self.restingLine = restingLine
+        self.marksPeak = marksPeak
         self.valueRange = valueRange
         self.xRange = xRange
         self.height = height
@@ -245,7 +258,20 @@ public struct OverviewHRChart: View {
     }
 
     private var valueGradient: LinearGradient {
-        LinearGradient(gradient: gradient, startPoint: .bottom, endPoint: .top)
+        LinearGradient(gradient: lineGradient, startPoint: .bottom, endPoint: .top)
+    }
+
+    /// The line's gradient. On the pulse scale it spans the drawn curve's own lowest to highest value, since a
+    /// gradient on a line mark covers the line's bounding box, not the axis.
+    private var lineGradient: Gradient {
+        guard let pulseLevel, let lo = displayPoints.map(\.value).min(),
+              let hi = displayPoints.map(\.value).max() else { return gradient }
+        return StrandPalette.pulseGradient(lo: lo, hi: hi, level: pulseLevel)
+    }
+
+    /// The highest point of the drawn curve (the latest one on a tie), for `marksPeak`.
+    private var peakPoint: TrendPoint? {
+        points.max(by: { $0.value < $1.value || ($0.value == $1.value && $0.date < $1.date) })
     }
 
     /// The peak HR sample inside a workout window, where its glyph is anchored.
@@ -272,7 +298,8 @@ public struct OverviewHRChart: View {
         // Styles depend on the chart, not the individual sample. Share them across marks so a
         // dense HR series does not recreate the same gradient for every line and area vertex.
         let areaFill = LinearGradient(
-            colors: [StrandPalette.sample(stops: gradient.toStops(), at: unit(averageValue)).opacity(0.28), .clear],
+            colors: [(pulseLevel.map { StrandPalette.pulseColor(level: $0(averageValue)) }
+                      ?? StrandPalette.sample(stops: gradient.toStops(), at: unit(averageValue))).opacity(0.28), .clear],
             startPoint: .top, endPoint: .bottom)
         let lineStroke = valueGradient
         // Sleep band — shaded region behind the curve (drawn first so the HR line/area sit on top).
@@ -294,6 +321,18 @@ public struct OverviewHRChart: View {
                 .interpolationMethod(.catmullRom)
                 .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                 .foregroundStyle(lineStroke)
+        }
+
+        if let restingLine {
+            RuleMark(y: .value("Resting", restingLine))
+                .foregroundStyle(StrandPalette.textTertiary.opacity(0.7))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
+        }
+        if marksPeak, let top = peakPoint {
+            PointMark(x: .value("Time", top.date), y: .value("BPM", top.value))
+                .symbolSize(44)
+                .foregroundStyle(pulseLevel.map { StrandPalette.pulseColor(level: $0(top.value)) }
+                                 ?? StrandPalette.sample(stops: gradient.toStops(), at: unit(top.value)))
         }
 
         // Wake divider — the sleep→day boundary. Always shown with a sleep band so the band reads
@@ -349,6 +388,16 @@ public struct OverviewHRChart: View {
             placed(MarkerLabel(text: effort.label, color: effort.color),
                    atX: sx, topY: topY, width: estWidth(effort.label), plot: plot)
         }
+        if marksPeak, let top = peakPoint, let px = xPos(top.date, proxy, plot),
+           let pyRel = proxy.position(forY: top.value) {
+            let text = valueFormat(top.value)
+            placed(Text(verbatim: text).font(StrandFont.footnote).fontWeight(.semibold)
+                    .foregroundStyle(pulseLevel.map { StrandPalette.pulseColor(level: $0(top.value)) }
+                                     ?? StrandPalette.textPrimary)
+                    .fixedSize().allowsHitTesting(false),
+                   atX: px + estWidth(text, extra: 0) / 2 + 8, topY: pyRel + plot.minY, width: estWidth(text, extra: 4),
+                   plot: plot)
+        }
         ForEach(workouts) { w in
             if let pk = peak(in: w),
                let px = xPos(pk.date, proxy, plot),
@@ -368,7 +417,8 @@ public struct OverviewHRChart: View {
            let pyRel = proxy.position(forY: p.value) {
             let cx = pxRel + plot.minX
             let cy = pyRel + plot.minY
-            let color = StrandPalette.sample(stops: gradient.toStops(), at: unit(p.value))
+            let color = pulseLevel.map { StrandPalette.pulseColor(level: $0(p.value)) }
+                ?? StrandPalette.sample(stops: gradient.toStops(), at: unit(p.value))
             CrosshairRule(x: cx, height: container.height)
             HighlightDot(color: color).position(x: cx, y: cy)
             PositionedTooltip(
@@ -430,7 +480,8 @@ public struct OverviewHRChart: View {
         .chartYScale(domain: valueRange)
         // catmullRom overshoots past the data on sharp turns and the area gradient draws
         // unclipped — clip the plot so a spiky HR curve doesn't bleed past the chart (see TrendChart).
-        .chartPlotStyle { plotArea in plotArea.clipped() }
+        // The plot draws in from the left under the new design, as every trend line there does.
+        .chartPlotStyle { plotArea in plotArea.clipped().modifier(ChartDrawIn()) }
         .chartXAxis {
             // Manual ticks chosen by visible span (6h down to 1min), matching Android chartTimeTicks.
             // Swift Charts' .automatic(desiredCount:) doesn't guarantee per-minute ticks at deep zoom.
@@ -522,8 +573,19 @@ public struct OverviewHRChart: View {
         // (matches the sibling TrendChart). The only datum affordance otherwise is hover, which is
         // dead on touch — so on iPhone this chart spoke no heart rate at all.
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Heart rate, 24 hours"))
+        .accessibilityLabel(Text("Heart rate, 24 hours", bundle: .module))
         .accessibilityValue(Text(accessibilitySummary))
+        // The day as a sequence of tones as well, from the full-resolution points (see TrendChart).
+        .audioGraph(audioGraphPlan)
+    }
+
+    private var audioGraphPlan: AudioGraphPlan {
+        AudioGraphPlan.series(title: String(localized: "Heart rate, 24 hours", bundle: .module),
+                              xLabel: String(localized: "Date", bundle: .module), yLabel: "bpm",
+                              points: points.map { p in
+            AudioGraphPoint(x: p.date.timeIntervalSince1970, y: p.value,
+                            label: "\(p.date.formatted(date: .omitted, time: .shortened)), \(valueFormat(p.value)) bpm")
+        })
     }
 
     /// One-line VoiceOver summary: the day's HR (count, mean, range) plus the band/marker context the

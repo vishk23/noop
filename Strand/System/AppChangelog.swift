@@ -7,35 +7,187 @@ enum AppChangelog {
 
     /// Bump this when you add a release below. The "What's New" sheet shows automatically when the
     /// stored last-seen version is behind this. (Decoupled from the bundle version on purpose.)
-    static let currentVersion = "12.0.0"
+    static let currentVersion = "13.2.0"
 
     struct Release: Identifiable {
         let version: String
         let title: String
         let date: String
         let items: [String]
+        /// An optional button under the items that takes the reader to what the release introduced.
+        var link: Link? = nil
         var id: String { version }
+    }
+
+    /// A button on a release card. `target` is a `NavRouter` changelog target ("goals.intro") or any
+    /// `NavRouter.Destination` deep-link key.
+    struct Link: Equatable {
+        let title: String
+        let target: String
     }
 
     /// Newest first.
     static let releases: [Release] = [
         Release(
-            version: "12.0.0",
-            title: "Today your way, heart rate any app can read, and Italian",
+            version: "13.2.0",
+            title: "Beyond the strap",
+            date: "December 2026",
+            items: [
+                "**NOOP without a strap (Beta).** An Apple Watch, or a watch or ring through Health Connect on Android, can stand in for the strap: its heart rate, HRV and sleep are scored like a strap's.",
+                "**intervals.icu.** Send your workouts and morning wellness there, bring its activities back and train its planned workouts as guided intervals.",
+                "**Food in fewer taps.** Paste a list of what you ate, log a pot once and eat it in portions, and undo any delete from the bar at the bottom.",
+                "**Snappier pages.** Sleep, Health and Training open without the long pauses, and a page reloads only when its own data changed.",
+            ]
+        ),
+        Release(
+            version: "13.1.1",
+            title: "Calmer, with your phone's alarm",
+            date: "December 2026",
+            items: [
+                "**Your phone's alarm wakes the strap too.** Turn on “Use the phone's alarm” under Alarms and the strap follows it: on Android directly, on iPhone through a Shortcut.",
+                "**Calmer to look at.** Only the score rings glow. Cards and rows lose their colour washes, and Settings opens on search.",
+                "**Sleep your way.** The sleep history shows hours, efficiency, resting heart rate, HRV and more, and the night card can switch to the stages graph from the Mac.",
+                "**Exercises in your language.** All 1,324 exercises carry the names gyms in your country use.",
+            ]
+        ),
+        Release(
+            version: "13.1.0",
+            title: "Training, planned for you",
+            date: "December 2026",
+            items: [
+                "**A Training tab for doing.** One button starts a session, your strength, walking and running plans sit side by side, and the week shows what is planned and what is done.",
+                "**ECG on Android.** A WHOOP MG records an ECG on Android too, and both apps compare, mark and share readings.",
+                "**A new journal.** Every habit once, in your language, with amount and time. Yesterday comes up in the morning, and the journal shows what went together with your days.",
+                "**Every night read again.** After the update NOOP calculates your history once more. A sofa evening your strap scored awake no longer counts as sleep.",
+            ]
+        ),
+        Release(
+            version: "13.0.0",
+            title: "Effort, recalibrated",
+            date: "November 2026",
+            items: [
+                "**Effort, recalibrated.** One curve, fitted on 3,760 workouts that 15 people shared. A quiet day no longer adds up to a moderate one, and hard training counts for more.",
+                "**Your own maximum heart rate.** NOOP learns it from the peaks you hold in workouts. Settings shows where the value comes from, and a value you enter always wins.",
+                "**Every day scored the same way.** After the update NOOP calculates your whole history again, once. Keep NOOP open; if it is closed, it continues where it stopped.",
+                "**A calmer start to the night.** Short quiet spells before you fall asleep no longer pull the start of the night forward. The earlier method stays in Settings.",
+            ]
+        ),
+        Release(
+            version: "12.2.1",
+            title: "Baselines that follow a reset",
             date: "October 2026",
             items: [
-                "**Today the way you want it (#2311, #2320, #2410, #2374, #2421, thanks @andigandhi and @mailingjash).** Today can draw its gauges as rings or as the liquid vessels, on Android and on Apple, and the choice is yours per device. The hero ring draws flat rather than through a bloom stand-in, its label sits centred on the ring, the active strap's own battery appears in the Liquid header, and Reduce Motion is honoured throughout. Nothing redraws while nothing moves (#2444, thanks @UtkuDenizAltiok).",
-                "**Your strap's heart rate, in any app (#2400, thanks @don86nl).** WHOOP 4.0 can broadcast heart rate over the standard Bluetooth profile, so another app on your phone can read it live. The Today row says Partly rather than Yes, because a 4.0 offers the broadcast and not the rest.",
-                "**Daytime stress measured against you (#2125, #2432, #2452, #2450, #2504, #2430, #2431, thanks @bartmuskala and @kavemang).** A personal daytime lens, resolved once a day instead of once per screen and anchored to real local days. The line ramps down the chart rather than across the day, hours masked by activity say why, and Today honours the same baseline the detail screen does. Opt-in, and off until you ask for it.",
-                "**ECG on WHOOP MG.** The R17 layout, its wrist values and its START list are corrected, Android drives the turn-on probe Apple already had, an in-flight offload is cleared before a realtime trace is requested, and the capture-may-be-running latch survives an app restart and reaches the Devices card.",
-                "**Italian, and Russian that counts properly (#2454).** NOOP speaks Italian. Russian now carries grammatical plurals across the app, the Watch complications and the Apple catalogues, so counts read correctly rather than always taking one form. Eight mistranslated Android strings are corrected, and the copy a widened scanner surfaced is localised.",
-                "**A Deep Timeline you can actually read (#2368, #2382, thanks @andigandhi).** X-axis labels and per-minute zoom ticks on Android and on iOS and macOS, and the zoom and pan no longer snap back where they were released.",
-                "**Sleep that reports what it used (#2576, #2550, #2372, thanks @UtkuDenizAltiok and @kavemang).** The deep base prior is lowered to 0.15 on PSG evidence, scored subject by subject rather than in aggregate. The hypnogram read-out matches its own rows in order and in value, stage rows align with chart depth, and two device sources recording the same night are collapsed into one.",
-                "**An Oura ring that keeps its place (#2442, #2457, #2455, #2412, #2564, #2624, #2433, #2443, thanks @pipiche38).** A sleep-window stash survives a reconnect, an interrupted drain banks its resume cursor so the next connect does not store again what it already holds, a night the drain served twice is readable, the hypnogram's padding tail is no longer laid out as elapsed time, and a read crossing wake keeps the daytime beats. The Experimental all-day heart rate and HRV holds its daytime arming for the learned night rather than for every screen-off.",
-                "**A Charge that agrees with itself (#2466, #2666, #2469, thanks @andremiliano and @DX23876).** The breakdown reads the headline's own baselines rather than resolving its own, an old WHOOP import no longer anchors them, and there is now a written rule for which nights a Charge baseline reads.",
-                "**A quicker Apple app (#2633, #2634, #2635, #2636, #2637, #2639, #2640, #2641, #2642, thanks @AlexSchmidt1999).** Live Today Effort computes off the main actor, resolved Trends windows are reused across unrelated publications, HealthKit observer deltas are bounded to the recent sync window, shared chart styles resolve once per update, full-resolution chart selection uses a date-ordered lookup, and the shared panel background composites fewer layers.",
-                "**Shortcuts, Health and the Lock Screen (#2340, thanks @rodrigosa7 and @paradix86).** A recorded GPS route comes back through Shortcuts as GPX or FIT, and the picker says what a FIT leaves out. The Apple Health export names its chart heart-rate sources and refreshes write authorization. Android reads your profile weight from Health Connect. Live notifications now have one switch each for what NOOP shows on the Lock Screen, and each switch touches only its own.",
-                "**Smaller corrections.** Android honours your selected accent in Material controls and rejects a malformed custom RGB value (#2627). A strap last seen low that has not been heard from since now says so. Vital dates carry their weekday (#2622, thanks @kavemang). Today explains when Start session is available, and the Sleep movement strip says its scale is per-night. The 4.0 broadcast row, the Key Metrics header and the hypnogram read-out all stopped naming something they were not showing (#2377, #2400, thanks @andremiliano).",
+                "**A new baseline counts everywhere.** After Recalibrate Charge baseline, Momentum, the Key Metrics tiles and Stress compare against the new baseline instead of the old nights.",
+                "**Exercise media arrives.** A media pack that finishes downloading while NOOP is closed now installs. Settings can also delete it and download it again.",
+                "**Today is easier to use.** Small links are easier to tap, text grows with your text size and Reduce Motion keeps the NOOP mark still.",
+            ]
+        ),
+        Release(
+            version: "12.2.0",
+            title: "A quicker logger and routine imports",
+            date: "October 2026",
+            items: [
+                "**A logger for the gym floor.** Type weight and reps on the number pad, and see last session's set beside each row. A tap copies it.",
+                "**The next set on your Lock Screen.** It names the set that comes next, counts down your rest and logs the set with one tap.",
+                "**Bring your routines along.** Import routines from Hevy or an OpenGym plan file under Training › Add.",
+                "**Add or remove sets mid-workout.** Every exercise has an Add set button, and a swipe to the left removes a set.",
+            ]
+        ),
+        Release(
+            version: "12.1.2",
+            title: "Settings works again on iOS 17 and 18",
+            date: "October 2026",
+            items: [
+                "**Every Settings page opens.** On iOS 17 and 18 the app froze as soon as you tapped a row in Settings. That is fixed.",
+                "**AgeLess opens straight to its details.** In More › Health & Body, AgeLess now shows the detail page right away.",
+            ]
+        ),
+        Release(
+            version: "12.1.1",
+            title: "Settings opens again on iOS 17 and 18",
+            date: "October 2026",
+            items: [
+                "**Settings opens again.** On iOS 17 and 18 the app closed as soon as you opened Settings. That is fixed.",
+                "**Live heart rate recovers.** If heart rate stops arriving while the strap stays connected, the app now restarts it on its own. After repeated connection drops it keeps reconnecting in the background.",
+                "**Effort without live heart rate.** A workout recorded while the strap was out of reach gets its Effort from the strap's heart rate once it syncs.",
+            ]
+        ),
+        Release(
+            version: "12.1.0",
+            title: "Climbs, a quicker start and clearer Settings",
+            date: "October 2026",
+            items: [
+                "**Elevation on GPS workouts.** The iPhone counts climbs with its barometer and shows an elevation profile, the grade and a grade-adjusted pace.",
+                "**Start in one tap.** The Training tab starts your recent activities directly, with the route and zone choice each had last time.",
+                "**Settings sorted by task.** Seventeen pages in six groups, and every control has exactly one home.",
+                "**Two ages to try, both in beta.** AgeLess and the new Daily rhythm compare your habits and your day's movement with large studies. Turn them on in Settings › Lab.",
+            ]
+        ),
+        Release(
+            version: "12.0.1",
+            title: "ECG readings, goals and one workout start",
+            date: "October 2026",
+            items: [
+                "**ECG on the WHOOP MG.** Take a 30-second reading from the strap, see it at paper scale with rhythm, HRV and intervals, and compare it with an Apple Watch ECG. Not a medical device.",
+                "**Goals.** Daily, weekly, monthly and long-term goals, each drawn in its own shape, with streaks, records, a widget and Coach drafts.",
+                "**Workouts.** One start screen for every entry, an Apple-style live workout with spoken splits, Lock Screen controls and a span you can set on the heart rate curve afterwards.",
+            ],
+            link: .init(title: "Set up your goals", target: "goals.intro")
+        ),
+        Release(
+            version: "11.8.5",
+            title: "A new Today, with living rings",
+            date: "October 2026",
+            items: [
+                "**Today, redesigned.** Living score rings, a one-line header with a sync line and vitals compared with your own normal.",
+                "**Training Load on Today.** Strength and cardio each show their current band on one scale, with Alps and Coast scenes that follow the time of day.",
+                "**One WHOOP entry.** A new strap takes over your WHOOP history instead of starting a second card, and extra entries merge after a backup.",
+            ]
+        ),
+        Release(
+            version: "11.8.4",
+            title: "NOOP Forge, with honest calories",
+            date: "October 2026",
+            items: [
+                "**Calories that fit your body.** Walks are priced by pace, workouts by a VO₂max that matches you, and stored figures from the old formula are corrected once.",
+                "**Training Load, rebuilt.** Cardio is priced by heart-rate reserve, each lane keeps its history over months and years, and a strap double-tap logs your next set.",
+                "**A calmer look.** Clearer cards, page-based Settings and nutrition from Apple Health, under the new name NOOP Forge.",
+            ]
+        ),
+        Release(
+            version: "11.8.3",
+            title: "A steadier sync and clearer readings",
+            date: "September 2026",
+            items: [
+                "**Fresh data finishes scoring.** Background reanalysis now resumes after iOS interrupts it, paces its work under the background budget, and explains its CPU cost in diagnostics.",
+                "**One baseline, everywhere.** Charge details, confidence labels and Coach answers now honour the same HRV recalibration date as the headline score.",
+                "**Lab counts and percentages stay separate.** Imports no longer let a percentage overwrite the matching count, and existing identifiable percentage history is moved forward safely.",
+            ]
+        ),
+        Release(
+            version: "11.8.2",
+            title: "Today draws again",
+            date: "September 2026",
+            items: [
+                "**Today comes back.** On the Liquid layout — the one NOOP uses unless you picked another — Today could open completely empty: the tab bar and nothing else, with nothing to tap. It draws again. Nothing about your data changed while it was blank; only the screen was missing.",
+                "**A forgotten session stops asking.** A strength session interrupted before its first completed set had nothing to save, but still asked what to do with it at every launch — and only Discard could end it. It is now closed quietly, and the question is kept for a session that actually logged something.",
+            ]
+        ),
+        Release(
+            version: "11.8.1",
+            title: "A native training log, redesigned Training Load, and everything ryanbr/noop shipped since 10.1.2",
+            date: "September 2026",
+            items: [
+                "**Log strength and cardio natively — no import needed.** A built-in workout logger with a body-based muscle picker, one shared exercise catalogue, and optional downloadable form animations. Sets, muscle-group load and session media all stay on-device.",
+                "**Training Load, Cardio and Strength, rebuilt.** All three screens now share one design kit and one way of reading load, with dedicated colour lanes so a glance tells you which is which.",
+                "**One active session, wherever you start it.** Starting a workout from Live, Workouts or a Quick Action now always resumes the same session — including a Lock Screen / Dynamic Island readout — and cardio keeps recording while NOOP is backgrounded.",
+                "**A reworked energy model.** Daily expenditure now blends NEAT, a personal forecast curve and active-only calibration, with an opt-in Apple Watch check and a retrospective estimate for days it had to guess. Weight history and trends get their own card, both feeding the coach.",
+                "**The coach can talk, listen and check in on its own.** Streaming replies, voice input, a scheduled morning brief, home-screen widgets and a Siri intent — the base coach ryanbr/noop maintains, which this fork extends with on-device semantic memory, 26 consent-gated tools, and Goals & Journey tracking.",
+                "**A VO₂max without a tape measure, and training load as a Trends card (#1391, #1423).** If NOOP knows your resting heart rate it estimates VO₂max from age and sex, and names the method rather than presenting one number as the only possible one.",
+                "**Apple Health write-back and hourly steps (#1432, #1429).** Workouts flow back into Health on their own, and iPhone steps import hour by hour with a 90-day backfill.",
+                "**Sleep reads more honestly.** A \"may be incomplete\" badge now reflects how short the night actually was rather than firing on thin motion data alone, and sleep-aware steps track your own day/night cycle instead of the clock's. Native strength sessions can finally be deleted, and the Sleep hero respects your Liquid Design setting.",
+                "**A strap that syncs itself.** A Sync Strap Shortcut, a keep-screen-on option and a sync Live Activity land alongside deeper Oura and Polar protocol work and a stable identity for 5.0/MG straps.",
+                "**Workouts and charts, cleaned up.** The Workouts list splits into Current and Archived and discards sub-minute noise, and the live heart-rate tick no longer re-renders the Workouts or Sleep charts on every beat.",
             ]
         ),
         Release(
@@ -151,26 +303,45 @@ enum AppChangelog {
         ),
         Release(
             version: "10.5.0",
-            title: "Training load, a VO₂max without a tape measure, and far less battery spent re-scoring",
+            title: "Training load, a VO₂max without a tape measure, and Apple Health write-back",
             date: "August 2026",
             items: [
                 "**Training load — CTL, ATL and form (#1423, #1425).** A Trends card tracks fitness, fatigue and the balance between them, so a hard block and the recovery it needs are both visible.",
                 "**A VO₂max without measuring your waist (#1391).** If NOOP knows your resting heart rate it can estimate VO₂max from age and sex alone, and it says which method it used rather than presenting one number as if there were only one way to get it.",
-                "**Much less battery spent re-scoring (#1005, thanks @bartmuskala).** A per-day cache stops NOOP recomputing days whose data hasn't changed — the single biggest background drain on Android — and \"Low refresh\" now offers hourly syncing at any charge.",
                 "**Apple Health write-back and hourly steps (#1432, thanks @MikaSchultes; #1429).** Workouts can flow back into Apple Health automatically, and iPhone steps import hour by hour with a 90-day backfill.",
                 "**More of the Oura ring read honestly (thanks @pipiche38).** The ring's own breath rate is shown as instrumentation (#1384, #1450), its skin-temp gate now fits a ring's independently-clocked sensors (#1467), and Rhythm says \"no data\" outright on hardware that cannot produce the reading (#1360).",
             ]
         ),
         Release(
-            version: "10.1.0",
-            title: "Personalized heart-rate zones, compare and switch between straps, and more honest HRV, sleep and Oura reads",
+            version: "10.1.2",
+            title: "Haptic heart-rate coaching and more reliable local memory",
             date: "August 2026",
             items: [
-                "**Personalized heart-rate zones (#531).** Set your own BPM thresholds in a Settings editor; every zone read-out, and your .noopbak backup, uses them.",
-                "**Compare and switch between straps (#1300).** A two-strap comparison card correlates two straps you own, and a switcher flips which one is active — without ever mixing their data.",
-                "**More honest HRV and sleep.** An over-counted night's HRV reading is now captioned \"unverified\" (#1118); sleep debt is measured against your personalized need (#1348); and duplicate/​phantom Oura sleep nights are collapsed (#1284).",
-                "**More of your Oura ring decoded (#1384, #1359, thanks @pipiche38).** The ring's own breath rate and step features are decoded and shown as instrumentation — read off the ring, never scored.",
-                "**Polish language, and a truthful empty state.** NOOP now speaks Polish (#1250), and the experimental Rhythm view says \"no data\" honestly when a device can't support the reading (#1360).",
+                "**Train inside a chosen heart-rate zone.** Pick any profile zone before a workout or Live Session and the strap tells you when to increase, hold or ease off.",
+                "**Heart-rate ceilings warn immediately.** The separate safety-oriented ceiling buzz takes priority as soon as the smoothed pulse reaches the configured limit.",
+                "**Local coach memory handles multilingual text more reliably.** Chinese and Japanese notes are segmented and chunked correctly without keyword matches disturbing semantic ranking.",
+            ]
+        ),
+        Release(
+            version: "10.1.1",
+            title: "A fast launch, complete sensor tails, and safer background analysis",
+            date: "August 2026",
+            items: [
+                "**The first screen no longer waits for years of history.** NOOP opens a recent snapshot first, then runs plans, goals and maintenance after the interface is usable.",
+                "**Analysis now invalidates the days that actually changed.** Heart rate, PPG, R-R, respiration, motion, steps, temperature, SpO₂, sleep state and edited sleep all participate.",
+                "**Dense sensor streams are no longer cut off at 200,000 rows.** The newest R-R, heart-rate and motion samples remain part of sleep, Charge and Effort.",
+            ]
+        ),
+        Release(
+            version: "10.1.0",
+            title: "Your own heart-rate zones, and a coach that checks its own arithmetic",
+            date: "August 2026",
+            items: [
+                "**Set your own heart-rate zones.** Percentages of your maximum, or absolute beats from a threshold test — the bands follow you either way. Profile › Heart-rate zones.",
+                "**The coach can no longer prescribe an effort your session cannot produce.** A target is now computed from the zone and the duration against your own bands, not guessed.",
+                "**No morning brief on a night your strap hasn't finished sending.** It waits, and offers you the sleep editor instead of planning your day on a wrong wake time.",
+                "**Polish, in full.** The app now speaks Polish everywhere, not only in the parts it inherited.",
+                "**Fixed:** skin temperature could read \"+33.4°\" — an imported absolute reading printed as a deviation from baseline — and respiratory rate could keep showing a value measured weeks ago.",
             ]
         ),
         Release(
@@ -186,15 +357,62 @@ enum AppChangelog {
             ]
         ),
         Release(
+            version: "9.3.3-dx-beta",
+            title: "Home and Lock Screen widgets now work when you sideload",
+            date: "August 2026",
+            items: [
+                "**Widgets are back in the AltStore/SideStore download.** The Home Screen, Lock Screen and Live Activity widgets ship in the sideload IPA again — they were removed on the mistaken assumption that sideloaders could not sign them. They can: a widget is an ordinary app extension.",
+                "**And they show your real numbers.** The build now leaves behind the capability template AltStore/SideStore need to provision the storage the app and widget share, so the widget reads your actual Charge, Effort and Rest instead of sitting on dashes forever.",
+                "**Worth knowing:** each extension uses one of the ten App IDs a free Apple ID may register per week, so installing NOOP now spends two rather than one.",
+                "**The Apple Watch app stays out of the sideload download, on purpose.** Sideloaders install an embedded watch app unreliably, and when it fails it takes the whole installation with it — you would end up with no NOOP at all. It remains in the Full IPA and in any Xcode build.",
+            ]
+        ),
+        Release(
+            version: "9.3.2-dx-beta",
+            title: "Your HRV is measured right again, Oura rings stop counting every beat twice, and the app speaks your language everywhere",
+            date: "August 2026",
+            items: [
+                "**HRV is read in heartbeat order again.** Beats that share a second were being sorted by value instead of by when your heart produced them — and HRV is built entirely from the gaps between consecutive beats, so the order changes the number. Affects nightly HRV, the Charge built on it, and sleep staging.",
+                "**Oura rings stopped counting every heartbeat twice.** The ring measures the same beat on more than one optical sensor and all of them were stored, so a night held roughly two complete copies of itself. Resting heart rate survived that; everything built on beat-to-beat differences did not.",
+                "**Sleep edits keep the right date.** Correcting a wake time near midnight could move the night onto the wrong calendar day. The bed/wake pickers now catch a cross-midnight correction, ask before moving a night to a time with no recorded data, and refuse to save an impossible window.",
+                "**Every screen is fully translated again.** The chart colour styles, the sleep-time editor and the day navigation shipped English text to German, Spanish, French and Portuguese. All four are complete.",
+                "**Coach settings no longer breaks the More tab.** Opening it from More left every later row on that tab unresponsive until you switched tabs and back.",
+            ]
+        ),
+        Release(
+            version: "9.3.1-dx-beta",
+            title: "Coach memory you can see and confirm, and a live heart rate on both Today screens",
+            date: "August 2026",
+            items: [
+                "**When the coach remembers something, you see it happen.** A receipt appears under the reply — the fact it saved, with That's right, Edit and Forget. Health facts it saved on its own used to be barred from every later reply until you found a card three levels deep in settings; now confirming one takes a tap.",
+                "**Memory settings you can actually work with.** Facts are grouped by what they are, show where they came from and when they were first saved, and can be pinned, typed in by hand or given an expiry date. \"Forget everything\" asks before it drops forty facts.",
+                "**The coach starts answering sooner.** Your question is embedded before the indexing backlog is worked instead of behind it, and the index now re-reads only what actually changed. Nothing about what it retrieves changed — only what it costs.",
+                "**Live heart rate on the classic Today screen too.** The same beat-by-beat card the redesigned Today draws, with min, average and max, and a tap that opens the full day.",
+                "**The Weight tile draws its trend again, and Last Workouts shows six of them.** A tile whose measurements are weeks apart falls back to your recent readings instead of showing an empty graph.",
+            ]
+        ),
+        Release(
             version: "9.3.1",
             title: "Widgets stop inventing numbers, naps count toward sleep debt, and the Android status chips speak your language",
             date: "August 2026",
             items: [
-                "**iPhone widgets showed made-up numbers (#887).** A Home Screen widget that could not read your data fell back to the gallery sample — 72% Charge, 58 bpm, 84% battery — for everyone. It now shows dashes when there is nothing to show, and sample values appear only in the widget gallery.",
-                "**Naps count toward sleep debt (#1041).** A separately-recorded nap now repays debt with its actual asleep minutes. Your debt figure will drop on days you napped, including days already in your history. Rest and the sleep headline still describe the main night only.",
-                "**Manual workouts on a second or re-added strap get their Avg HR back (#836).** A workout logged by hand read its heart rate from a placeholder id, so on a WHOOP 5.0 or a re-paired strap it found an empty window and left Avg HR and Effort blank.",
-                "**A connected strap no longer says it is disconnected (#612).** When the link is up but nothing is arriving, the chip said \"Not recording. Strap not connected\", which was simply false. It now says \"Connected\" and explains what is missing — and on Android that chip, and the score-state card beside it, are finally translated instead of always English.",
-                "**Effort agrees with itself on Today (#1001).** The hero ring knew about the morning's climb while the Key Metrics tile and the chart badge still read the overnight row, so the same day showed 2.3 in one place and 0.5 in two others.",
+                "**iPhone widgets showed made-up numbers (#887).** A Home Screen widget that could not read your data fell back to the gallery sample. It now shows dashes when there is nothing to show, and sample values appear only in the widget gallery.",
+                "**Naps count toward sleep debt (#1041).** A separately-recorded nap now repays debt with its actual asleep minutes. Rest and the sleep headline still describe the main night only.",
+                "**Manual workouts on a second or re-added strap get their Avg HR back (#836).** The workout now reads heart rate under the active strap identity.",
+                "**A connected strap no longer says it is disconnected (#612).** Connected-without-data is represented honestly, with translated Android status chips.",
+                "**Effort agrees with itself on Today (#1001).** The hero ring, Key Metrics tile and chart badge now use the same current-day value.",
+            ]
+        ),
+        Release(
+            version: "9.3.0-dx-beta",
+            title: "Upstream 9.3.0, with the Coach still on Today and one place to arrange it",
+            date: "July 2026",
+            items: [
+                "**Water and caffeine import themselves.** Log a drink in Apple Health and it shows up in NOOP, kept in its own row so it can never overwrite what you typed by hand. iPhone asks permission once for the two new data types. The Coach's own caffeine logging writes to the same place.",
+                "**Effort is measured more honestly.** Every heart-rate sample is now weighted by its own gap rather than the window's first one, and a saved workout is scored against your measured resting heart rate instead of a hardcoded 60. Your Effort numbers will move — in either direction — including for past days.",
+                "**Oura days no longer spike to 90+ resting heart rate.** A nap or a short fragment could outrank the real night and claim the whole day's numbers. Re-import your Oura history to correct days already stored.",
+                "**One place to customise Today.** Section order, Key Metrics and Your Cards moved out of three separate sheets into a single editor with Cancel and Save. The Coach banner is a row in it like any other — drag it anywhere, or move it to Hidden.",
+                "**Sleep staging can't jump from awake to deep.** A transition no scorer should ever emit is now forbidden outright.",
             ]
         ),
         Release(
@@ -207,6 +425,28 @@ enum AppChangelog {
                 "**Oura days no longer spike to 90+ resting heart rate (#375).** A nap or a short fragment could outrank the real night and claim the whole day's numbers. Re-import your Oura history to correct days already stored.",
                 "**Sleep staging can't jump from awake to deep (#348).** A transition no scorer should ever emit is now forbidden outright, which is the part of a larger staging change that survived a clean benchmark.",
                 "**The Updates page scrolls, and its release row opens (#984).** Older entries were unreachable and tapping \"what's new\" did nothing but mark it read, so it looked like the entry had been deleted.",
+            ]
+        ),
+        Release(
+            version: "9.2.2-dx-beta",
+            title: "The Coach follows your app language and stays readable on compact iPhones",
+            date: "July 2026",
+            items: [
+                "**The Coach now follows NOOP's selected language.** German, Spanish, French, Italian, Portuguese (Portugal), Russian and both Chinese variants use the same strict reply-language contract across normal chat, custom prompts, card reads, check-ins and proactive messages.",
+                "**Every fork-added Apple surface has caught up with upstream's language matrix.** All 915 fork-specific strings now carry every Apple localization, with matching placeholders.",
+                "**The composer stays above the floating navigation bar.** Its clearance is measured from the rendered bar instead of guessed, including compact iPhones and the More → AI Coach route.",
+                "**Long Coach replies remain fully opaque while scrolling.** The row-wide edge fade that dimmed viewport-height answers has been removed.",
+            ]
+        ),
+        Release(
+            version: "9.2.1 DX Beta",
+            title: "A coach that remembers, privacy presets that stay simple",
+            date: "July 2026",
+            items: [
+                "**The coach now has real long-term memory.** An on-device semantic index lets it recall past conversations and journal entries by meaning, not just exact wording — nothing leaves your device, and it stays off until you turn it on.",
+                "**Privacy is three taps, not nine.** Data access collapses into three understandable modes — Essentials, Personal, Deep insights — plus an Expert mode for the individual switches. Sensitive journal topics always need their own separate, explicit choice.",
+                "**A bell that remembers real events.** Battery, health, movement, and smart-alarm alerts now have a short local history in Today, useful even when the operating system cannot show a banner.",
+                "**The iOS DX Beta is ready for sideloading.** Install the unsigned IPA with AltStore or SideStore; it is signed only by your own Apple ID on your device.",
             ]
         ),
         Release(
@@ -747,7 +987,7 @@ enum AppChangelog {
             title: "Updates check GitHub again",
             date: "June 2026",
             items: [
-                "**NOOP is back on GitHub** - and so is **Check for updates**. The in-app update check and the **Settings → About** \"project home\" link now point at github.com/NoopApp/noop again, where releases live (noop.fans stays as a mirror). It's still on-device and only runs when you tap - nothing about you is ever sent.",
+                "**NOOP is back on GitHub** - and so is **Check for updates**. The in-app update check and the **Settings → About** \"project home\" link now point at github.com/DX23876/noop, where this fork's releases live. It's still on-device and only runs when you tap - nothing about you is ever sent.",
             ]),
         Release(
             version: "5.2.5",
@@ -1640,7 +1880,7 @@ enum AppChangelog {
             items: [
                 "Fixed (Mac): the download was accidentally an Apple-Silicon-only build, so it could not launch on Intel Macs at all. It now ships as a true universal binary that runs natively on both Intel and Apple Silicon. Thanks @stnnnts (#177, #165).",
                 "Fixed (iPhone): importing a WHOOP export or Apple Health .zip on a sideloaded build - the file picker was greying out the .zip so nothing could be selected. iOS now offers only the file types it can actually open, so the .zip is selectable again. Thanks @adrnxq (#179).",
-                "New (iPhone): an AltStore / SideStore source for one-tap updates on sideloaded installs - add https://raw.githubusercontent.com/ryanbr/noop/main/altstore-source.json as a source in AltStore or SideStore. Reimplemented from @RazvanRex (#178).",
+                "New (iPhone): an AltStore / SideStore source for one-tap updates on sideloaded installs - add https://raw.githubusercontent.com/DX23876/noop/main/altstore-source.json as a source in AltStore or SideStore. Reimplemented from @RazvanRex (#178).",
             ]),
         Release(
             version: "2.6.2",
@@ -2516,11 +2756,16 @@ enum AppChangelog {
         Expectation(
             icon: "flask",
             title: String(localized: "Independent, and experimental"),
-            body: String(localized: "NOOP is a personal, open project: not the WHOOP app, and not affiliated with WHOOP. It reads a strap you own, on your own device. Treat it as a capable work-in-progress rather than a finished product.")),
+            body: String(localized: "NOOP is a personal, open project: not the WHOOP app, and not affiliated with WHOOP. It reads a strap or watch you own, on your own device. Treat it as a capable work-in-progress rather than a finished product.")),
         Expectation(
             icon: "checkmark.seal",
             title: String(localized: "WHOOP 4.0 is the supported path"),
             body: String(localized: "WHOOP 4.0 is tested and works end to end. WHOOP 5.0/MG is newer: live heart rate works today, but deeper metrics (recovery, strain, sleep) for 5/MG are still being figured out. NOOP always tells you what's live versus still building.")),
+        // NOOP without a strap (2026-12-09): a watch is a full device, and its scores are close, not equal.
+        Expectation(
+            icon: "applewatch",
+            title: String(localized: "A watch works too"),
+            body: String(localized: "Without a strap, NOOP takes your watch's sleep and readings from Apple Health. The scores use the same formulas and come close to a strap's, they are not the same.")),
         Expectation(
             icon: "hourglass",
             title: String(localized: "Your scores build over a few nights"),
@@ -2528,6 +2773,6 @@ enum AppChangelog {
         Expectation(
             icon: "lock.shield",
             title: String(localized: "Everything stays on your device"),
-            body: String(localized: "No account, no cloud, no sync. NOOP talks only to your strap and keeps everything local. Your data is yours alone.")),
+            body: String(localized: "No account, no cloud, no sync. NOOP reads only your strap or watch and keeps everything local. Your data is yours alone.")),
     ]
 }

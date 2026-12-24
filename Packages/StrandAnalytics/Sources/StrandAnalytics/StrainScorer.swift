@@ -7,39 +7,42 @@ import WhoopProtocol
 // published exercise-physiology methods (WHOOP-*like*, not a reproduction of the
 // proprietary algorithm; not medical advice).
 //
-// Scale note: the metric was historically 0–21 (WHOOP's Strain axis); the
-// "Charge / Effort / Rest" redesign rescales the OUTPUT to 0–100 by raising
-// `maxStrain` 21.0 → 100.0 only. The denominator D = 7201 is unchanged, so the log
-// curve and its saturation point (TRIMP 7200 ≈ max) are preserved — a max Effort day
-// stays as rare as a 21.0 day used to be. Internal metric key stays `strain`.
+// Scale: WHOOP's Strain axis is 0–21; NOOP shows Effort on 0–100 (`maxStrain`), the same value
+// rescaled. Internal metric key stays `strain`.
 //
-// Pipeline:
-//   1. Heart-Rate Reserve (Karvonen): HRR = HRmax − RHR.
-//   2. Per-sample intensity as %HRR = (HR − RHR) / HRR × 100, clamped 0..100.
-//   3. TRIMP accumulated over the window:
-//        a. Edwards-STYLE 5-zone summation (default): sample contributes its zone weight
-//           (1..5 at 50/60/70/80/90 %HRR cut-offs) × duration.
-//           STYLE, not Edwards: Edwards (1993) defines its five zones on %HRmax, and these cut-offs
-//           are read off %HRR (#2835, @yashkgp). With HRmax 190 and RHR 50, 133 bpm is 70 %HRmax and
-//           so zone 3 by the source, against 59 %HRR and zone 1 here. The %HRR reading is deliberate
-//           and stays: it is the quantity this whole file is built on, every other stage of the
-//           pipeline is Karvonen reserve, and re-cutting the zones on %HRmax would move every user's
-//           Effort number, which is a scoring change needing its own evidence rather than a citation
-//           repair. What was wrong was calling the result Edwards without qualification.
-//        b. Banister exponential: sample contributes duration × x × 0.64 × e^(b·x).
-//   4. Logarithmic compression onto [0, 100]:
-//        strain = 100 × ln(TRIMP + 1) / ln(D)
-//      D belongs to the METHOD, not to the scorer: Edwards uses `strainDenominator` (7201, from its
-//      sex-independent 7200 ceiling), Banister its own sex-dependent ceiling + 1. See
-//      `logMapDenominator(method:sex:)` — reusing one for the other silently rescales the axis (#1545).
+// Pipeline (#2438, since AI-32):
+//   1. Heart-Rate Reserve (Karvonen): HRR = HRmax − RHR, HRmax from `MaxHeartRate`.
+//   2. Per-sample intensity x = (HR − RHR) / HRR × 100 % HRR, clamped 0..100.
+//   3. Load: each sample adds `effortWeight(x)` × its minutes, e^(beta (x − 55) / 10) faded out below
+//      20 % HRR. A day adds nothing below 50 % HRR and is lifted to its strongest workout, which counts
+//      its own time below 50 % HRR (`LowIntensity`).
+//   4. Score: a × ln(1 + load / k) on 0–21, softly capped below 21 (`effortScore21`), shown on 0–100.
+//   The constants are fitted on WHOOP's Strain of the workouts contributed to #2438 (see "Effort curve").
 //
-// References: Karvonen 1957 (%HRR); Edwards 1993 (5-zone TRIMP, defined on %HRmax; see the
-// Edwards-STYLE note above for why these cut-offs read %HRR instead); Banister 1991
-// (exponential TRIMP; Morton/Fitz-Clarke/Banister 1990 publish 0.64·e^(1.92x) for men and
-// 0.86·e^(1.67x) for women, and both halves of that pair are sex-selected together, see
-// `BanisterCoefficients`); Tanaka 2001 (HRmax = 208 − 0.7×age).
+// The Training Load cardio lane keeps its own Banister TRIMP (`banisterTrainingLoad`) and the Edwards
+// log map (`trimpToStrain`, `strainDenominator`) for its Effort view.
+//
+// References: Karvonen 1957 (%HRR); Edwards 1993 (5-zone TRIMP, zone buckets); Banister 1991
+// (exponential TRIMP, Training Load lane; Morton, Fitz-Clarke and Banister 1990 publish 0.64·e^(1.92x) for
+// men and 0.86·e^(1.67x) for women, selected together, see `BanisterCoefficients`); Gellish 2007 (HRmax
+// start value).
 
 public enum StrainScorer {
+
+    /// Additive cardiovascular work and its existing user-facing compression, from one HR series.
+    public struct CardioLoadResult: Equatable, Sendable {
+        public let trimp: Double
+        public let effort: Double
+        public let sampleCount: Int
+        public let spanSeconds: Int
+
+        public init(trimp: Double, effort: Double, sampleCount: Int, spanSeconds: Int) {
+            self.trimp = trimp
+            self.effort = effort
+            self.sampleCount = sampleCount
+            self.spanSeconds = spanSeconds
+        }
+    }
 
     // MARK: - Constants (strain.py)
 
@@ -56,6 +59,25 @@ public enum StrainScorer {
     /// Wall-clock coverage (seconds) that qualifies a sparse stream. 600 s = 10 min, matching the
     /// dense gate's ≈10 min of 600 × 1 Hz samples, so both cadences trust the number at the same age.
     public static let minSpanSeconds: Int = 600
+    /// A workout's own score asks for five minutes instead of a day's ten (DX23876/noop#80): a short walk is a
+    /// session the wearer or a provider set, so its heart rate is judged over its own length. Minute readings,
+    /// which stand for thirty seconds twice, give ten samples over five minutes.
+    public static let minSessionSeconds: Int = 300
+    public static let minSessionReadings: Int = 10
+
+    /// Whether `hr` is enough to score: a day needs `minReadings`, or `minSparseReadings` over `minSpanSeconds`; a
+    /// workout needs `minSessionReadings` over `minSessionSeconds`, its last reading standing for the mean gap.
+    static func hasEnoughHeartRate(_ hr: [HRSample], lowIntensity: LowIntensity) -> Bool {
+        let first = hr.lazy.map(\.ts).min() ?? 0, last = hr.lazy.map(\.ts).max() ?? 0
+        let span = last - first
+        if case .counted = lowIntensity {
+            // From ten minutes on the day's reading floor holds: a handful of strays across an hour is no trace.
+            guard hr.count >= (span >= minSpanSeconds ? minSparseReadings : minSessionReadings) else { return false }
+            return Double(span) * Double(hr.count) / Double(hr.count - 1) >= Double(minSessionSeconds) - 5
+        }
+        return hr.count >= minReadings || (hr.count >= minSparseReadings && span >= minSpanSeconds)
+    }
+
     /// Top of the strain ("Effort") scale. Rescaled 21.0 → 100.0 for the
     /// Charge/Effort/Rest redesign; only the output scale changes, the curve does not.
     public static let maxStrain: Double = 100.0
@@ -85,57 +107,10 @@ public enum StrainScorer {
     /// because BOTH coefficients differ — which is the whole reason `strainDenominator` cannot be reused
     /// for it. Feeding Banister TRIMP through the Edwards denominator would score every day against a
     /// ceiling ~13% (men) or ~9% (women) higher than Banister can actually reach, so nobody would ever
-    /// see 100 and the two methods would not be on the same axis. (#1545)
-    ///
-    /// Those two percentages moved with #2835, and the women's figure moved a long way: 32% on the old
-    /// single multiplier, 9% once the published 0.86 is used, because the ceiling itself rises from
-    /// 4,896 to 6,579. The men's is unchanged at 6,286.
+    /// see 100 and the two methods would not be on the same axis. (#1545; women's ceiling 6,579 with the
+    /// published 0.86 since upstream #2835, men's unchanged at 6,286.)
     static func banisterDailyCeiling(_ c: BanisterCoefficients) -> Double {
         24.0 * 60.0 * 1.0 * c.scale * exp(c.b)
-    }
-
-    /// The %HRR a waking, sedentary body sits at — the "cost of being alive", not training load.
-    ///
-    /// Banister pays at EVERY intensity by design, which is the point: it catches the intermittent work
-    /// Edwards zeroes. The side effect is that sixteen waking hours of doing nothing accumulate real
-    /// TRIMP, so a desk day cannot score zero however still you are — while the same day under Edwards,
-    /// whose first zone starts at 50% HRR, scores exactly zero. A 24 h day held at 5% HRR scores 0 under
-    /// Edwards and 45 under Banister on the shipped constants. That is not two recipes on one axis; that
-    /// is two axes (#1624).
-    ///
-    /// THIS IS THE ONE TUNED CONSTANT here, and it is a judgement rather than a measurement: low enough
-    /// not to erase genuine light activity, high enough that ordinary sitting nets to nothing. Resting HR
-    /// is measured asleep, so a waking body sits above it even at complete rest — precisely the gap this
-    /// closes. Treat it as calibratable, not as physiology.
-    public static let banisterSedentaryHRR: Double = 0.10
-
-    /// TRIMP per minute at `banisterSedentaryHRR` — the rate subtracted from every day.
-    static func banisterBaselineRatePerMinute(_ c: BanisterCoefficients) -> Double {
-        c.scale * banisterSedentaryHRR * exp(c.b * banisterSedentaryHRR)
-    }
-
-    /// The sedentary TRIMP accrued over `minutes`, subtracted from a day's Banister TRIMP so the axis
-    /// starts where Edwards' does. Subtracted from the DENOMINATOR too, so the top is unmoved and a
-    /// theoretical maximum day still maps to exactly `maxStrain` — anchoring only the bottom would trade
-    /// one mismatched end for the other.
-    static func banisterBaseline(minutes: Double, _ c: BanisterCoefficients) -> Double {
-        banisterBaselineRatePerMinute(c) * minutes
-    }
-
-
-    /// The log-map denominator for a method, so a caller never has to know which constant belongs to
-    /// which recipe. Ceiling + 1 in both cases, mirroring how `strainDenominator` was derived, so a
-    /// theoretical maximum day maps to exactly `maxStrain` under either method.
-    public static func logMapDenominator(method: Method, sex: String) -> Double {
-        switch method {
-        case .edwards:
-            return strainDenominator
-        case .banister:
-            let c = banisterCoefficients(sexF: sex.lowercased().hasPrefix("f"))
-            // Ceiling MINUS a full day of sedentary baseline, matching what is subtracted from the day
-            // itself, so both ends of the axis line up with Edwards (#1624).
-            return banisterDailyCeiling(c) - banisterBaseline(minutes: 24.0 * 60.0, c) + 1.0
-        }
     }
 
     /// Fallback per-sample duration (minutes) — 1 s at 1 Hz.
@@ -149,22 +124,17 @@ public enum StrainScorer {
     /// Upper percentile for the observed-HRmax estimate.
     public static let hrmaxPercentile: Double = 99.5
 
-    /// Banister coefficients.
-    /// Banister's two coefficients, which are a PAIR and must travel as one (#2835, @yashkgp).
+    /// Banister's two coefficients, which are a PAIR and travel as one (upstream #2835, ported to the fork's
+    /// Training Load lane).
     ///
     /// Morton, Fitz-Clarke and Banister (1990) publish `0.64·e^(1.92x)` for men and `0.86·e^(1.67x)` for
-    /// women. This file used to hold the exponent as two sex-selected constants and the coefficient as a
-    /// single 0.64 for everyone, so a woman was scored with the women's exponent and the men's
-    /// coefficient: neither published pair.
-    ///
-    /// The repair is the type, not the number. Keeping them in one value makes selecting half of a pair
-    /// impossible to express, which is what went wrong; two loose constants beside each other invite
-    /// exactly the omission that happened here, and a comment asking the next reader to remember would
-    /// have been weaker than a signature that cannot be called wrongly.
+    /// women. The lane held the exponent per sex and the multiplier as a single 0.64 for everyone, so a
+    /// woman was priced with the women's exponent and the men's multiplier: neither published pair. One
+    /// value for both makes selecting half of a pair impossible to express.
     public struct BanisterCoefficients: Equatable, Sendable {
-        /// The multiplier, 0.64 for men and 0.86 for women.
+        /// The multiplier: 0.64 men, 0.86 women, 0.75 neither.
         public let scale: Double
-        /// The exponent, 1.92 for men and 1.67 for women.
+        /// The exponent: 1.92 men, 1.67 women, 1.795 neither.
         public let b: Double
         public init(scale: Double, b: Double) {
             self.scale = scale
@@ -172,43 +142,152 @@ public enum StrainScorer {
         }
     }
 
-    /// The four published numbers, kept as named constants because the parity ledger inventories
-    /// literal constants and pairs them across the two languages. These four names are what holds Swift
-    /// and Kotlin to the SAME four numbers, and coefficients are exactly the kind of thing worth
-    /// pinning, this issue being the evidence.
-    ///
-    /// `banisterScale` KEEPS ITS NAME, which is the one awkward part and is worth stating plainly. It is
-    /// the men's multiplier and always was; the defect was that women read it too. The parity ratchet
-    /// does not permit removing a constant pair at all, and no disposition can waive one, so renaming it
-    /// to `banisterScaleMen` for symmetry is not available. The value and its correct applicability are
-    /// unchanged, so retaining the name costs nothing beyond the asymmetry you see here.
-    ///
-    /// Use `banisterCoefficients(sexF:)` rather than any of these. Reading one half directly is how the
-    /// defect happened.
+    /// The published numbers, as named constants. `banisterScale` is the men's multiplier (upstream keeps
+    /// the name for its parity ledger). Read them through `banisterCoefficients(sex:)`, never one half alone.
     public static let banisterScale: Double = 0.64
     public static let banisterScaleWomen: Double = 0.86
     public static let banisterBMen: Double = 1.92
     public static let banisterBWomen: Double = 1.67
 
-    /// The published pair for this wearer. `sexF` is the single bit the recipe reads, so "female", "f"
-    /// and "F" all land here together.
-    ///
-    /// Kotlin twin: `banisterCoefficients`.
-    public static func banisterCoefficients(sexF: Bool) -> BanisterCoefficients {
-        sexF ? BanisterCoefficients(scale: banisterScaleWomen, b: banisterBWomen)
-             : BanisterCoefficients(scale: banisterScale, b: banisterBMen)
-    }
-
-    /// Edwards-STYLE zone cut-offs as (%HRR threshold, weight), highest-first.
-    ///
-    /// The thresholds are %HRR, where Edwards (1993) defines its zones on %HRmax (#2835). Deliberate,
-    /// and documented at the pipeline note in this file's header rather than restated here.
+    /// Edwards zone cut-offs as (%HRR threshold, weight), highest-first.
     static let edwardsZones: [(threshold: Double, weight: Int)] = [
         (90.0, 5), (80.0, 4), (70.0, 3), (60.0, 2), (50.0, 1),
     ]
 
-    /// TRIMP accumulation method.
-    public enum Method: Sendable, Hashable { case edwards, banister }
+    // MARK: - Effort curve (#2438)
+    //
+    // Fit of 2026-10-28 on the 15 WHOOP exports contributed to #2438 (DX23876/effort-calibration f8e1304,
+    // spec `PROPOSED`, rerun on the same data; published rounded as a 5.48, k 12.4, beta 0.567). Every heart
+    // rate reading weighs `effortWeight` of its intensity per minute, the day or workout sums them into a
+    // load, and `effortScore21` maps the load onto 0–21 with a soft cap, so 21 stays out of reach while the
+    // hardest days reach 19 to 20. The fitted values come from the WHOOP Strain of 3,760 workouts; `a`, `k`
+    // and `beta` are fitted, the floor and the cap are set.
+
+    /// Scale of the log curve.
+    public static let effortCurveA: Double = 5.4591
+    /// Load at which the log curve bends.
+    public static let effortCurveK: Double = 12.2245
+    /// Growth of a minute's weight per 10 % HRR.
+    public static let effortWeightBeta: Double = 0.5646
+    /// Intensity (% HRR) at which one minute weighs 1: the middle of zone 1.
+    public static let effortWeightReference: Double = 55
+    /// Below this intensity (% HRR) a minute weighs almost nothing; the step is `effortFloorWidth` wide.
+    public static let effortFloor: Double = 20
+    public static let effortFloorWidth: Double = 3
+    /// Exponent of the soft cap at 21.
+    public static let effortCapExponent: Double = 8
+    /// A day counts heart rate from this intensity (% HRR), where Edwards' zone 1 began, inside workouts and
+    /// out. Below it, a whole day of standing and walking would otherwise add up to a hard day (#2438 step 2
+    /// open). A workout's own score counts below it too (`LowIntensity.counted`).
+    public static let effortOutsideWorkoutFloor: Double = 50
+
+    /// Whether heart rate below `effortOutsideWorkoutFloor` counts.
+    public enum LowIntensity: Hashable, Sendable {
+        /// Everywhere: the series is one workout.
+        case counted
+        /// A day with these workouts (`[start, end)`, unix seconds): below the floor nothing counts, inside a
+        /// workout or not, and the day never scores below any of them, each scored from its own readings as
+        /// `.counted` scores it. WHOOP keeps workout Strain and Day Strain apart: a walk logged as a workout
+        /// scores about 4 while a day of walking scores about 2, and a day sits below its strongest workout on
+        /// 1 of 368 days in two exports (2026-11-25). Counting each workout's low time into the day summed them.
+        case day(workouts: [Range<Int>])
+    }
+
+    /// Weight of one minute at intensity `x` (% HRR): e^(beta (x − 55) / 10), faded out below 20 % HRR.
+    public static func effortWeight(pctHRR x: Double) -> Double {
+        let z = max(-50, min(50, (x - effortFloor) / effortFloorWidth))
+        return exp(effortWeightBeta * (x - effortWeightReference) / 10) / (1 + exp(-z))
+    }
+
+    /// A load on WHOOP's 0–21 axis: a × ln(1 + load / k), softly capped below 21.
+    public static func effortScore21(load: Double) -> Double {
+        let b = effortCurveA * log1p(max(0, load) / effortCurveK)
+        guard b > 0 else { return 0 }
+        let p = effortCapExponent, m = max(b, 21)   // scaled by the larger term so the power cannot overflow
+        return min(21 * b / (m * pow(pow(b / m, p) + pow(21 / m, p), 1 / p)), (21.0).nextDown)
+    }
+
+    /// A load on NOOP's 0–100 Effort axis, two decimals, never 100.
+    public static func effortValue(load: Double) -> Double {
+        let value = effortScore21(load: load) / whoopMaxStrain * maxStrain
+        return min((value * 100).rounded() / 100, maxStrain - 0.01)
+    }
+
+    /// Load one strength minute adds per point of session RPE (#2438, behind the Lab switch for strength).
+    /// Heart rate misses what lifting asks of the muscles, so a rated strength session adds Foster's session
+    /// RPE × minutes, scaled into this curve's load. Fitted on 419 WHOOP strength sessions of 9 contributors as
+    /// the median load WHOOP gave beyond heart rate, ASSUMING RPE 7 for each (the exports carry no rating);
+    /// leaving out one person at a time moves it between 0.085 and 0.123.
+    public static let effortStrengthLoadPerRPEMinute: Double = 0.11
+
+    /// The load a strength session of `minutes` rated `rpe` (1 to 10) adds before the curve.
+    public static func strengthLoad(rpe: Double, minutes: Double) -> Double {
+        guard rpe.isFinite, minutes.isFinite, rpe > 0, minutes > 0 else { return 0 }
+        return effortStrengthLoadPerRPEMinute * min(rpe, 10) * minutes
+    }
+
+    /// The load that scores `value` on the 0–100 axis: the inverse of `effortValue(load:)`, so a stored score
+    /// can take a strength load on top.
+    public static func effortLoad(forEffortValue value: Double) -> Double {
+        let s = max(0, min(value, maxStrain - 0.01)) / maxStrain * whoopMaxStrain
+        guard s > 0 else { return 0 }
+        let p = effortCapExponent
+        let b = s * 21 / pow(pow(21, p) - pow(s, p), 1 / p)
+        return effortCurveK * expm1(b / effortCurveA)
+    }
+
+    /// `value` (0–100) with a strength load added before the curve.
+    public static func effortValue(_ value: Double, addingStrengthLoad load: Double) -> Double {
+        guard load > 0 else { return value }
+        return effortValue(load: effortLoad(forEffortValue: value) + load)
+    }
+
+    /// The load of a heart-rate series: each reading's `effortWeight` × its minutes. With `countsBelowFloor`
+    /// false a reading below `effortOutsideWorkoutFloor` adds nothing.
+    static func effortLoad(_ hr: [HRSample], restingHR: Double, hrReserve: Double, durations: [Double],
+                           countsBelowFloor: Bool) -> Double {
+        var load = 0.0
+        for i in hr.indices {
+            let x = pctHRR(Double(hr[i].bpm), restingHR: restingHR, hrReserve: hrReserve)
+            if x < effortOutsideWorkoutFloor && !countsBelowFloor { continue }
+            load += effortWeight(pctHRR: x) * durations[i]
+        }
+        return load
+    }
+
+    /// The load `lowIntensity` gives a series (time-ordered): a workout counts every reading; a day counts
+    /// from the floor and is lifted to its strongest workout's load, each workout's readings scored as their
+    /// own series (`sampleDurationsMinutes` over them alone, as the workout's own score reads them).
+    static func effortLoad(_ hr: [HRSample], restingHR: Double, hrReserve: Double,
+                           lowIntensity: LowIntensity) -> Double {
+        switch lowIntensity {
+        case .counted:
+            return effortLoad(hr, restingHR: restingHR, hrReserve: hrReserve,
+                              durations: sampleDurationsMinutes(hr), countsBelowFloor: true)
+        case .day(let workouts):
+            let day = effortLoad(hr, restingHR: restingHR, hrReserve: hrReserve,
+                                 durations: sampleDurationsMinutes(hr), countsBelowFloor: false)
+            let strongest = workouts.map { span -> Double in
+                let lower = firstIndex(hr, atOrAfter: span.lowerBound)
+                let upper = firstIndex(hr, atOrAfter: span.upperBound)
+                guard lower < upper else { return 0 }
+                let readings = Array(hr[lower ..< upper])
+                return effortLoad(readings, restingHR: restingHR, hrReserve: hrReserve,
+                                  durations: sampleDurationsMinutes(readings), countsBelowFloor: true)
+            }.max() ?? 0
+            return max(day, strongest)
+        }
+    }
+
+    /// The first index of time-ordered `hr` whose reading is at or after `ts` (`hr.count` when none is).
+    private static func firstIndex(_ hr: [HRSample], atOrAfter ts: Int) -> Int {
+        var low = 0, high = hr.count
+        while low < high {
+            let mid = (low + high) / 2
+            if hr[mid].ts < ts { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
 
     // MARK: - HRmax helpers
 
@@ -248,7 +327,11 @@ public enum StrainScorer {
     // MARK: - Karvonen %HRR and Edwards zone weight
 
     /// Karvonen %HRR, clamped [0, 100].
-    static func pctHRR(_ bpm: Double, restingHR: Double, hrReserve: Double) -> Double {
+    ///
+    /// Public so `EffortFeasibility` can ask what a PLANNED heart rate would be worth without a second
+    /// copy of the formula. Answering "what is 20 minutes in Zone 2 actually worth?" has to use the same
+    /// arithmetic that scores the day, or the coach's promise and the wearer's result diverge.
+    public static func pctHRR(_ bpm: Double, restingHR: Double, hrReserve: Double) -> Double {
         let pct = (bpm - restingHR) / hrReserve * 100.0
         if pct < 0 { return 0 }
         if pct > 100 { return 100 }
@@ -256,8 +339,8 @@ public enum StrainScorer {
     }
 
     /// Edwards 5-zone weight (0–5) from %HRR (unclamped; extremes agree with
-    /// the clamped path at both ends).
-    static func zoneWeight(_ bpm: Double, restingHR: Double, hrReserve: Double) -> Int {
+    /// the clamped path at both ends). Public for the same reason as ``pctHRR(_:restingHR:hrReserve:)``.
+    public static func zoneWeight(_ bpm: Double, restingHR: Double, hrReserve: Double) -> Int {
         let pct = (bpm - restingHR) / hrReserve * 100.0
         for (threshold, weight) in edwardsZones where pct >= threshold { return weight }
         return 0
@@ -270,6 +353,41 @@ public enum StrainScorer {
     /// whole of it, so one sample in zone 5 could invent hours of effort. 2 min is 4x the sparsest real
     /// cadence we know of (the 5/MG's ~30 s, see `minSparseReadings`), so no genuine cadence is truncated.
     public static let maxSampleGapMin: Double = 2.0
+
+    /// A stream whose median gap between readings is at least this long is read at a watch's or a ring's
+    /// cadence (Apple Watch about every five minutes outside a workout), not a strap's. No strap reaches
+    /// it: the sparsest real strap cadence is the 5/MG's ~30 s, and a strap day this thin has no data.
+    public static let sparseCadenceMedianGapSec: Double = 240
+    /// Ceiling of the per-reading credit on a sparse-cadence stream.
+    public static let maxSparseSampleGapMin: Double = 10.0
+    /// Readings a stream needs before its cadence is read at all (`gapCapMinutes`).
+    public static let minCadenceReadings = 12
+
+    /// Longest span (minutes) one reading of THIS stream may be credited with.
+    ///
+    /// A strap stream keeps `maxSampleGapMin` exactly, so every strap day scores bit-identically. A
+    /// sparse-cadence stream (median gap at least `sparseCadenceMedianGapSec`) credits each reading with
+    /// up to one and a half times its own median gap, at most `maxSparseSampleGapMin`: a watch reading
+    /// every five minutes then covers its five minutes instead of two, and a real hour-long gap still
+    /// counts as no data. The cadence is read from the stream itself, so the day score, Today's live
+    /// recompute and a workout window all resolve the same ceiling for the same readings.
+    static func gapCapMinutes(_ hr: [HRSample]) -> Double {
+        // A cadence needs enough readings to be one: an hour of watch readings. Fewer keep the strap
+        // rule, so a handful of samples around a dropout is never read as a sparse device.
+        guard hr.count >= minCadenceReadings else { return maxSampleGapMin }
+        var gaps: [Int] = []
+        gaps.reserveCapacity(hr.count - 1)
+        for i in 0..<(hr.count - 1) {
+            let g = abs(hr[i + 1].ts - hr[i].ts)
+            if g > 0 { gaps.append(g) }
+        }
+        guard !gaps.isEmpty else { return maxSampleGapMin }
+        gaps.sort()
+        // The lower median, so an even split between a cadence and its dropouts reads as the cadence.
+        let median = Double(gaps[(gaps.count - 1) / 2])
+        guard median >= sparseCadenceMedianGapSec else { return maxSampleGapMin }
+        return min(maxSparseSampleGapMin, 1.5 * median / 60.0)
+    }
 
     /// The one Effort figure every read-out on Today must show (#1001).
     ///
@@ -306,7 +424,7 @@ public enum StrainScorer {
     }
 
     /// Per-sample durations (minutes): each reading covers the gap to the NEXT one, clamped to
-    /// `maxSampleGapMin`; the last reuses the gap before it.
+    /// `gapCapMinutes` (`maxSampleGapMin` for every strap stream); the last reuses the gap before it.
     ///
     /// #950: TRIMP used to take ONE duration inferred from the first two timestamps and multiply the whole
     /// zone-weight sum by it. NOOP's HR stream is not uniformly spaced — live Bluetooth arrives ~1 s apart,
@@ -323,10 +441,11 @@ public enum StrainScorer {
         if hr.count == 1 { return [fallbackSampleMin] }
         var out: [Double] = []
         out.reserveCapacity(hr.count)
+        let cap = gapCapMinutes(hr)
         for i in 0..<(hr.count - 1) {
             let deltaS = abs(Double(hr[i + 1].ts - hr[i].ts))
             let minutes = deltaS > 0 ? deltaS / 60.0 : fallbackSampleMin
-            out.append(min(minutes, maxSampleGapMin))
+            out.append(min(minutes, cap))
         }
         out.append(out[out.count - 1])   // the final reading has no successor; reuse the gap before it
         return out
@@ -442,7 +561,7 @@ public enum StrainScorer {
     ///
     /// Returns nil when there isn't yet enough data to trust the number — fewer than
     /// `minReadings` samples AND less than `minSpanSeconds` of HR coverage (the sparse-strap
-    /// path, #482) — or when maxHR ≤ restingHR (invalid HRR).
+    /// path, #482) — or, for a workout's own score (`.counted`), too few for `hasEnoughHeartRate`'s session gate, or when maxHR ≤ restingHR (invalid HRR).
     ///
     /// - Parameters:
     ///   - hr: time-ordered `[HRSample]`.
@@ -455,9 +574,9 @@ public enum StrainScorer {
     public static func strain(_ hr: [HRSample],
                               maxHR: Double? = nil,
                               restingHR: Double = defaultRestingHR,
-                              method: Method = .edwards,
-                              sex: String = "male",
-                              denominator: Double? = nil,
+                              lowIntensity: LowIntensity = .day(workouts: []),
+                              // Load added before the curve by rated strength sessions (`strengthLoad`).
+                              strengthLoad: Double = 0,
                               // Optional diagnostic sink. Nil by default and the line is built ONLY when
                               // one is supplied, so a pass nobody is watching pays nothing.
                               //
@@ -466,30 +585,117 @@ public enum StrainScorer {
                               // the day at live-HR tick rate before the scoring pass asks.
                               diag: ((String) -> Void)? = nil,
                               day: String = "") -> Double? {
-        // Resolve BEFORE the memo key is built, or a Banister request would be cached under Edwards'
-        // denominator and a later Edwards request could collide with it.
-        let resolvedDenominator = denominator ?? logMapDenominator(method: method, sex: sex)
         // v7.0.2 perf (#707): TRIMP integrates over the day's HR stream; called once per day in the post-sync
         // scoring loop AND from the Today view (which re-reads on each live-HR tick). Memoize on the HR
         // fingerprint + every scalar that steers the score, so an identical re-request is a lookup. The
         // result is a single `Double?`; the HR array is not retained.
         let key = StrainKey(
             hr: StreamFingerprint.of(hr, ts: { $0.ts }, quant: { Int($0.bpm) }),
-            maxHR: maxHR, restingHR: restingHR, method: method,
-            sexF: sex.lowercased().hasPrefix("f"), denom: resolvedDenominator)
+            maxHR: maxHR, restingHR: restingHR, lowIntensity: lowIntensity, strengthLoad: strengthLoad)
         // A diagnostic request BYPASSES the memo, and must. The Today view re-reads this on every
         // live-HR tick with no sink, so by the time the scoring pass asks with one the answer is already
         // cached — and a cache hit never reaches the code that emits, so the line would simply never
         // appear. Recomputing one day per pass to be able to report it is the trade, and it is a cheap
         // one. Kotlin has no memo here and always emits; this keeps the two behaving the same.
         guard diag == nil else {
-            return strainUncached(hr, maxHR: maxHR, restingHR: restingHR, method: method, sex: sex,
-                                  denominator: resolvedDenominator, diag: diag, day: day)
+            return strainUncached(hr, maxHR: maxHR, restingHR: restingHR, lowIntensity: lowIntensity,
+                                  strengthLoad: strengthLoad, diag: diag, day: day)
         }
         return strainCache.value(key) {
-            strainUncached(hr, maxHR: maxHR, restingHR: restingHR, method: method, sex: sex,
-                           denominator: resolvedDenominator, diag: nil, day: day)
+            strainUncached(hr, maxHR: maxHR, restingHR: restingHR, lowIntensity: lowIntensity,
+                           strengthLoad: strengthLoad, diag: nil, day: day)
         }
+    }
+
+    // MARK: - Training Load cardio lane (Banister)
+
+    /// Banister's exponent when the profile names neither male nor female: the mean of the two published
+    /// values (1.92 and 1.67), NOOP's own choice rather than a published one.
+    public static let banisterBNeutral: Double = 1.795
+    /// The multiplier paired with `banisterBNeutral`: the mean of the published 0.64 and 0.86. A fork
+    /// decision like the exponent (2026-10-30), so a profile without a sex sits between the two published
+    /// pairs in both halves instead of taking the men's multiplier.
+    public static let banisterScaleNeutral: Double = 0.75
+
+    /// The pair for the cardio lane: the men's for "male", the women's for "female", the neutral pair
+    /// for anything else (an unset or nonbinary profile).
+    public static func banisterCoefficients(sex: String) -> BanisterCoefficients {
+        switch sex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "male": return BanisterCoefficients(scale: banisterScale, b: banisterBMen)
+        case "female": return BanisterCoefficients(scale: banisterScaleWomen, b: banisterBWomen)
+        default: return BanisterCoefficients(scale: banisterScaleNeutral, b: banisterBNeutral)
+        }
+    }
+
+    /// Banister TRIMP (1991) for the Training Load cardio lane: every reading contributes its minutes ×
+    /// ΔHRR × scale × e^(b·ΔHRR) (`banisterCoefficients(sex:)`), ΔHRR = (HR − resting) / (HRmax − resting) clamped to [0, 1].
+    ///
+    /// Continuous where Edwards is a step function: one beat across a zone edge moved a whole weight
+    /// step. No sedentary floor — a training session is priced whole, unlike the daily Effort scorer,
+    /// which subtracts the cost of a waking day. The same reading guards as daily Effort, but a gap longer
+    /// than two minutes contributes nothing rather than two minutes. `effort` is the result
+    /// mapped onto Effort's Banister axis for this pair.
+    ///
+    /// `countedMinutes`, when given, keeps only the readings inside those wall-clock minutes (`ts / 60`), whole
+    /// minute by whole minute, so a session is never cut whole at an edge. Walking passes its moderate minutes
+    /// (`ActiveMinutes.moderateMinutes`, Training Load plan Q69): those are training, a stroll below them is light
+    /// movement and carries no load. Gaps are still measured on the whole trace.
+    public static func banisterTrainingLoad(_ hr: [HRSample], maxHR: Double, restingHR: Double,
+                                            sex: String, countedMinutes: Set<Int>? = nil) -> CardioLoadResult? {
+        let reserve = maxHR - restingHR
+        guard maxHR > 0, restingHR > 0, reserve > 0 else { return nil }
+        let ordered = hr.sorted { $0.ts < $1.ts }
+        let span = max(0, (ordered.last?.ts ?? 0) - (ordered.first?.ts ?? 0))
+        guard hasEnoughReadings(ordered, span: span) else { return nil }
+        var durations = laneDurations(ordered)
+        if let countedMinutes {
+            for i in ordered.indices where !countedMinutes.contains(ordered[i].ts / 60) { durations[i] = 0 }
+        }
+        let trimp = banisterTRIMP(ordered, restingHR: restingHR, hrReserve: reserve,
+                                  durations: durations, banisterCoefficients(sex: sex))
+        return CardioLoadResult(trimp: trimp, effort: banisterLaneEffort(trimp, sex: sex),
+                                sampleCount: ordered.count, spanSeconds: span)
+    }
+
+    /// A lane TRIMP on Effort's 0–100 axis, against Banister's daily ceiling for the same pair.
+    public static func banisterLaneEffort(_ trimp: Double, sex: String) -> Double {
+        trimpToStrain(trimp, denominator: banisterDailyCeiling(banisterCoefficients(sex: sex)) + 1.0)
+    }
+
+    /// Banister's original form from a session's average heart rate: minutes × ΔHRR × scale × e^(b·ΔHRR).
+    ///
+    /// Only an estimate — an average hides the intervals the exponential weights most, so it reads low
+    /// for uneven sessions. The Training Load history uses it for old workouts that kept no trace, marked
+    /// as estimated; no band or comparison ever reads it. Nil when the inputs cannot price a session.
+    public static func banisterAverageTRIMP(minutes: Double, averageHR: Double, maxHR: Double,
+                                            restingHR: Double, sex: String) -> Double? {
+        let reserve = maxHR - restingHR
+        guard minutes > 0, averageHR > 0, restingHR > 0, reserve > 0 else { return nil }
+        let x = pctHRR(averageHR, restingHR: restingHR, hrReserve: reserve) / 100.0
+        let c = banisterCoefficients(sex: sex)
+        return minutes * x * c.scale * exp(c.b * x)
+    }
+
+    /// The reading guard both lane recipes share: a dense stream, or a sparse one spanning ten minutes.
+    static func hasEnoughReadings(_ ordered: [HRSample], span: Int) -> Bool {
+        ordered.count >= minReadings || (ordered.count >= minSparseReadings && span >= minSpanSeconds)
+    }
+
+    /// Per-reading minutes for the lane recipes: each reading covers the gap to the next, a gap longer
+    /// than `gapCapMinutes` (`maxSampleGapMin` for a strap) covers nothing, and the last reading reuses the
+    /// last covered gap.
+    static func laneDurations(_ ordered: [HRSample]) -> [Double] {
+        var durations = [Double](repeating: fallbackSampleMin, count: ordered.count)
+        if ordered.count > 1 {
+            let cap = gapCapMinutes(ordered)
+            for index in 0..<(ordered.count - 1) {
+                let gap = ordered[index + 1].ts - ordered[index].ts
+                durations[index] = gap > 0 && Double(gap) <= cap * 60
+                    ? Double(gap) / 60 : 0
+            }
+            durations[ordered.count - 1] = durations.dropLast().last(where: { $0 > 0 }) ?? fallbackSampleMin
+        }
+        return durations
     }
 
     /// One line naming WHERE the day's HRmax came from, and what the day's own heart rate actually
@@ -513,15 +719,19 @@ public enum StrainScorer {
     /// Changes no score. `hrmaxSource` is the branch the CALLER took, because the branch is only visible
     /// there — `strain` receives an HRmax with its provenance already discarded.
     ///
-    /// No PII: a day key and four bpm values. Byte-identical to the Kotlin twin `dayCalibrationLine`.
+    /// `formula` is the age formula the fork starts from (Gellish, `MaxHeartRate.gellish`); `src` is
+    /// `override`, `measured`, `gellish` or `default` (#2438 step 0). The fork's line therefore differs
+    /// from the Kotlin twin, which still prints `tanaka=`.
+    ///
+    /// No PII: a day key and four bpm values.
     public static func dayCalibrationLine(day: String, hrmax: Double?, hrmaxSource: String,
-                                          tanaka: Double?, observedPeak: Double?,
+                                          formula: Double?, observedPeak: Double?,
                                           restingHR: Double) -> String {
         // The formatters live on WorkoutDetector, where `effort bout` needed them first. Sharing them
         // rather than copying is what keeps a day line and a bout line in the same log rounding the same
         // way; a second copy would be free to drift, and these two lines are read side by side.
         var out = "effort calib day=\(day) hrmax=\(WorkoutDetector.round0(hrmax))"
-        out += " src=\(hrmaxSource) tanaka=\(WorkoutDetector.round0(tanaka))"
+        out += " src=\(hrmaxSource) formula=\(WorkoutDetector.round0(formula))"
         out += " peak=\(WorkoutDetector.round0(observedPeak)) rhr=\(WorkoutDetector.round0(restingHR))"
         return out
     }
@@ -626,7 +836,7 @@ public enum StrainScorer {
     /// argument here orphaned both identities instead of re-forming the pair at the new arity.
     public static func scoreFunnelLine(day: String, hrSamples: Int, enough: Bool,
                                        maxHR: Double, maxHRProvided: Bool, restingHR: Double,
-                                       method: Method, trimp: Double?, strain: Double?,
+                                       trimp: Double?, strain: Double?,
                                        zoneMinutes: [Double]? = nil) -> String {
         func r1(_ v: Double) -> String { String(format: "%.1f", v) }
         // Built by appending rather than as one `+` chain. A chain of interpolated segments is a single
@@ -638,10 +848,9 @@ public enum StrainScorer {
         var out = "effort score day=\(day) hr=\(hrSamples) enough=\(enough)"
         out += " hrMax=\(r1(maxHR))(\(src))"
         out += " rhr=\(r1(restingHR)) reserve=\(r1(maxHR - restingHR))"
-        // Method carries no raw value here; interpolating the case yields "edwards"/"banister", which
-        // is exactly what Kotlin's `method.name.lowercase()` produces. The two lines must match byte for
-        // byte, so this is the one spelling that keeps them equal.
-        out += " method=\(method)"
+        // One method since #2438 step 1; the field keeps its position for the parsers. `trimp=` carries
+        // the curve's load.
+        out += " method=curve2438"
         out += " trimp=\(trimpText) strain=\(strainText)"
         // Per-zone minutes, appended last so every field before this one keeps its position and the
         // existing parsers are unaffected. Absent rather than zeroed when the reserve is invalid: a
@@ -658,63 +867,38 @@ public enum StrainScorer {
     /// Key folds `sex` to the single bit the recipe reads (`hasPrefix("f")`) so "female"/"f"/"F" all hit.
     private struct StrainKey: Hashable {
         let hr: StreamFingerprint
-        let maxHR: Double?; let restingHR: Double; let method: Method
-        let sexF: Bool; let denom: Double
+        let maxHR: Double?; let restingHR: Double; let lowIntensity: LowIntensity; let strengthLoad: Double
     }
     private static let strainCache = AnalyticsMemoCache<StrainKey, Double?>(capacity: 48)
 
     private static func strainUncached(_ hr: [HRSample], maxHR: Double?, restingHR: Double,
-                                       method: Method, sex: String, denominator: Double,
+                                       lowIntensity: LowIntensity, strengthLoad: Double = 0,
                                        diag: ((String) -> Void)? = nil, day: String = "") -> Double? {
         let effMax = maxHR ?? Double(defaultMaxHR())
-        // Enough data to trust the score: a dense stream (≥ minReadings) OR a sparse-but-sustained
-        // one spanning ≥ minSpanSeconds with a sample floor (#482 — the 5/MG's ~30 s HR cadence).
-        let enoughData: Bool
-        if hr.count >= minReadings {
-            enoughData = true
-        } else if hr.count >= minSparseReadings {
-            let tss = hr.map { $0.ts }
-            enoughData = ((tss.max() ?? 0) - (tss.min() ?? 0)) >= minSpanSeconds
-        } else {
-            enoughData = false
-        }
+        let enoughData = hasEnoughHeartRate(hr, lowIntensity: lowIntensity)
         if !enoughData || effMax <= restingHR {
             // The refusal is the half a bare number cannot show: nil here and 0.0 on a calm day look
             // identical on the ring, and only one of them is a measurement.
             diag?(scoreFunnelLine(day: day, hrSamples: hr.count, enough: enoughData, maxHR: effMax,
-                                  maxHRProvided: maxHR != nil, restingHR: restingHR, method: method,
+                                  maxHRProvided: maxHR != nil, restingHR: restingHR,
                                   trimp: nil, strain: nil))
             return nil
         }
 
-        let durations = sampleDurationsMinutes(hr)
         let hrReserve = effMax - restingHR
 
-        let trimp: Double
-        switch method {
-        case .banister:
-            let c = banisterCoefficients(sexF: sex.lowercased().hasPrefix("f"))
-            // Excess over the sedentary baseline for the SAME span, floored at zero. Without this a desk
-            // day scores ~45 on a 0-100 axis whose bottom is supposed to be no exertion (#1624).
-            trimp = banisterTRIMP(hr, restingHR: restingHR, hrReserve: hrReserve,
-                                  durations: durations, c,
-                                  floorRatePerMinute: banisterBaselineRatePerMinute(c))
-        case .edwards:
-            trimp = edwardsTRIMP(hr, restingHR: restingHR, hrReserve: hrReserve,
-                                 durations: durations)
-        }
-        let scored = trimpToStrain(trimp, denominator: denominator)
+        let load = effortLoad(hr, restingHR: restingHR, hrReserve: hrReserve, lowIntensity: lowIntensity)
+        let scored = effortValue(load: load + max(0, strengthLoad))
         // Walked only when a sink is attached. It is a second O(n) pass over the day's samples, and
         // `analyzeRecent`'s prep is already the expensive half of a scoring run, so a normal pass must
         // not pay for a diagnostic nobody is reading. `hrReserve` is safe here: the refusal path above
         // already returned for `effMax <= restingHR`.
-        // Emitted under BOTH methods on purpose. The zones describe what the day WAS, not how it was
-        // scored, and #2438 fits an Edwards-shaped model regardless of the recipe in force.
+        // The zones describe what the day WAS, not how it was scored: #2438 fits on zone minutes.
         let zones: [Double]? = diag == nil ? nil
-            : zoneMinutes(hr, restingHR: restingHR, hrReserve: hrReserve, durations: durations)
+            : zoneMinutes(hr, restingHR: restingHR, hrReserve: hrReserve, durations: sampleDurationsMinutes(hr))
         diag?(scoreFunnelLine(day: day, hrSamples: hr.count, enough: enoughData, maxHR: effMax,
-                              maxHRProvided: maxHR != nil, restingHR: restingHR, method: method,
-                              trimp: trimp, strain: scored, zoneMinutes: zones))
+                              maxHRProvided: maxHR != nil, restingHR: restingHR,
+                              trimp: load, strain: scored, zoneMinutes: zones))
         return scored
     }
 }

@@ -3,25 +3,35 @@ import StrandDesign
 
 enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case today = "Today"
+    /// The ranked Momentum feed at full size. The Today card shows its top entry; this is the whole
+    /// list. New case, so no persisted sidebar selection is disturbed.
+    case momentum = "Momentum"
     case intelligence = "Intelligence"
     case insightsHub = "What Moves You"
     case coach = "Coach"
+    case goalJourney = "Goal & Journey"
     case live = "Live"
     case breathe = "Breathe"
-    case intervals = "Intervals"
     case explore = "Explore"
     case compare = "Compare"
     case insights = "Insights"
     case sleep = "Sleep"
     case trends = "Trends"
     case workouts = "Workouts"
+    case training = "Training"
+    case strength = "Strength"
+    case cardio = "Cardio"
+    case trainingLoad = "Training Load"
+    case body = "Body"
+    case energyPlan = "Energy"
     case health = "Health"
     case stress = "Stress"
     case crossDeviceHRV = "Cross-Device HRV"
     case labBook = "Lab Book"
     case rhythm = "Rhythm"
+    case ecg = "Saved ECGs"
     case appleHealth = "Apple Health"
-    case xiaomi = "Mi Band"
+    case miBand = "Mi Band"
     case dataSources = "Data Sources"
     case backupSync = "Backup & Sync"
     case fusedRecord = "Your Data, Fused"
@@ -31,6 +41,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case automation = "Automations"
     case smartAlarm = "Smart Alarm"
     case powerSaving = "Power saving"
+    case roadmap = "Project"
     case settings = "Settings"
     case testCentre = "Test Centre"
 
@@ -41,28 +52,36 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     var titleKey: LocalizedStringKey {
         switch self {
         case .today: return "Today"
+        case .momentum: return "Momentum"
         case .intelligence: return "Intelligence"
-        case .insightsHub: return "What Moves You"
+        case .insightsHub: return "What works"
         case .coach: return "Coach"
-        case .live: return "Live"
+        case .goalJourney: return "Goals"
+        case .live: return "Live readings"
         case .breathe: return "Breathe"
-        case .intervals: return "Intervals"
         case .explore: return "Explore"
         case .compare: return "Compare"
-        case .insights: return "Insights"
+        case .insights: return "Journal"
         case .sleep: return "Sleep"
         case .trends: return "Trends"
         case .workouts: return "Workouts"
+        case .training: return "Training"
+        case .strength: return "Strength"
+        case .cardio: return "Cardio"
+        case .trainingLoad: return "Training Load"
+        case .body: return "Body"
+        case .energyPlan: return "Energy"
         case .health: return "Health"
         case .stress: return "Stress"
         case .crossDeviceHRV: return "Cross-Device HRV"
-        case .labBook: return "Lab Book"
-        case .rhythm: return "Rhythm"
+        case .labBook: return "Health records"
+        case .rhythm: return "Heart rhythm"
+        case .ecg: return "Saved ECGs"
         case .appleHealth: return "Apple Health"
-        case .xiaomi: return "Mi Band"
+        case .miBand: return "Mi Band"
         case .dataSources: return "Data Sources"
-        case .backupSync: return "Backup & Sync"
-        case .fusedRecord: return "Your Data, Fused"
+        case .backupSync: return "Backup"
+        case .fusedRecord: return "Values by source"
         case .devices: return "Devices"
         case .noopLimitations: return "NOOP Limitations"
         case .notifications: return "Notifications"
@@ -71,7 +90,8 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         // Automations) and the evening wind-down reminder, in one place. Previously "Wind-Down" (#730).
         // The case name and rawValue stay `smartAlarm`/"Smart Alarm" as the in-memory nav identifier only.
         case .smartAlarm: return "Alarms"
-        case .powerSaving: return "Power saving"
+        case .powerSaving: return "Battery & Recording"
+        case .roadmap: return "Project"
         case .settings: return "Settings"
         case .testCentre: return "Test Centre"
         }
@@ -86,35 +106,44 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     var localizedTitle: String {
         switch self {
         case .today: return String(localized: "Today")
+        case .momentum: return String(localized: "Momentum")
         case .intelligence: return String(localized: "Intelligence")
-        case .insightsHub: return String(localized: "What Moves You")
+        case .insightsHub: return String(localized: "What works")
         case .coach: return String(localized: "Coach")
-        case .live: return String(localized: "Live")
+        case .goalJourney: return String(localized: "Goals")
+        case .live: return String(localized: "Live readings")
         case .breathe: return String(localized: "Breathe")
-        case .intervals: return String(localized: "Intervals")
         case .explore: return String(localized: "Explore")
         case .compare: return String(localized: "Compare")
-        case .insights: return String(localized: "Insights")
+        case .insights: return String(localized: "Journal")
         case .sleep: return String(localized: "Sleep")
         case .trends: return String(localized: "Trends")
         case .workouts: return String(localized: "Workouts")
+        case .training: return String(localized: "Training")
+        case .strength: return String(localized: "Strength")
+        case .cardio: return String(localized: "Cardio")
+        case .trainingLoad: return String(localized: "Training Load")
+        case .body: return String(localized: "Body")
+        case .energyPlan: return String(localized: "Energy")
         case .health: return String(localized: "Health")
         case .stress: return String(localized: "Stress")
         case .crossDeviceHRV: return String(localized: "Cross-Device HRV")
-        case .labBook: return String(localized: "Lab Book")
-        case .rhythm: return String(localized: "Rhythm")
+        case .labBook: return String(localized: "Health records")
+        case .rhythm: return String(localized: "Heart rhythm")
+        case .ecg: return String(localized: "Saved ECGs")
         case .appleHealth: return String(localized: "Apple Health")
-        case .xiaomi: return String(localized: "Mi Band")
+        case .miBand: return String(localized: "Mi Band")
         case .dataSources: return String(localized: "Data Sources")
-        case .backupSync: return String(localized: "Backup & Sync")
-        case .fusedRecord: return String(localized: "Your Data, Fused")
+        case .backupSync: return String(localized: "Backup")
+        case .fusedRecord: return String(localized: "Values by source")
         case .devices: return String(localized: "Devices")
         case .noopLimitations: return String(localized: "NOOP Limitations")
         case .notifications: return String(localized: "Notifications")
         case .automation: return String(localized: "Automations")
         // Mirrors the `titleKey` remap above (#766): the row reads "Alarms", not the raw "Smart Alarm".
         case .smartAlarm: return String(localized: "Alarms")
-        case .powerSaving: return String(localized: "Power saving")
+        case .powerSaving: return String(localized: "Battery & Recording")
+        case .roadmap: return String(localized: "Project")
         case .settings: return String(localized: "Settings")
         case .testCentre: return String(localized: "Test Centre")
         }
@@ -123,25 +152,33 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .today: return "circle.hexagongrid.fill"
+        case .momentum: return "bolt.horizontal"
         case .intelligence: return "brain.head.profile"
         case .insightsHub: return "wand.and.sparkles"
         case .coach: return "sparkles"
+        case .goalJourney: return "target"
         case .live: return "waveform.path.ecg"
         case .breathe: return "lungs.fill"
-        case .intervals: return "timer"
         case .explore: return "square.grid.2x2.fill"
         case .compare: return "chart.line.uptrend.xyaxis"
         case .insights: return "lightbulb.fill"
         case .sleep: return "moon.stars.fill"
         case .trends: return "chart.xyaxis.line"
         case .workouts: return "figure.run"
+        case .training: return "dumbbell.fill"
+        case .strength: return "dumbbell.fill"
+        case .cardio: return "figure.run.circle.fill"
+        case .trainingLoad: return "chart.bar.xaxis"
+        case .body: return "figure.stand"
+        case .energyPlan: return "flame.fill"
         case .health: return "heart.text.square.fill"
         case .stress: return "gauge.with.dots.needle.50percent"
         case .crossDeviceHRV: return "waveform.path.ecg.rectangle"
         case .labBook: return "books.vertical.fill"
         case .rhythm: return "waveform.path"
+        case .ecg: return "waveform.path.ecg.rectangle"
         case .appleHealth: return "heart.fill"
-        case .xiaomi: return "figure.walk.motion"
+        case .miBand: return "figure.walk.motion"
         case .dataSources: return "square.and.arrow.down.fill"
         case .backupSync: return "externaldrive.fill.badge.icloud"
         case .fusedRecord: return "square.stack.3d.up.fill"
@@ -151,6 +188,7 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .automation: return "wand.and.stars"
         case .smartAlarm: return "alarm.fill"
         case .powerSaving: return "battery.25"
+        case .roadmap: return "map"
         case .settings: return "gearshape.fill"
         case .testCentre: return "stethoscope"
         }
@@ -173,20 +211,27 @@ struct NavGroup: Identifiable {
     /// Data & App group so the first thing a new user reaches for stays near the surface. Every one of the
     /// 27 `NavItem` cases appears exactly once across these groups (asserted by the M5 routability test).
     static let all: [NavGroup] = [
-        NavGroup(title: "Today", id: "today", items: [.today]),
+        // Goals sit directly under Today: the week's goals are the second thing to look at (§2a).
+        NavGroup(title: "Today", id: "today", items: [.today, .goalJourney]),
         NavGroup(title: "Sleep", id: "sleep", items: [.sleep]),
         NavGroup(title: "Body", id: "body", items: [
-            .workouts, .live, .health, .stress, .intervals, .breathe,
+            // Workouts lists the sessions; Strength and Cardio say what those sessions were made of.
+            // Both were previously reachable on macOS only through a Today card's push, which meant a
+            // whole analysis screen existed with no way to open it from the sidebar.
+            // Live readings sit with Health (owner 2026-12-12); intervals are part of starting a workout, so the
+            // stand-alone interval timer is gone.
+            .training, .workouts, .strength, .cardio, .trainingLoad, .body, .energyPlan, .health, .live, .stress,
+            .breathe,
         ]),
         // S6: the overlapping insight surfaces (Intelligence / What Moves You / Insights / Insights Hub)
         // all collapse under this single Insights group rather than scattering across the flat list.
         NavGroup(title: "Insights", id: "insights", items: [
-            .intelligence, .insightsHub, .coach, .explore, .compare, .insights,
-            .labBook, .rhythm, .trends, .crossDeviceHRV,
+            .momentum, .intelligence, .insightsHub, .coach, .explore, .compare, .insights,
+            .labBook, .rhythm, .ecg, .trends, .crossDeviceHRV,
         ]),
         NavGroup(title: "Data & App", id: "data_app", items: [
-            .devices, .noopLimitations, .dataSources, .appleHealth, .xiaomi, .backupSync, .fusedRecord,
-            .notifications, .automation, .smartAlarm, .powerSaving, .settings, .testCentre,
+            .devices, .noopLimitations, .dataSources, .appleHealth, .miBand, .backupSync, .fusedRecord,
+            .notifications, .automation, .smartAlarm, .powerSaving, .roadmap, .settings, .testCentre,
         ]),
     ]
 
@@ -205,11 +250,14 @@ struct RootView: View {
     /// Cross-screen navigation requests (e.g. Live → "Manage devices"). Observed here so a screen can
     /// switch the sidebar selection without owning it — see `NavRouter`.
     @EnvironmentObject var router: NavRouter
+    @EnvironmentObject var session: ActiveSessionController
     /// The liquid Today (default) vs the classic Today, same flag the iOS shell + Settings toggle read.
-    @AppStorage("noop.liquidTodayEnabled") private var liquidTodayEnabled = true
+    @AppStorage(TodayDashboardStyle.storageKey) private var todayDashboardStyleRaw = TodayDashboardStyle.liquid.rawValue
+    private var todayDashboardStyle: TodayDashboardStyle {
+        TodayDashboardStyle.resolve(todayDashboardStyleRaw) ?? .liquid
+    }
     /// The Coach master switch (`noop.coachEnabled`, shared by name with Android and iOS). Default ON.
-    @AppStorage("noop.coachEnabled") private var coachEnabled = true
-
+    @AppStorage(CoachFeaturePrefs.enabledKey) private var coachEnabled = false
     @State private var selection: NavItem? = .today
     /// Which sidebar groups are expanded (S1, #805). Default = the group owning the launch selection
     /// (`.today`). The single-item Today/Sleep sections always read expanded so their one row shows; the
@@ -307,10 +355,9 @@ struct RootView: View {
             .background(StrandPalette.surfaceBase.ignoresSafeArea())
         }
         .task {
-            await repo.refresh()
             // Backup & Sync: on-launch catch-up. Gated on the auto toggle being ON (default OFF). A
             // whole-DB ZIP can be 100MB+, so it must never block startup: fire it in a DETACHED,
-            // utility-priority task AFTER the launch-critical refresh, fully off the main actor (the
+            // utility-priority task off the main actor (the AppModel startup coordinator owns refresh),
             // `FolderBackup` enum is nonisolated; only the picker hops to the main actor, and it isn't
             // reached here). The screen also offers an explicit "Back up now". (Must-fix #4.)
             let backupRepo = repo
@@ -335,8 +382,18 @@ struct RootView: View {
             cloudSync.autoSyncIfDue(repo: repo)
             #endif
         }
+        .task {
+            // The automatic Hevy import. The Mac app usually stays open for days, so instead of a background
+            // wake it looks every half hour whether a run is due; a no-op while the import is off.
+            while !Task.isCancelled {
+                await HevyAutoImportRunner.runIfDue(repo: repo)
+                try? await Task.sleep(nanoseconds: 30 * 60 * 1_000_000_000)
+            }
+        }
         // Honour a cross-screen request to open a top-level destination (e.g. Live's "Manage devices"),
         // then clear it so the same tap can fire again later. Devices maps to the `.devices` sidebar item.
+        .activeSessionPresentation()
+        .task { await session.restoreIfNeeded() }
         .onChangeCompat(of: router.requestedDestination) { dest in
             switch dest {
             case .devices: selection = .devices
@@ -345,21 +402,62 @@ struct RootView: View {
             case .fusedRecord: selection = .fusedRecord
             case .rhythm: selection = .rhythm
             case .trends: selection = .trends
-            // The Today active-workout indicator routes to the Live surface; LiveView then consumes the
-            // one-shot `presentActiveWorkout` flag on appear to open the in-exercise screen.
-            case .activeWorkout: selection = .live
+            // The running session opens through its controller, whatever started it.
+            case .activeWorkout:
+                router.presentActiveWorkout = false
+                session.present()
             // Live Sessions is presented from Today's own Start entry (a cover, not a sidebar item), so a
             // deep-link lands the user on Today where that entry lives.
             case .liveSession: selection = .today
+            case .breathe: selection = .breathe
             // The #627 Today journal widget routes to the Insights sidebar row (which hosts the journal card).
             case .journal: selection = .insights
+            // Raised by the empty states' "Open Data Sources" button — the sidebar row already exists.
+            case .dataSources: selection = .dataSources
+            // Raised by the morning card's "Fix it" when last night's wake time looks truncated.
+            case .sleep: selection = .sleep
+            // The Energy widget is iOS-only. A forwarded URL on macOS still lands safely on Today.
+            case .energy: selection = .today
+            // The Nutrition widget is iOS-only too; a forwarded URL lands on Today here.
+            case .food: selection = .today
             // #1862: the Today Coach card's launcher hands off here, so the send/stream/consent surface
             // stays in exactly one place.
             case .coach: selection = .coach
             case .alarms: selection = .smartAlarm
+            case .goals:
+                selection = .goalJourney
+                router.requestedGoalId = nil
+            // The fitness widgets are iOS-only. A forwarded URL on macOS still lands safely on Today.
+            case .todayDetail:
+                selection = .today
+                router.requestedTodayRoute = nil
+            // A feature introduction in the bell: the Settings pane, which lists Lab.
+            case .lab: selection = .settings
+            case .backupSync: selection = .backupSync
+            // The guide page is iOS-only; macOS lands on Settings, which lists Help.
+            case .howItWorks: selection = .settings
+            // The morning letter and yesterday's journal open as sheets on the iPhone; the Mac lists both on its pages.
+            case .morningLetter: selection = .today
+            case .journalYesterday: selection = .insights
+            // The vitals widget is iOS-only; a forwarded URL lands on Health.
+            case .healthTab: selection = .health
             case nil: break
             }
             if dest != nil { router.requestedDestination = nil }
+        }
+        .modifier(NotificationTapHost(open: openTapped))
+        // "Ask coach" tapped on a metric card (#P11): select the Coach pane. CoachView then consumes the
+        // engine's pending card context on appear (or via the same notification if it's already up) and
+        // gives a short read of that metric.
+        .onReceive(NotificationCenter.default.publisher(for: .noopOpenCoachCard)) { _ in
+            selection = .coach
+        }
+        // Daily coach check-in tapped (NOOP Forge): select the Coach pane, mirroring the iOS
+        // RootTabView.swift handler — without this the notification was silent whenever the sidebar
+        // wasn't already on Coach (CoachView's own .onReceive never fires because it isn't in the
+        // hierarchy until selected).
+        .onReceive(NotificationCenter.default.publisher(for: .noopOpenCoachCheckIn)) { _ in
+            selection = .coach
         }
         // Whenever the selection moves (a cross-screen route, or restoring a deep destination), make sure
         // the group that owns it is expanded so the selected row is actually visible, not hidden inside a
@@ -394,6 +492,38 @@ struct RootView: View {
                     expandedGroups.insert(group.id)
                 }
             }
+        }
+        // Activity detection: a notification tap or "Other kind…" opens the logging sheet from any screen.
+        .activitySuggestionSheetHost(repo)
+        .yesterdayCheckSheetHost()
+    }
+
+    /// Selects the page a tapped notification leads to (`NotificationRoute`). What only the iPhone draws lands on the
+    /// nearest page the Mac lists; a message without a page of its own stands in Today's bell.
+    private func openTapped(_ tap: NotificationTap) {
+        if let id = tap.messageId { UpdateStore.shared.markMessageRead(id) }
+        switch tap.page {
+        case .today, .updates, .letter, .helpTopic: selection = .today
+        case .devices: selection = .devices
+        case .backupSync: selection = .backupSync
+        case .sleep, .jetLag: selection = .sleep
+        case .windDown, .alarms: selection = .smartAlarm
+        case .goals: selection = .goalJourney
+        case .trends: selection = .trends
+        case .coach:
+            guard coachEnabled else { selection = .today; return }
+            if let id = tap.messageId { _ = AppModel.shared?.coach.openCoachMessage(id: id) }
+            selection = .coach
+        case .breathe: selection = .breathe
+        case .journal: selection = .insights
+        case .food: selection = .today
+        case .weight: selection = .body
+        case .training: selection = .training
+        case .trainingLoad: selection = .trainingLoad
+        case .workouts: selection = .workouts
+        case .activeWorkout: session.present()
+        case .cycle: selection = .health
+        case .reports: selection = .roadmap
         }
     }
 
@@ -455,25 +585,34 @@ struct RootView: View {
     @ViewBuilder private var detail: some View {
         switch selection ?? .today {
         case .today: todayDetail
+        case .momentum: MomentumScreen()
         case .intelligence: IntelligenceView()
         case .insightsHub: InsightsHubView()
         case .coach: CoachView()
+        // Its own stack: the goals area pushes its lists, details and setup (the #753 rule for panes).
+        case .goalJourney: NavigationStack { CoachGoalJourneyScreen() }
         case .live: liveDetail
         case .breathe: BreathingView()
-        case .intervals: IntervalTimerView()
         case .explore: MetricExplorerView()
         case .compare: CompareView()
         case .insights: InsightsView()
         case .sleep: SleepView()
         case .trends: TrendsView()
         case .workouts: WorkoutsView()
+        case .training: TrainingHubView()
+        case .strength: StrengthView()
+        case .cardio: CardioView()
+        case .trainingLoad: TrainingLoadView()
+        case .body: BodyView()
+        case .energyPlan: EnergyPlanView()
         case .health: HealthView()
         case .stress: StressView()
         case .crossDeviceHRV: CrossDeviceHRVView()
         case .labBook: LabBookView()
         case .rhythm: RhythmHost()
+        case .ecg: EcgReadingsScreen()
         case .appleHealth: AppleHealthView()
-        case .xiaomi: XiaomiBandView()
+        case .miBand: XiaomiBandView()
         case .dataSources: DataSourcesView()
         case .backupSync: BackupSyncView()
         case .fusedRecord: FusedRecordHost()
@@ -483,6 +622,7 @@ struct RootView: View {
         case .automation: AutomationsView()
         case .smartAlarm: SmartAlarmView()
         case .powerSaving: PowerSavingView()
+        case .roadmap: ProjectHubView()
         case .settings: settingsDetail
         case .testCentre: TestCentreView()
         }
@@ -500,8 +640,14 @@ struct RootView: View {
             // Today's root-level links push TabRoute VALUES (#198), so this stack must register
             // their destinations (once per stack — a double registration double-pushes, #38).
             Group {
-                if liquidTodayEnabled { LiquidTodayView() } else { TodayView() }
+                switch todayDashboardStyle {
+                case .classic:  TodayView()
+                case .liquid:   LiquidTodayView()
+                case .trends:   TrendsDashboardView()
+                case .overview: OverviewDashboardView()
+                }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { AnalysisUpdateBanner() }
             .tabRouteDestinations()
         }
         #else

@@ -70,12 +70,27 @@ final class LiquidMotion {
 
     /// Smoothed world tilt in radians, clamped. Mouse fallback is unused on device;
     /// on Mac Catalyst / simulator it simply stays flat, which reads fine.
-    private(set) var tilt: Double = 0
+    private let tiltLock = NSLock()
+    private var storedTilt: Double = 0
+    private(set) var tilt: Double {
+        get { tiltLock.lock(); defer { tiltLock.unlock() }; return storedTilt }
+        set { tiltLock.lock(); defer { tiltLock.unlock() }; storedTilt = newValue }
+    }
+
+    /// The organic hero's two-dimensional input: smoothed gravity plus a damped counter-impulse, in
+    /// SCREEN space (x right, y down). Same lock discipline as `tilt`: written on the motion queue, read
+    /// from the Canvas draw. Ephemeral by design — never persisted, logged or exported.
+    private var storedOrganicFilter = OrganicScoreMotionFilter()
+    private var lastOrganicTimestamp: TimeInterval?
+    var organicMotion: OrganicScoreMotionInput {
+        tiltLock.lock(); defer { tiltLock.unlock() }
+        return OrganicScoreMotionInput(gravity: storedOrganicFilter.gravity, impulse: storedOrganicFilter.impulse)
+    }
 
     #if os(iOS)   // CMMotionManager is iOS/Catalyst only; CoreMotion imports on macOS but the class is unavailable there
     private let manager = CMMotionManager()
     /// Device-motion callbacks land here, OFF the main thread, so 60Hz sensor updates don't contend with
-    /// the scroll + Canvas redraws on main. `tilt` is a single 8-byte Double (atomic read/write on ARM64),
+    /// the scroll + Canvas redraws on main. `tilt` is a lock-protected snapshot,
     /// read from the Canvas draw on main — a one-frame-stale value is harmless for a decorative slosh.
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -87,6 +102,16 @@ final class LiquidMotion {
     #endif
     private var started = false
     private var refCount = 0
+
+    /// The tilt last ANNOUNCED to `LiquidWake`. Compared against the smoothed tilt rather than the previous
+    /// sample so a slow, steady lean still accumulates to a wake instead of creeping under the bar one
+    /// imperceptible sample at a time and never re-arming a settled vessel.
+    private var wakeAnchor: Double = 0
+
+    /// How far the smoothed tilt must travel before a settled vessel is worth waking (radians). Low enough
+    /// that a deliberate lean re-arms within one sensor frame; high enough that a phone resting on a table,
+    /// or the hand-jitter of holding one, announces nothing.
+    static let tiltWakeThreshold = 0.01
 
     private init() {
         #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -149,8 +174,34 @@ final class LiquidMotion {
             let upright = LiquidMotion.uprightAttenuation(-m.gravity.y)
             let raw = max(-0.62, min(0.62, m.attitude.roll)) * upright
             self.tilt += (raw - self.tilt) * 0.18   // light smoothing
+            // Re-arm any vessel that has stood its clock down. A settled vessel runs no clock, so it cannot
+            // notice the phone being tilted; this is the one place that can tell it. Threshold-gated, so a
+            // still phone publishes nothing at all.
+            if abs(self.tilt - self.wakeAnchor) > LiquidMotion.tiltWakeThreshold {
+                self.wakeAnchor = self.tilt
+                LiquidWake.shared.bump()
+            }
+            // Device coordinates are y-up; the Canvas is y-down, hence the sign flips.
+            self.updateOrganic(
+                gravity: OrganicScoreVector(x: m.gravity.x, y: -m.gravity.y),
+                acceleration: OrganicScoreVector(x: m.userAcceleration.x, y: -m.userAcceleration.y),
+                timestamp: m.timestamp
+            )
         }
         #endif
+    }
+
+    private func updateOrganic(gravity: OrganicScoreVector, acceleration: OrganicScoreVector, timestamp: TimeInterval) {
+        tiltLock.lock(); defer { tiltLock.unlock() }
+        let delta = lastOrganicTimestamp.map { timestamp - $0 } ?? (1.0 / 60.0)
+        lastOrganicTimestamp = timestamp
+        storedOrganicFilter.update(gravity: gravity, acceleration: acceleration, deltaTime: delta)
+    }
+
+    private func resetOrganic() {
+        tiltLock.lock(); defer { tiltLock.unlock() }
+        storedOrganicFilter.reset()
+        lastOrganicTimestamp = nil
     }
 
     /// #1004 — pure uprightness → tilt-response attenuation, mirrored bit-for-bit on Android
@@ -180,11 +231,38 @@ final class LiquidMotion {
         manager.stopDeviceMotionUpdates()
         #endif
         tilt = 0
+        // Keep the anchor in step with the tilt it tracks: left at the last leaned-over value, the next
+        // sensor start would look like a large jump and fire a spurious wake.
+        wakeAnchor = 0
+        resetOrganic()
     }
 
     /// Re-evaluate after a Low Power Mode / Reduce Motion / in-app-toggle change.
     private func syncToPolicy() {
         if LiquidMotion.quietNow { stop() } else { startIfWanted() }
+    }
+}
+
+/// The narrow, threshold-gated exception to `LiquidMotion`'s no-publishing rule.
+///
+/// A vessel or tube that has SETTLED stands its clock down (see `LiquidVessel`), which stops the Canvas
+/// fluid sims from holding 30 to 60 fps on the main thread for a picture that no longer changes. A view
+/// with no clock cannot poll `LiquidMotion.tilt`, so it would never notice the phone being tilted. This
+/// publishes a wake for exactly that case: a monotonic counter bumped only when the smoothed tilt has
+/// travelled past `LiquidMotion.tiltWakeThreshold`. It carries no value; a woken view reads
+/// `LiquidMotion.tilt` directly as before, so a still phone publishes nothing and a deliberate lean a
+/// handful of times. `bump()` is called from the sensor queue, so it hops to main itself.
+/// Adopted from gdorgian/noop (d50c5c566).
+final class LiquidWake: ObservableObject {
+    static let shared = LiquidWake()
+
+    /// Bumped when the tilt has moved far enough to be worth re-arming a settled view.
+    @Published private(set) var tiltEpoch: Int = 0
+
+    private init() {}
+
+    fileprivate func bump() {
+        DispatchQueue.main.async { self.tiltEpoch &+= 1 }
     }
 }
 
@@ -212,6 +290,9 @@ final class LiquidSim {
 
     private var nudge: Double
     private var lastTime: Double?
+    /// The level the surface is chasing (minus the world tilt), kept so `settled` can tell a surface that has
+    /// reached it from one that only happens to be still for a frame.
+    private var surfaceTarget = 0.0
     let reduceMotion: Bool
 
     init(target: Double, reduceMotion: Bool = false) {
@@ -241,6 +322,7 @@ final class LiquidSim {
         guard dt > 0 else { return }
 
         let surfTarget = -tilt   // container one way, the surface stays level → the other
+        surfaceTarget = surfTarget
         av += (kSpring * (surfTarget - a) - cSpring * av) * dt
         a += av * dt; a = max(-0.6, min(0.6, a))
         abv += (kBack * (surfTarget - ab) - cBack * abv) * dt
@@ -256,7 +338,7 @@ final class LiquidSim {
             }
         }
         let d = target - level
-        if abs(d) > Self.fillEpsilon {
+        if abs(d) > 0.0004 {
             level += d * min(1, dt * 2.6)
             energy = min(1.2, energy + abs(d) * dt * 6)
         }
@@ -299,19 +381,12 @@ final class LiquidSim {
     /// True once the liquid has effectively stopped moving — lets a paused
     /// TimelineView stand down under reduce-motion.
     var settled: Bool {
+        // The surface must also have reached the tilt it is chasing. Without that term a fresh tilt whose first
+        // impulse happened to cancel a residual sway (av from a random nudge) left the sim "settled" on the very
+        // frame that woke it, so the vessel stopped and looked stuck; LiquidSettleTests failed about one run in three.
         abs(av) < 0.01 && abs(abv) < 0.01 && abs(target - level) < 0.001 && energy < 0.03
+            && abs(surfaceTarget - a) < 0.005
     }
-
-    /// How close the fill must come to its target before `step` stops moving it.
-    static let fillEpsilon = 0.0004
-
-    /// True once the fill has arrived: `step` no longer moves `level`, so a render that reads only the
-    /// level (the ring `LiquidRender.vessel` draws since #1068) has nothing left to animate.
-    var fillArrived: Bool { abs(target - level) <= Self.fillEpsilon }
-
-    /// Forget the last frame's time, so a loop restarted after resting takes its first step from zero
-    /// rather than one capped 33 ms step that jumps the fill.
-    func restartClock() { lastTime = nil }
 
     /// A non-animating sim posed at its fill line, surface flat and still — for the small
     /// gauges/tubes that render ONCE (no TimelineView → CoreAnimation caches the layer, zero

@@ -63,7 +63,7 @@ class UpdateDeepLinkTest {
     }
 
     /**
-     * The key is a contract with `AppRoot`'s `onDeepLink`, which ignores any key it does not recognise —
+     * The key is a contract with the inbox host's `onDeepLink`, which ignores any key it does not recognise —
      * a silent no-op, i.e. the exact failure mode this issue was. Pinned so a rename cannot reintroduce
      * it quietly on one side.
      */

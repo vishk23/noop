@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Usar la alarma del teléfono</string>
+    <string name="phone_alarm_follow_help">La pulsera vibra cuando suena la próxima alarma de tu teléfono, así solo pones una alarma. Si no hay ninguna alarma en el teléfono, la pulsera no vibra.</string>
+    <string name="phone_alarm_follow_next">Próxima vibración: %1$s, por la alarma de tu teléfono.</string>
+    <string name="phone_alarm_follow_none">No hay ninguna alarma en tu teléfono, así que la pulsera no vibrará.</string>
+</resources>

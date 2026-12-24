@@ -43,7 +43,11 @@ class CoachVoiceInput(
     private val onPartial: (String) -> Unit,
     private val onFinal: (String) -> Unit,
     private val onError: (String) -> Unit,
+    /** Dictation ended on its own (an error); the composer drops its listening state. */
+    private val onStopped: () -> Unit = {},
 ) {
+    /** True from [start] until the wearer stops: a pause ends one recognition, then the next one starts. */
+    private var keepListening = false
 
     private var recognizer: SpeechRecognizer? = null
     private var isRecording: Boolean = false
@@ -74,9 +78,9 @@ class CoachVoiceInput(
     /**
      * Begin a recognition session. The on-device SpeechRecognizer is created on the main thread
      * (per its contract). Uses [createOnDeviceSpeechRecognizer] so audio is guaranteed to stay
-     * on-device — no server fallback is possible.
+     * on-device — no server fallback is possible. [language] is the coach's reply language when one is chosen.
      */
-    fun start() {
+    fun start(language: String? = null) {
         if (isRecording) return
         if (!isAvailable()) {
             onError(context.getString(R.string.coach_voice_error_unavailable))
@@ -100,8 +104,9 @@ class CoachVoiceInput(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             // Partial results so the composer updates live as the user speaks.
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            // Use the device's current locale.
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, java.util.Locale.getDefault().toLanguageTag())
+            // The coach's language when one is chosen in the Chat settings, else the device's.
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE,
+                     language ?: java.util.Locale.getDefault().toLanguageTag())
         }
 
         recognizer?.setRecognitionListener(object : RecognitionListener {
@@ -113,6 +118,8 @@ class CoachVoiceInput(
 
             override fun onError(error: Int) {
                 isRecording = false
+                keepListening = false
+                onStopped()
                 onError(mapError(error))
             }
 
@@ -123,6 +130,8 @@ class CoachVoiceInput(
                     ?.firstOrNull()
                     .orEmpty()
                 onFinal(text)
+                // A pause ended this recognition; dictation goes on until the wearer stops it, as on iOS.
+                if (keepListening) recognizer?.startListening(intent).also { isRecording = true } else onStopped()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -138,10 +147,12 @@ class CoachVoiceInput(
 
         recognizer?.startListening(intent)
         isRecording = true
+        keepListening = true
     }
 
     /** Stop the active session. The final result (if any) arrives via [onFinal]. */
     fun stop() {
+        keepListening = false
         if (!isRecording) return
         isRecording = false
         recognizer?.stopListening()
@@ -149,6 +160,7 @@ class CoachVoiceInput(
 
     /** Release the recognizer. Safe to call multiple times. */
     fun destroy() {
+        keepListening = false
         isRecording = false
         recognizer?.destroy()
         recognizer = null

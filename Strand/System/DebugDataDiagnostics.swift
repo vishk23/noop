@@ -1,5 +1,6 @@
 import Foundation
 import StrandAnalytics
+import StrandCore
 import WhoopProtocol
 import WhoopStore
 
@@ -18,6 +19,10 @@ enum DebugDataDiagnostics {
     /// Aux rows read for one night's SpO₂-candidate line (#112). Explicit rather than the store default
     /// so the Kotlin twin can state the SAME number — a night is ~30k rows at 1 Hz, so this is slack.
     static let spo2CandidateAuxLimit = 200_000
+
+    /// Skin-temperature rows read for the WHOOP 4 device anchor, over a 14-day window. Twin of the
+    /// Android `AndroidDiagnostics.SKIN_TEMP_ANCHOR_WINDOW_LIMIT`.
+    static let skinTempAnchorWindowLimit = 200_000
 
 
     /// Strap identity + timezone from persisted defaults (sync, offline-safe). Mirrors the prefs-backed
@@ -96,6 +101,18 @@ enum DebugDataDiagnostics {
         // registry in hand. Tracked with the same follow-up.
         let syncSec = d.double(forKey: "lastSyncedAt")
         lines.append("Last sync:   \(syncSec > 0 ? relTime(Date().timeIntervalSince1970 - syncSec) : "never")")
+        // Whether the strap broadcasts its heart rate to anything in range — the single most expensive
+        // thing it can be doing, and until 2026-11-15 an exported log said nothing about it at all. One
+        // wearer's three-day battery took two hours to explain from raw firmware passthrough lines
+        // ("BLE: HR adv update skipped") because this line did not exist. Prefs-only like its neighbours,
+        // and UNKNOWN until the strap has actually been asked: the whole failure mode is an app that
+        // believes sharing is off, so its belief is the one thing that must not be printed here.
+        let sharingReadAt = d.double(forKey: BLEManager.lastSharingReadAtKey)
+        lines.append(StrapSharing.headerLine(
+            stateOn: StrapSharing.lastKnownState(
+                storedOn: d.object(forKey: BLEManager.lastSharingStateKey) as? Bool,
+                readAtEpochSeconds: sharingReadAt),
+            age: sharingReadAt > 0 ? relTime(Date().timeIntervalSince1970 - sharingReadAt) : nil))
         // #57: write-health. "Last sync" fires even on an empty/failed offload, so distinguish "rows
 
         // actually landed" from "an offload STALLED on a persist failure" (history won't persist — usually a
@@ -104,6 +121,10 @@ enum DebugDataDiagnostics {
         let okAt = d.double(forKey: "sync.lastWriteOkAt")
         let stalledAt = d.double(forKey: "sync.lastWriteStalledAt")
         let restoreAt = d.double(forKey: "backup.lastRestoreAt")
+        // What the screen said in plain words stands here as its code (`BackupProblemText`).
+        if let code = d.string(forKey: BackupProblemText.lastCodeKey) {
+            lines.append("Backup:      last problem \(code) \(relTime(now - d.double(forKey: BackupProblemText.lastCodeAtKey)))")
+        }
         // "Offload:", not "Data write:". The stamp is written ONLY when a backfill session persists
         // rows, so it says nothing about live streaming, and the old label read as "this app has stored
         // nothing from your strap" on a strap that offloads nothing but streams happily. Twin of the
@@ -170,7 +191,11 @@ enum DebugDataDiagnostics {
 
     /// The full dynamic block: strap state + data spine (preloaded `repo.days`) + the REM/skin-temp funnels
     /// recomputed for the most recent night. Async — it reads the on-device store. Never throws.
-    @MainActor static func dynamicLines(repo: Repository) async -> [String] {
+    /// `progress` hears which step is running and how far that step is, from 0 to 1.
+    @MainActor static func dynamicLines(
+        repo: Repository, progress: (@MainActor (LogBuildStep, Double) -> Void)? = nil
+    ) async -> [String] {
+        progress?(.device, 0)
         var lines = strapStateLines()
 
         // #1770 follow-up: which streams the ACTIVE strap actually delivered over the last 48 h. Four
@@ -246,8 +271,11 @@ enum DebugDataDiagnostics {
 
         // Workout & imported-activity source breakdown (#28/#29 "counted but not shown" class). Runs BEFORE
         // the funnels since those can early-return, so this always lands in the export.
+        progress?(.workouts, 0)
         lines += await workoutSourceLines(repo: repo)
+        progress?(.days, 0)
         lines += await dailyDataLines(repo: repo)
+        progress?(.night, 0)
         lines += alarmLines(activePeripheralId: clockPeripheralId, pairedCount: clockPairedCount)
 
         // Funnels for the latest night — best-effort, self-reporting.
@@ -320,14 +348,18 @@ enum DebugDataDiagnostics {
                                              otherLiveStrapIds: otherStraps))
             return lines
         }
+        progress?(.night, 0.5)
         if let rem = SleepStager.remFunnelDiagnostic(start: cs.startTs, end: cs.endTs, grav: grav, hr: hr, rr: rr, resp: resp) {
             // The funnel replays the V1 classifier, but the shipped hypnogram is staged by V2 whenever
             // the default-on flag says so — name both, or the two totals read as one fact disagreeing.
             // On a 5/MG the gap is maximal: V1's primary REM gate needs the raw resp channel that
             // hardware never emits, while V2 recovers respiration from R-R, so the funnel can report
             // ~46min REM against a 231min screen for the same night.
-            let screenStager = PuffinExperiment.experimentalSleepV2Enabled ? "V2" : "V1"
-            var summary = rem.summary + " · funnel replays V1; screen staged by \(screenStager)"
+            let screenStager = PuffinExperiment.sleepStagerMethod().rawValue.uppercased()
+            // A Lab recipe other than the standard one stages the screen's night too, so the line names it.
+            let recipe = PuffinExperiment.sleepStagingRecipe()
+            let recipeNote = screenStager != "V1" && recipe != .standard ? " (\(recipe.rawValue) recipe)" : ""
+            var summary = rem.summary + " · funnel replays V1; currently selected pipeline \(screenStager)\(recipeNote)"
             if screenStager != "V1" {
                 summary += " — totals can differ"
             }
@@ -349,8 +381,16 @@ enum DebugDataDiagnostics {
         // Mirror the real per-device anchor (#404): learn it from the WHOLE recent window's raws — not just
         // this night — so a single sparse night (<100 in-band) can't misreport under the global fallback when
         // the window as a whole has enough in-band samples for analyzeDay to learn a device anchor.
-        let windowSkin = (try? await store.skinTempSamples(deviceId: did, from: nowSec - 14 * 86400, to: nowSec, limit: 200_000)) ?? []
-        let devAnchor = family == .whoop4 ? Whoop4SkinTemp.deviceAnchorRaw(windowSkin.map { $0.raw }) : nil
+        // Read ONLY when the answer is wanted: the anchor is a WHOOP 4 concept, so under a 5/MG this
+        // window was read in full and then dropped. Apple has the headroom Android does not, so here it
+        // was waste rather than a crash, but the two platforms should not differ about when they read it
+        // (#53, finding 4).
+        var devAnchor: Double?
+        if family == .whoop4 {
+            let windowSkin = (try? await store.skinTempSamples(deviceId: did, from: nowSec - 14 * 86400,
+                                                               to: nowSec, limit: skinTempAnchorWindowLimit)) ?? []
+            devAnchor = Whoop4SkinTemp.deviceAnchorRaw(windowSkin.map { $0.raw })
+        }
         lines.append(AnalyticsEngine.skinTempFunnel([det], hr: hr, skinTemp: skin,
                                                     family: family, anchorRaw: devAnchor).summary)
 

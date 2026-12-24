@@ -403,7 +403,10 @@ extension WhoopStore {
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(deviceId, name) DO UPDATE SET
                         primaryMuscle = COALESCE(excluded.primaryMuscle, primaryMuscle),
-                        secondaryMuscles = COALESCE(excluded.secondaryMuscles, secondaryMuscles),
+                        -- A row naming the primary carries the whole classification, so an empty list clears
+                        -- the stored secondaries; a name-only caller (no primary) leaves both alone.
+                        secondaryMuscles = CASE WHEN excluded.primaryMuscle IS NOT NULL THEN excluded.secondaryMuscles
+                                                ELSE COALESCE(excluded.secondaryMuscles, secondaryMuscles) END,
                         lastUsedTs = MAX(COALESCE(excluded.lastUsedTs, 0), COALESCE(lastUsedTs, 0))
                     """, arguments: [
                         r.id, r.deviceId, r.name,

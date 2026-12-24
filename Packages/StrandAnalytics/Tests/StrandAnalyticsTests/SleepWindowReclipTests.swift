@@ -27,6 +27,20 @@ final class SleepWindowReclipTests: XCTestCase {
 
     // MARK: - segment array (computed nights)
 
+    /// Moving the bed time earlier adds time in bed before the first stage; it reads as awake, so time in
+    /// bed grows and efficiency does not rise.
+    func testAnEarlierBedTimeAddsLeadingWake() throws {
+        let json = #"[{"start":1000,"end":2000,"stage":"light"},{"start":2000,"end":3000,"stage":"deep"}]"#
+        let out = try XCTUnwrap(SleepWindowReclip.reclip(stagesJSON: json, sessionStart: 1000, oldEnd: 3000,
+                                                         newStart: 400, newEnd: 3000))
+        XCTAssertEqual(segments(out), [
+            Segment(start: 400, end: 1000, stage: "wake"),
+            Segment(start: 1000, end: 2000, stage: "light"),
+            Segment(start: 2000, end: 3000, stage: "deep"),
+        ])
+    }
+
+
     func testSegmentValidationMatchesCanonicalDecodedJSON() throws {
         let cases: [(json: String, newStart: Int, newEnd: Int, expected: [Segment])] = [
             (

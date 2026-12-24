@@ -1,0 +1,160 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Charge" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Energie"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Charge week" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Energie-Woche"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Charge · Effort · Rest" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erholung, Belastung, Schlaf"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Charge, Effort and Rest as score rings, plus your last heart rate and strap battery at a glance." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Energie, Belastung und Erholung als Ringe, dazu dein letzter Puls und der Strap-Akku auf einen Blick."
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Charge, Effort and Rest as three rings, just like Today." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erholung, Belastung und Schlaf als drei Ringe, genau wie unter Heute."
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Charge, Effort and Rest in the new design, with the coach's latest line." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erholung, Belastung und Schlaf im neuen Design, mit der letzten Zeile des Coachs."
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Effort" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Belastung"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Effort week" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Belastungswoche"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Recovery" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erholung"
+          }
+        }
+      }
+    },
+    "Rest" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erholung"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Sleep" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlaf"
+          }
+        }
+      }
+    },
+    "Strain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Belastung"
+          }
+        }
+      }
+    },
+    "Today's Charge and the last seven days at a glance." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die heutige Energie und die letzten sieben Tage auf einen Blick."
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Today's Effort and the load of the last seven days." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die heutige Belastung und die Last der letzten sieben Tage."
+          }
+        }
+      },
+      "extractionState" : "manual"
+    }
+  },
+  "version" : "1.0"
+}

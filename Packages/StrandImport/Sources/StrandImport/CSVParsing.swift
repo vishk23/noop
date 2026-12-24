@@ -221,6 +221,48 @@ enum HeaderNorm {
         "texto_de_pergunta": "question_text",
         "respondeu_sim": "answered_yes_no",
         "notas": "notes",
+        // — Italian (cicli_fisiologici / sonno / allenamenti / voci_diario). Every header the importers read
+        //   across cycles, sleeps, workouts and journal, from a real Italian export ("Durata (min)" and
+        //   "GPS abilitato" are not read in any language). "FC max." and "FC media" fold to the same
+        //   keys as the French and pt-BR aliases above, so they are deliberately NOT repeated here. The
+        //   journal "Note" column is NOT aliased either: a global "note" key would rename the lift-program
+        //   template's own "Note" column, so the journal parser reads "note" as a fallback instead. —
+        "ora_di_inizio_ciclo": "cycle_start_time",
+        "ora_di_fine_ciclo": "cycle_end_time",
+        "fuso_orario_ciclo": "cycle_timezone",
+        "punteggio_di_recupero_pct": "recovery_score_pct",
+        "frequenza_cardiaca_a_riposo_bpm": "resting_heart_rate_bpm",
+        "variabilita_della_frequenza_cardiaca_ms": "heart_rate_variability_ms",
+        "temp_cutanea_c": "skin_temp_celsius",
+        "ossigeno_nel_sangue_pct": "blood_oxygen_pct",
+        "sforzo_giornaliero": "day_strain",
+        "energia_bruciata_cal": "energy_burned_cal",
+        "inizio_del_sonno": "sleep_onset",
+        "inizio_del_risveglio": "wake_onset",
+        "andamento_del_sonno_pct": "sleep_performance_pct",
+        "frequenza_respiratoria_rpm": "respiratory_rate_rpm",
+        "durata_del_sonno_min": "asleep_duration_min",
+        "tempo_a_letto_min": "in_bed_duration_min",
+        "durata_del_sonno_leggero_min": "light_sleep_duration_min",
+        "durata_profondo_sws_min": "deep_sws_duration_min",
+        "durata_rem_min": "rem_duration_min",
+        "durata_del_risveglio_min": "awake_duration_min",
+        "sonno_richiesto_min": "sleep_need_min",
+        "sonno_arretrato_min": "sleep_debt_min",
+        "efficienza_del_sonno_pct": "sleep_efficiency_pct",
+        "regolarita_del_sonno_pct": "sleep_consistency_pct",
+        "riposo_breve": "nap",
+        "ora_di_inizio_allenamento": "workout_start_time",
+        "ora_di_fine_allenamento": "workout_end_time",
+        "nome_attivita": "activity_name",
+        "sforzo_richiesto_dall_attivita": "activity_strain",
+        "zona_fc_1_pct": "hr_zone_1_pct",
+        "zona_fc_2_pct": "hr_zone_2_pct",
+        "zona_fc_3_pct": "hr_zone_3_pct",
+        "zona_fc_4_pct": "hr_zone_4_pct",
+        "zona_fc_5_pct": "hr_zone_5_pct",
+        "testo_domanda": "question_text",
+        "risposta_affermativa": "answered_yes_no",
     ]
 }
 
@@ -394,6 +436,14 @@ struct CSVTable {
 
 // MARK: - Cell accessors
 
+extension Double {
+    /// This number as an `Int`, or nil when it is not finite or beyond any count, score or offset an
+    /// import can mean. `Int(_:)` traps on such values, and an import must never crash on a file.
+    var importInt: Int? {
+        isFinite && Swift.abs(self) < 1e15 ? Int(self) : nil
+    }
+}
+
 extension Dictionary where Key == String, Value == String {
     /// First non-empty cell among the given normalized keys, trimmed; `nil` if
     /// absent or blank.
@@ -407,20 +457,36 @@ extension Dictionary where Key == String, Value == String {
         return nil
     }
 
-    /// Parse a cell as a `Double`, tolerating thousands separators and stray
-    /// units accidentally left in the cell.
+    /// Parse a cell as a `Double`, tolerating thousands separators, decimal commas and stray
+    /// units accidentally left in the cell. Only a finite number counts: "nan", "inf" and an
+    /// overflowing "1e999" are not readings.
     func double(_ keys: String...) -> Double? {
         for k in keys {
             if let v = self[k] {
                 let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
                 if t.isEmpty { continue }
-                if let d = Double(t) { return d }
-                // Tolerate values like "1,234" or "62 ms".
-                let cleaned = t
-                    .replacingOccurrences(of: ",", with: "")
-                    .components(separatedBy: CharacterSet(charactersIn: "0123456789.+-eE").inverted)
+                if let d = Double(t) {
+                    if d.isFinite { return d }
+                    continue
+                }
+                // Tolerate values like "1,234", "62,5 kg" or "62 ms".
+                let numeric = t
+                    .components(separatedBy: CharacterSet(charactersIn: "0123456789.,+-eE").inverted)
                     .joined()
-                if let d = Double(cleaned) { return d }
+                if numeric.contains(",") {
+                    // A comma is a decimal comma ("2,5", "0,500") unless it groups thousands
+                    // ("1,234", "1,980.0"), the same grammar the lab import reads by.
+                    if let d = LabMarkerCsvImport.numberToken(numeric) { return d }
+                    // "1.234,5": dots group thousands, the comma is the decimal.
+                    if let comma = numeric.lastIndex(of: ","),
+                       !numeric[comma...].contains("."), numeric[..<comma].contains(".") {
+                        let european = numeric.replacingOccurrences(of: ".", with: "")
+                            .replacingOccurrences(of: ",", with: ".")
+                        if let d = Double(european), d.isFinite { return d }
+                    }
+                }
+                let cleaned = numeric.replacingOccurrences(of: ",", with: "")
+                if let d = Double(cleaned), d.isFinite { return d }
             }
         }
         return nil
@@ -473,6 +539,9 @@ enum WhoopTime {
                 hours = Int(digits) ?? 0
             }
         }
+        // No zone is more than 18 hours from UTC; anything further is not an offset, so UTC. Checked
+        // before the arithmetic, which a long run of digits would otherwise overflow.
+        guard (0...18).contains(hours), (0...59).contains(minutes) else { return 0 }
         return sign * (hours * 60 + minutes)
     }
 
@@ -494,7 +563,8 @@ enum WhoopTime {
         // imports with tens of thousands of rows). Imports run on a single thread, so the shared
         // mutable formatter is safe; only timeZone/dateFormat are set per parse.
         let fmt = plainFormatter
-        fmt.timeZone = TimeZone(secondsFromGMT: offsetMinutes * 60) ?? TimeZone(identifier: "UTC")!
+        let (offsetSeconds, overflow) = offsetMinutes.multipliedReportingOverflow(by: 60)
+        fmt.timeZone = (overflow ? nil : TimeZone(secondsFromGMT: offsetSeconds)) ?? TimeZone(identifier: "UTC")!
         for pattern in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd"] {
             fmt.dateFormat = pattern
             if let d = fmt.date(from: normalized) { return d }

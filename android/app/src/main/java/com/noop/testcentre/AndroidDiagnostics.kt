@@ -6,7 +6,7 @@ import android.content.pm.PackageManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
-import com.noop.BuildConfig
+import com.noop.BuildIdentity
 
 /**
  * The Android environment-header block (spec section 3.4), bringing Android to the same shape as the iOS
@@ -20,7 +20,7 @@ import com.noop.BuildConfig
 object AndroidDiagnostics {
 
     /**
-     * `App:     <version> (<tier>) build <code> <applicationId>` for every export header.
+     * `App:     <version> (<tier>) build <code> · <stamp> · <applicationId>` for every export header.
      *
      * The applicationId was missing (#2553, Apple twin in `LiveState.appIdentityLine`). It is not decoration
      * here: the id varies across the four builds this project ships (`com.noop.whoop`, plus `.debug`,
@@ -29,15 +29,26 @@ object AndroidDiagnostics {
      * which install produced the log.
      *
      * One property rather than three copies: the three header builders each wrote this line out themselves,
-     * which is how a field lands in one export and not the others.
+     * which is how a field lands in one export and not the others. The line itself is composed by
+     * [BuildIdentity], which the screen footers read too, so a log and a screenshot of the same install
+     * cannot name different builds.
      */
-    val appIdentityLine: String
-        get() = "App:     ${BuildConfig.VERSION_NAME} (${BuildConfig.TIER}) " +
-            "build ${BuildConfig.VERSION_CODE} ${BuildConfig.APPLICATION_ID}"
+    val appIdentityLine: String get() = BuildIdentity.logLine
 
     /** Aux rows read for one night's SpO2-candidate line (#112). Twin of the Swift
      *  `DebugDataDiagnostics.spo2CandidateAuxLimit`. */
     private const val SPO2_CANDIDATE_AUX_LIMIT = 200_000
+
+    /**
+     * Skin-temperature rows read for the WHOOP 4 device anchor, over a 14-day window. Twin of the Swift
+     * `DebugDataDiagnostics`, which has always passed this same number; Android passed `Int.MAX_VALUE`.
+     *
+     * On a 5/MG that window is around 1.2 million rows, and the whole of it crossed JNI as one JSON
+     * string, was parsed into objects a second time, and was then dropped unused - the anchor is a
+     * WHOOP 4 concept. Both exports a tester took after a merge died there with an OutOfMemoryError
+     * against the 256 MB heap limit (#53, finding 4).
+     */
+    private const val SKIN_TEMP_ANCHOR_WINDOW_LIMIT = 200_000
 
     fun summaryLines(context: Context): List<String> = buildList {
         add("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
@@ -46,6 +57,48 @@ object AndroidDiagnostics {
         add("OEM background kill: ${oemKillHeuristic(Build.MANUFACTURER)}")
         add("Charging: ${chargingText(context)}")
         add("Permissions: ${permissionsText(context)}")
+        add("Storage: ${runCatching { storageText(context) }.getOrDefault("unreadable")}")
+        // #91: what the cache trim last removed names the writer that fills the cache.
+        com.noop.storage.CacheJanitor.lastTrim(context)?.let { add("Cache trimmed: $it") }
+    }
+
+    /**
+     * Where the app's storage sits, with the largest folders in its cache. Android's Storage page shows one
+     * cache figure and no path, so a tester whose cache reached 46.6 GB after a few refreshes (DX23876/noop#91)
+     * could not say what filled it, and neither could their log. Counts at most [STORAGE_WALK_LIMIT] files per
+     * folder, marking a figure that stopped there with "≥".
+     */
+    private fun storageText(context: Context): String {
+        val app = context.applicationContext
+        val dirs = listOfNotNull(
+            "cache" to app.cacheDir, "code cache" to app.codeCacheDir, "external cache" to app.externalCacheDir,
+            "files" to app.filesDir, "databases" to app.getDatabasePath("x").parentFile,
+        ).filter { it.second?.exists() == true }
+        val sizes = dirs.map { (name, dir) -> name to folderSize(dir!!) }
+        val cacheChildren = app.cacheDir.listFiles().orEmpty().map { it.name to folderSize(it) }
+        return storageLine(sizes, cacheChildren)
+    }
+
+    private const val STORAGE_WALK_LIMIT = 50_000
+
+    /** Bytes under [root] and whether the walk stopped at [STORAGE_WALK_LIMIT] files. */
+    private fun folderSize(root: java.io.File): Pair<Long, Boolean> {
+        var bytes = 0L
+        var files = 0
+        for (f in root.walkTopDown()) {
+            if (f.isFile) { bytes += f.length(); if (++files >= STORAGE_WALK_LIMIT) return bytes to true }
+        }
+        return bytes to false
+    }
+
+    /** The storage line: each folder's size, then the three largest entries of the cache. Pure for the test. */
+    internal fun storageLine(folders: List<Pair<String, Pair<Long, Boolean>>>,
+                             cacheChildren: List<Pair<String, Pair<Long, Boolean>>>): String {
+        fun size(v: Pair<Long, Boolean>) = (if (v.second) "≥" else "") + "${v.first / (1024 * 1024)} MB"
+        val head = folders.joinToString(", ") { "${it.first} ${size(it.second)}" }
+        val top = cacheChildren.sortedByDescending { it.second.first }.take(3).filter { it.second.first > 0 }
+        return if (top.isEmpty()) head
+        else head + "; largest in cache: " + top.joinToString(", ") { "${it.first} ${size(it.second)}" }
     }
 
     /**
@@ -197,6 +250,26 @@ object AndroidDiagnostics {
             ) ?: 0L
             add("Last sync:   ${if (syncSec > 0L) relTime(System.currentTimeMillis() - syncSec * 1000L)
                 else "never (this strap)"}")
+            // Whether the strap broadcasts its heart rate to anything in range — the single most expensive
+            // thing it can be doing, and until 2026-11-15 an exported log said nothing about it at all. One
+            // wearer's three-day battery took two hours to explain from raw firmware passthrough lines
+            // ("BLE: HR adv update skipped") because this line did not exist. Prefs-only like its
+            // neighbours, and UNKNOWN until the strap has actually been asked: the whole failure mode is an
+            // app that believes sharing is off, so its belief is the one thing that must not be printed.
+            val sharingPrefs = com.noop.ui.NoopPrefs.of(context)
+            val sharingReadAt = sharingPrefs.getLong("ble.sharingLastKnownAt", 0L)
+            val sharingStored =
+                if (sharingPrefs.contains("ble.sharingLastKnownOn")) {
+                    sharingPrefs.getBoolean("ble.sharingLastKnownOn", false)
+                } else {
+                    null
+                }
+            add(
+                com.noop.protocol.StrapSharing.headerLine(
+                    com.noop.protocol.StrapSharing.lastKnownState(sharingStored, sharingReadAt / 1000.0),
+                    if (sharingReadAt > 0L) relTime(System.currentTimeMillis() - sharingReadAt) else null,
+                ),
+            )
             // #57: write-health. "Last sync" fires even on an empty/failed offload, so distinguish "rows
             // actually landed" from "an offload STALLED on a persist failure" (history won't persist —
             // usually a backup restored without an app restart, the closed-DB class).
@@ -232,6 +305,8 @@ object AndroidDiagnostics {
                     "(if you restored a backup, fully restart the app — #57)")
             }
             if (restoreAt > 0L) add("Last restore: ${relTime(now - restoreAt * 1000L)}")
+            // What the screen said in plain words stands here as its code (`BackupProblemText` in the core).
+            com.noop.core.BackupFailures.lastProblem(context)?.let { (code, at) -> add("Backup:      last problem $code ${relTime(now - at)}") }
             // What the home-screen widgets actually cost. Reported unconditionally, including the "no
             // pushes" case, because the absence of widget activity is itself the answer to a drain
             // report — and until this line existed an export could not distinguish the two.
@@ -443,8 +518,8 @@ object AndroidDiagnostics {
                     // raw resp channel that hardware never emits, while V2 recovers respiration from
                     // R-R. Suffix byte-identical to the Swift twin in DebugDataDiagnostics.
                     val screenStager =
-                        if (com.noop.ble.PuffinExperiment.from(context).experimentalSleepV2) "V2" else "V1"
-                    var summary = it.summary + " · funnel replays V1; screen staged by $screenStager"
+                        com.noop.ble.PuffinExperiment.from(context).sleepStagerMethod.uppercase(java.util.Locale.ROOT)
+                    var summary = it.summary + " · funnel replays V1; currently selected pipeline $screenStager"
                     if (screenStager != "V1") summary += " — totals can differ"
                     add(summary)
                 } ?: add("REM funnel: insufficient motion data (<2 gravity samples)")
@@ -460,9 +535,15 @@ object AndroidDiagnostics {
             // Mirror the real per-device anchor (#404): learn it from the WHOLE recent window's raws — not
             // just this night — so a single sparse night (<100 in-band) can't misreport under the global
             // fallback when the window as a whole has enough in-band samples for analyzeDay to learn one.
-            val windowSkin = repo.skinTempSamples(id, nowSec - 14L * 86400L, nowSec, Int.MAX_VALUE)
-            val devAnchor = if (family == com.noop.protocol.DeviceFamily.WHOOP4)
-                com.noop.protocol.Whoop4SkinTemp.deviceAnchorRaw(windowSkin.map { it.raw }) else null
+            // Read ONLY when the answer is wanted. The anchor is a WHOOP 4 concept, so on a 5/MG this
+            // window was read in full and thrown away, which is what ran the heap out (#53, finding 4).
+            val devAnchor = if (family == com.noop.protocol.DeviceFamily.WHOOP4) {
+                val windowSkin =
+                    repo.skinTempSamples(id, nowSec - 14L * 86400L, nowSec, SKIN_TEMP_ANCHOR_WINDOW_LIMIT)
+                com.noop.protocol.Whoop4SkinTemp.deviceAnchorRaw(windowSkin.map { it.raw })
+            } else {
+                null
+            }
             add(com.noop.analytics.AnalyticsEngine.skinTempFunnel(listOf(det), hr, skin, family, devAnchor).summary)
 
             // #112/#103 — the 5/MG SpO2 CANDIDATE (@82), as one number a wearer can check against the
@@ -728,7 +809,11 @@ object AndroidDiagnostics {
 
     /** The DB/prefs-backed diagnostic lines appended to the export header. Suspends (reads the local store);
      *  guarded per-section so it never throws into the export. */
-    suspend fun dynamicLines(context: Context): List<String> =
+    suspend fun dynamicLines(
+        context: Context,
+        /** Hears which step is running and how far it is, from 0 to 1. The steps are the core's. */
+        progress: (String, Double) -> Unit = { _, _ -> },
+    ): List<String> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             // Resolved HERE because the registry accessors suspend and alarmLines is a plain builder. An
             // unreadable or empty registry counts as ONE strap, matching the Apple twin: at a literal 0 the
@@ -743,8 +828,14 @@ object AndroidDiagnostics {
             }.getOrNull()
             val clockAddr = clockRows.firstOrNull { it.id == clockActiveId }?.peripheralId
             val clockPaired = maxOf(1, clockRows.size)
-            strapAndDataLines(context) + funnelLines(context) + workoutSourceLines(context) +
-                dailyDataLines(context) + alarmLines(context, clockAddr, clockPaired) + circadianLines(context)
+            progress("device", 0.0)
+            val device = strapAndDataLines(context) + funnelLines(context)
+            progress("workouts", 0.0)
+            val workouts = workoutSourceLines(context)
+            progress("days", 0.0)
+            val days = dailyDataLines(context)
+            progress("night", 0.0)
+            device + workouts + days + alarmLines(context, clockAddr, clockPaired) + circadianLines(context)
         }
 
     /**
@@ -984,7 +1075,10 @@ object AndroidDiagnostics {
     /** Grant state of the permissions a background strap app needs. */
     private fun permissionsText(context: Context): String {
         val checks = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add("BLUETOOTH_CONNECT" to Manifest.permission.BLUETOOTH_CONNECT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add("BLUETOOTH_SCAN" to Manifest.permission.BLUETOOTH_SCAN)
+                add("BLUETOOTH_CONNECT" to Manifest.permission.BLUETOOTH_CONNECT)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add("POST_NOTIFICATIONS" to Manifest.permission.POST_NOTIFICATIONS)
             add("LOCATION" to Manifest.permission.ACCESS_FINE_LOCATION)
         }

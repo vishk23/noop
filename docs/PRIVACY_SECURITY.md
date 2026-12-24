@@ -14,8 +14,7 @@ be checked.
 > are approximations and are not clinically validated. Self-tracking features such
 > as the Mind / mood check-in and nutrition import are **informational only** and are
 > **not** a diagnosis, treatment, or dietary/medical advice. Use at your own risk;
-> your data stays on your device unless you explicitly export it or enable an optional network path.
-> See `DISCLAIMER.md`, `TERMS.md`, and
+> your data stays on your device. See `DISCLAIMER.md`, `TERMS.md`, and
 > `ATTRIBUTION.md` at the repo root.
 
 ---
@@ -27,92 +26,135 @@ local SQLite — has no network layer at all: no phone-home, no analytics, no ac
 no login, no cloud sync, and no telemetry. Everything NOOP computes about you lives in a
 single SQLite file on your own device.
 
-**Offline does not mean the app has no internet permission or never makes a request.**
-Strap collection and local analytics work without a network connection. The update check is
-**on by default**; optional features can send data to destinations you configure.
-[§1.1](#11-network-paths-canonical-inventory) is the canonical inventory of network paths,
-their defaults, triggers and payloads.
+Every network path is listed here, with when it happens and what it carries. Nothing on the list sends the
+biometric streams, and none of it needs an account:
 
-The main local data paths are:
+- **AI Coach** (§1.1a): off until you connect your own provider; sends a text summary and your question.
+- **Update check** (§1.1c): **on by default** and switchable off; one GET to GitHub's public releases API,
+  at most once a day.
+- **Project page** (§1.1f): reading two public files while the page is open, and the writes behind the
+  **Send things from this device** switch (on by default; nothing is sent until you act): roadmap votes,
+  wishes, problem reports and the raw-motion donation (§1.1g).
+- **Food data** (§1.1h): Open Food Facts lookups and country food packs, only if you choose them.
+- **Weather** (§1.1j): off until you say yes once; a place rounded to about 10 km and dates, to Open-Meteo.
+- **Exercise media pack and ExerciseDB source** (§1.1e): only when you start them.
+- **Hevy** (§1.1d): reads with your own key; writes a routine or workout only after you press a send button
+  on a draft.
+- **Oura history import** (§1.1b): not compiled into a default build.
+- **Self-hosted push** (§1.1i, §1.5, Android and iPhone, Experimental): off by default, to an endpoint you
+  own; its agent inbox only with its own switch.
+- **Apple Health and Health Connect** (§1.3): on-device hand-offs, not network paths.
+
+The AI Coach is off until you turn it on with your own API key; when you ask it a question it sends a
+short text summary of your recent metrics to the provider you choose. The Oura history import is **not even
+compiled into a default build** — the code only exists in your binary if you build from source with your own
+Oura developer app's credentials (§1.1b); instead of sending data out, it pulls your own Oura data **in**
+over OAuth, once. The update check reads public release metadata from GitHub. Raw biometric streams never
+leave the device through any of these paths; the raw-motion donation (§1.1g) is the one place where raw
+sensor windows can leave, and only on a separate press for a recording you ticked a sport for.
+
+Data enters NOOP three ways. Health data leaves the app only when **you** deliberately use the optional AI
+Coach, press a send button (a report, a wish, a donation, a Hevy draft), export it to another store on the
+**same device**, or launch the separate read-only local access CLI:
 
 | Path | Transport | Direction |
 |------|-----------|-----------|
 | Live collection | Bluetooth LE, strap → device | Read-only from the strap |
 | File import (Apple Health, WHOOP CSV, nutrition CSV) | User-selected files on disk | Read-only from disk |
+| Oura history import (opt-in build flag, §1.1b) | HTTPS OAuth + REST, `api.ouraring.com` → device | Read-only from your own Oura account |
 | Apple Health export, incl. iOS "Export for Shortcuts" | On-device, user-initiated | NOOP → your Apple Health, on your device only (§1.3) |
+| Check for updates (§1.1c, on by default) | HTTPS GET to GitHub's public Releases API | Public version metadata → device, at most once a day; no health payload |
+| Roadmap page reads (§1.1f) | HTTPS GET to two public files in this repository | Public roadmap and issue titles → device, when you open the page; no health payload |
+| Votes, wishes, problem reports, raw-motion donation (§1.1g; master switch on by default) | HTTPS POST to the service address the roadmap feed names | Only what you wrote or pressed send on; nothing without a press; no address in the feed means no request |
+| Open Food Facts and food packs (opt-in, §1.1h) | HTTPS GET to `world.openfoodfacts.org`, `search.openfoodfacts.org` or the fork's `food-packs` GitHub release | Barcode or country pack request; nothing about you |
+| Weather (opt-in, §1.1j) | HTTPS GET to `api.open-meteo.com` and `archive-api.open-meteo.com` | A place rounded to about 10 km and dates; nothing about you |
+| Hevy (opt-in, §1.1d) | HTTPS REST, `api.hevyapp.com` | Your own Hevy workouts, exercises and routines in; a routine or workout draft out only after you press send on it |
+| Self-hosted push (Android and iPhone, Experimental, §1.1i, §1.5) | HTTPS (or HTTP inside your network or tailnet) to an endpoint you configure | One-way export of the record kinds the receiver accepts, the food diary included; with the inbox switch on, food blocks back from the same endpoint into the preview only |
+| Health Connect (Android, §1.3) | On-device | Android's Health Connect store ↔ NOOP, on the phone only |
+| Exercise media pack and ExerciseDB source (on request, §1.1e) | HTTPS download / GET | Public media archive or exercise definitions → device; no health payload |
+| Optional local access CLI (§1.4) | Local MCP over standard input/output | Bounded, read-only summaries from SQLite → the local client you launch |
 
-These local hand-offs do not upload data through NOOP's HTTP clients. What another app or
-the operating system does with shared data is governed by that service and your settings (§1.3).
+The **network** paths are exactly those in the list at the top of this section; the biometric pipeline
+produces no network traffic of any kind. The Apple Health export and Health Connect are **on-device**
+hand-offs, not network uploads — see §1.3.
 
-<a id="11-network-code-the-four-exceptions"></a>
+### 1.1 Network code: the controlled paths
 
-### 1.1 Network paths (canonical inventory)
-
-The following table covers NOOP's direct HTTP clients. A path can make several requests;
-these are features, not a count of individual requests or destinations.
-
-| Path / platforms | Default and trigger | What is sent | Destination |
-| --- | --- | --- | --- |
-| AI Coach / macOS, iOS, Android (§1.1a) | Unconfigured initially; requests after provider setup for chat, model refresh or enabled briefs | Provider authentication when required; conversation text; health summaries only with data consent; optional chart attachment on Apple/Gemini | Chosen provider or Custom server |
-| Oura history import / opt-in macOS, iOS build (§1.1b) | Compiled out by default; user starts authorization/import | OAuth credentials, authorization/refresh tokens and history query parameters; no existing NOOP health data | `cloud.ouraring.com`, `api.ouraring.com` |
-| Update check / macOS, iOS, Android (§1.1c) | Automatic check **on by default**, at most daily after onboarding/Terms; manual check on tap | Public release `GET`; no health data or app-added user/account identifier | `api.github.com` |
-| Self-hosted push / Android (§1.1d) | Experimental, **off by default**; configured export after offload/launch or on tap; explicit connection test | Bearer authentication; capability `GET`; versioned health batches with local installation/device IDs on export | User-owned HTTP(S) endpoint |
-
-**Platform services are a separate boundary.** Apple's workout route view uses `MKMapView`
-(`Strand/Screens/WorkoutDetailView.swift`), which can load map data for the displayed region.
-The route overlay is built locally; that does not guarantee the map makes no network requests.
-Opening a web link hands it to a browser; Apple Health/Health Connect and sideloaders have their
-own network and sharing settings. This inventory does not promise those services are offline.
-
-For ordinary strap collection without NOOP's direct HTTP requests: turn off **Check automatically**
-in Settings → About, leave the AI Coach and self-hosted push unconfigured, use a default build
-without the Oura cloud import, and do not tap the manual update check. This does not disable
-platform-service traffic such as the route map.
-
-Networking clients live in the app targets: `Strand/AI/`, `Strand/Oura/`, `Strand/System/UpdateChecker.swift`,
-and Android's `ai/`, `update/` and `push/` packages. The biometric pipeline and Swift packages under
-`Packages/` do not make runtime network requests; shared parsers such as `SseDeltas` only process
-already-received text. Android's Oura support is local BLE, with no equivalent to the cloud import.
-
+The biometric pipeline and reusable Swift packages
+(`WhoopProtocol`, `WhoopStore`, `StrandAnalytics`, `StrandImport`, `StrandDesign`, `OuraProtocol`,
+`PolarProtocol`, `SemanticMemory`, and `NoopLocalAccess`)
+contain **no** use of `URLSession`, `URLRequest`, `NWConnection`, `dataTask`, or any
+other networking API — still true after the Oura history import (§1.1b) landed: its OAuth
+and REST calls live entirely in the app target, `Strand/Oura/`, and `StrandImport`
+gained only pure, network-free parsers for Oura's payload shapes. The released macOS and iOS apps
+share these implementations. App-target networking is isolated to the AI Coach (`Strand/AI/`), the
+compile-time Oura cloud lane (`Strand/Oura/`), the Hevy strength lane (`Strand/Hevy/`), the exercise
+media download (`Strand/Data/ExerciseMediaDownloader.swift`), the food pack download on iPhone
+(`StrandiOS/Forge/Food/FoodPacksModel.swift`), the weather request on iPhone
+(`StrandiOS/Forge/Race/RaceWeatherClient.swift`), and the release reader
+(`Strand/System/UpdateChecker.swift` and `Strand/System/UpdateAvailability.swift`). The Roadmap page's
+reads and writes are the exception to that list: they sit in `StrandCore` (`ProjectFeed.swift`,
+`ProjectService.swift`, `ProjectReport.swift`, `RawDonation.swift`), because Android runs the same code
+rather than reimplementing it. The Hevy lane
+follows the same split as Oura: its HTTP lives in the app target, and `StrandImport` gained only a pure,
+network-free parser for Hevy's payload shapes.
+Two packages that the list above leaves out do hold network code, both shared with the Android app:
+`StrandCore` has the ExerciseDB request client (`ExerciseDBProviderClient`), the Roadmap page's file
+reader (`ProjectPageStore`) and writer (`ProjectService`), the Open Food Facts client (`FoodOnline.swift`)
+and `streamedBytes(for:)`, the
+data-task stand-in the Coach providers stream through on Android; `NoopCoreJNI` has Android's read-only
+Hevy client (`CoreHevyClient`) and compiles the `Strand/AI/` Coach sources for Android.
 The package manifests reference dependency *download* URLs that Swift Package Manager
 resolves at build time, never at runtime:
 
 ```
 Packages/WhoopStore/Package.swift   → https://github.com/groue/GRDB.swift.git
 Packages/StrandImport/Package.swift → https://github.com/weichsel/ZIPFoundation.git
-Packages/NoopLocalAccess/Package.swift → https://github.com/groue/GRDB.swift.git
 ```
 
 GRDB.swift is the SQLite layer; ZIPFoundation is the archive reader used by the
 importers. Neither opens a socket.
 
-<a id="11a-the-ai-coach-optional-off-by-default-bring-your-own-key"></a>
+### 1.1a The AI Coach (optional, off by default, bring your own key)
 
-### 1.1a The AI Coach (optional, provider setup required)
+The AI Coach lets you ask questions about your data in plain language. It is a user-enabled network
+feature and operates only on your terms:
 
-The AI Coach sends requests directly to the provider you choose:
+- **Off until you enable it.** You enter your own API key for the provider you choose
+  (Anthropic, OpenAI, Google Gemini, OpenRouter, or a local / self-hosted OpenAI-compatible LLM
+  such as Ollama or LM Studio; Android offers the same list without OpenRouter). No key, no network
+  calls, ever.
+- **What is sent.** When you ask a question, NOOP builds a compact **text** summary of
+  your recent metrics (Charge, Effort, Rest, HRV, resting HR over ~14 days, plus
+  30-day averages and recent workouts) and sends it, with your question, directly to
+  your chosen endpoint (e.g. `api.anthropic.com`, `api.openai.com`,
+  `generativelanguage.googleapis.com` or `openrouter.ai` for the hosted providers). If you point the Coach at a local / self-hosted LLM, that endpoint is on
+  your own machine and the request never leaves it.
+- **What is NOT sent.** No raw biometric streams, no Bluetooth data, no account or
+  device identifiers — only the summary text and your question.
+- **What the Coach may read is yours to narrow.** The master switch **Let the coach use my data** sits
+  above ten data-access purposes (core biometrics, long-term history, workouts, planning, stress, logging,
+  sensitive logs, memory, patterns and food). A tool whose purpose is off is not offered to the model at
+  all. The food purpose is granted with the Coach by default; the others are off until chosen
+  (`Strand/AI/ToolConsent.swift`).
+- **Local semantic memory on iPhone only.** The bundled Nomic embedding model can search only
+  text categories you have allowed (for example remembered facts, your own chat turns
+  and approved journal notes). It runs on-device, does not make an API call (the model ships in the iPhone app only; the Mac and Android
+  use keyword retrieval), and never
+  embeds raw sensors, numerical health histories, lab-value tables or provider replies.
+  Its separate `coach-semantic.sqlite` file is derived, excluded from `.noopbak`, and
+  can be deleted or rebuilt from Settings. Revoking a category deletes that category's
+  vectors immediately and unloads the model. Recommendation feedback and habit hypotheses
+  require the Patterns grant; sensitive journal text requires the separate sensitive-logs grant.
+- **Your key, your relationship.** The request goes from your device straight to the
+  provider you picked, under your own account. NOOP runs no server in between and keeps
+  no copy.
 
-- **Unconfigured until you set it up.** Hosted providers (Anthropic, OpenAI and Google Gemini)
-  require your API key. A Custom OpenAI-compatible server requires an explicit Connect action;
-  its key is optional. A server on the same machine receives requests locally; a LAN or remote
-  server receives them over that network. "Self-hosted" does not necessarily mean on-device.
-- **What triggers a request.** Sending a question, refreshing the provider's model list, or
-  connecting a Custom server (which fetches its models). With data consent, opening an empty
-  Coach conversation can generate a brief. A separately enabled morning brief can also request
-  one without a chat question. Saving a hosted-provider key alone does not fetch models.
-- **What is sent.** Chat requests include your question and conversation context. With the
-  separate, default-off data consent, they also include compact summaries of recent metrics
-  and workouts. Additional on-device-signal summaries require another opt-in. On Apple,
-  Gemini can also receive a rendered chart when its default-off multimodal option is enabled
-  and you attach one. Model-list requests send authentication where required, without health
-  summaries. Scheduled briefs require provider configuration and data consent.
-- **What is not automatically attached.** Raw biometric streams, BLE frames and local device
-  identifiers. Text you type and charts you attach can contain personal information.
-- **Your provider, your relationship.** NOOP operates no intermediary. Provider retention and
-  processing policies apply to what you send. The conversation is also stored locally in NOOP.
-
-Code: `Strand/AI/AICoach.swift`, `Strand/AI/AIProvider.swift`, `Strand/AI/Providers/`,
-`Strand/System/CoachBriefScheduler.swift`; Android `com.noop.ai` and `com.noop.ui.CoachViewModel`.
+If you never enable the AI Coach, never build the Oura import, never connect Hevy, never choose an online
+food source or pack, never request the exercise media pack or an ExerciseDB source, switch **Check
+automatically** off and switch **Send things from this device** off, NOOP makes no network request except
+the Roadmap page's two public reads while that page is open, the manual update button and, on Android, a
+push you configured. In a default build, the Oura cloud code is not in the binary.
 
 ### 1.1b The Oura history import (compiled out by default, bring your own OAuth app)
 
@@ -155,66 +197,150 @@ API — a one-time, foreground backfill you trigger yourself, not an ongoing bac
 
 If you never build the lane in, your binary cannot call `ouraring.com` — the code is not there.
 
-### 1.1c The update check
+### 1.1c Check for updates (metadata only, on by default)
 
-NOOP is sideloaded on every platform — there is no App Store or Play Store to update it — so an install
-that is never told about a release simply runs an old build indefinitely. Two paths address that, and
-both read the **same** public endpoint: `https://api.github.com/repos/ryanbr/noop/releases/latest`.
+`Strand/System/UpdateChecker.swift` performs an unauthenticated HTTPS GET to
+`https://api.github.com/repos/DX23876/noop_forge/releases/latest` (Android: `com.noop.update.UpdateCheck`, the
+releases list on the same repository). The same reader backs the manual **Check for updates** button and
+the **Check automatically** switch under Settings › About, which is **on by default** (`UpdateAvailability.defaultEnabled`)
+and runs at most once a day after onboarding and the terms screen. It sends no health data, database
+content, device identifier, NOOP account identifier (none exists), or telemetry; GitHub sees an ordinary
+request from your network. It reads the public tag, notes, and release URL needed to tell you whether a
+newer release exists, and never downloads or installs an update. Switching the automatic check off removes
+the background request; the manual button stays available.
 
-- **"Check for updates"** in Settings → About. Runs only when tapped. It has always existed;
-  it was previously undocumented here, which is why this section is new rather than merely amended.
-- **"Check automatically"**, beside it. At most once a day, after onboarding and the
-  Terms gate, NOOP reads that endpoint and — if a newer release exists — puts a row in the Updates
-  inbox. **On by default**, and switchable off, at which point it makes no request at all.
+### 1.1d The Hevy strength sync (optional, off by default, bring your own key)
 
-What is sent: an unauthenticated `GET` of a public URL, with normal HTTP headers but no app-added
-user/account identifier or biometric data. What comes back is a version number and the
-release notes. **It never installs anything** — on iOS no API permits that for a sideloaded app (see
-[docs/IOS.md](IOS.md)); the row tells you a release exists and where to get it.
+`Strand/Hevy/` reads the user's own Hevy account over `https://api.hevyapp.com/v1` with an API key they
+paste themselves. It is **off until connected** — no key, no requests — and the key lives in the
+Keychain under `com.noop.hevy`, `ThisDeviceOnly`, so it neither syncs to another device nor rides along
+in a `.noopbak`.
 
-The request is a plain HTTPS call, so your IP address is visible to GitHub exactly as it would be if
-you opened the releases page in a browser. If that is not a trade you want, turn the toggle off; the
-manual button then remains the only way NOOP touches the network for this.
+**The sync direction is inbound.** NOOP reads workouts, the exercise catalogue and saved routines; the
+sync sends no health data, database content, device identifier or telemetry. The requests carry the key
+and nothing else. An optional automatic import (every 6 h, 12 h or daily) runs the same reads.
 
-Code: `Strand/System/UpdateChecker.swift` + `Strand/System/UpdateAvailability.swift` (Swift),
-`com.noop.update.UpdateCheck` + `com.noop.update.UpdateAvailability` (Android).
+**The exceptions, and how they are gated.** The coach can DRAFT a training routine or a completed workout
+(or a correction), and sending such a draft is the only outbound write to Hevy. It is not automatic and
+cannot be made automatic: the coach's tool (`propose_hevy_routine`, `propose_hevy_workout`) creates a
+proposal, a review screen shows every exercise and set — including which exercises an update would
+REMOVE, since Hevy's `PUT` replaces the whole routine — and only the send button on that screen calls
+`HevyRoutineWriter` or `HevyWorkoutWriter`, the two types in the program that perform a `POST` or `PUT`
+(on Android the same types run in the shared core, `CoreCoachDrafts`). There is no code path from a model
+reply to a write. The data sent is the draft the wearer reviewed.
 
-### 1.1d Self-hosted push (Experimental, Android, off by default)
+Steady-state cost is one request: after the first backfill the sync reads
+`GET /v1/workouts/events?since=`, which usually returns nothing.
 
-Self-hosted push keeps a fresh one-way copy of selected rows on a machine the user controls. It is
-not a NOOP cloud, account, restore path, or two-way sync:
+Hevy's public API requires a Hevy Pro account. Disconnecting removes the key and keeps the synced
+history; a separate, confirmed action removes both.
 
-- **Off until configured.** No endpoint means the worker does not send. The user supplies both the
-  HTTP(S) URL and bearer token; NOOP operates no intermediary or receiver.
-- **After offload, at launch, or explicitly now — always outside BLE sync.** Automatic work is queued
-  after a complete strap offload and at app launch to catch up; the user may also press **Export now**.
-  An unavailable or slow endpoint cannot delay BLE collection, local persistence, analytics, or UI.
-- **What is sent.** The finite, versioned stream registry in
-  [`PUSH_PROTOCOL.md`](PUSH_PROTOCOL.md) includes biometric rows and rolling snapshots of selected
-  recomputed/editable tables, scoped by a locally generated installation ID and local device ID.
-- **What comes back.** The receiver may advertise only a subset of NOOP's fixed v1 stream names, and
-  acknowledges submitted batches. NOOP never fetches health rows, remote changes, commands, URLs,
-  schemas, settings, or conflict decisions. The local database remains authoritative.
-- **Connection test.** The explicit **Test connection** action performs only the authenticated
-  capability `GET`; it does not open the health database or submit a batch, and uses the same
-  network policy as export work: Wi-Fi only by default, with an explicit option to allow mobile
-  and other connected networks.
-- **Useful diagnostics without leaking secrets.** The screen distinguishes DNS lookup, TLS
-  certificate/handshake, timeout, connection-refused, unreachable/reset connection, HTTP status,
-  capability/acknowledgement, local encoding, and local database failures. It stores and displays
-  only that stable category and (where applicable) the numeric HTTP status. Bearer tokens, response
-  bodies, health rows, endpoint-derived exception text, and stack traces are never placed in push
-  status. Retryable failures also say that backoff is scheduled; permanent failures identify the
-  configuration or receiver area to check.
-- **Credential transport.** The bearer token authenticates every capability `GET` and batch `POST`. Public cleartext endpoints
-  are rejected; HTTP is limited to numeric loopback/private/link-local/ULA addresses. Cleartext
-  hostnames are rejected, so DNS cannot move an allowed local URL to a public address. Even on an
-  allowed IP, HTTP exposes the token and batch contents locally, so HTTPS remains preferable.
+### 1.1e Exercise media pack and personal ExerciseDB source (on request only)
 
-The repository ships the Android client and protocol document, not a server. The feature remains
-Experimental and default-off under the boundary in [`SCOPE.md`](SCOPE.md).
+- **Exercise media pack.** No images or animations ship with NOOP. Only after you start the download
+  (Settings › Training › Manage offline exercise media), and after NOOP has shown the source, rights
+  holder and approximate size, the app fetches one pinned public archive
+  (`ExerciseMediaPack.Provider.upstream` in `StrandCore`, a fixed commit of
+  `github.com/hasaneyldrm/exercises-dataset`) with a background `URLSession` download
+  (`Strand/Data/ExerciseMediaDownloader.swift`; on Android the system `DownloadManager`). The request
+  carries nothing about you. The shared core checks paths, sizes and checksums before it installs the
+  pack in private storage that is excluded from backups; it can be deleted at any time. Details:
+  [`fork/EXERCISE_CONTENT_AND_MEDIA.md`](fork/EXERCISE_CONTENT_AND_MEDIA.md).
+- **Personal ExerciseDB source.** In the exercise library you can name an HTTPS endpoint (default
+  `https://oss.exercisedb.dev/api/v1/exercises`), an optional key header and a key. **Load exercises**
+  sends one GET (`ExerciseDBProviderClient` in `StrandCore`, shared by both platforms) carrying only that
+  key; redirects are rejected, the response is size-bounded, and no workout or health data is sent.
+  Only the definitions you select are saved. The key stays in the Keychain on Apple
+  (`ExerciseDBCredentials`, this device only) and in encrypted storage on Android.
 
-### 1.2 The macOS sandbox (and what it means for the AI Coach and the Oura import)
+### 1.1f The Roadmap page (public files, read when you open it)
+
+Settings › **Roadmap** shows what is being built and which problems are already reported. It reads two
+static files from this repository over HTTPS:
+
+- `https://raw.githubusercontent.com/DX23876/noop_forge/main/docs/roadmap.json`, written by hand;
+- `https://raw.githubusercontent.com/DX23876/noop_forge/main/docs/app-feed.json`, generated from the public
+  issues by `Tools/build_app_feed.py`.
+
+Both reads happen **only while the page is open** — no background poll, no check on launch, nothing on
+returning to the screen. The requests are unauthenticated GETs that carry no health data, no database
+content, no device identifier, no account (none exists) and no telemetry. There is no NOOP server in
+the path: the files sit next to the source code, like the sideload manifest and the release metadata the
+update check reads. The last copy is cached on the device so the page still renders offline, and a
+failed read shows that copy with the date it was fetched rather than an error screen.
+
+The generated file carries issue NUMBERS and TITLES only, never a body, a handle or an avatar: a bug
+report may contain logs, device details and sometimes an address, while a title is the part written to
+be read by other people. The parsing, clamping and sanitising live once in
+`Packages/StrandCore/Sources/StrandCore/ProjectFeed.swift` for both platforms, and the app re-clamps what it reads rather
+than trusting a file written by a later version of the generator.
+
+### 1.1g Roadmap writes and the raw-motion donation (one master switch)
+
+The Roadmap page can also send things out: a thumb on a roadmap item, a wish (up to 500 characters), a
+problem report and, from the **Help teach the app** page, a raw-motion donation. All of it goes to one
+service whose address is read from `docs/app-feed.json` (`ProjectService`, `ProjectReport`,
+`RawDonation` in `StrandCore`; the same code on both platforms):
+
+- **Nothing without an address.** A feed with no service address hides voting, wishes and reporting and
+  makes every write impossible, in every installed copy, without an update. That is the kill switch.
+- **One master switch: Send things from this device.** It is **on by default** (`ProjectSharing`, read in
+  exactly one place, `ProjectService.endpoint`) and stops every write above, the donation included. Nothing
+  is sent until you act: a vote, a wish, a report or a donation each needs its own press.
+- **What a write carries.** The text you wrote; a random 128-bit device key (no name, no account, no device
+  detail) sent only so a second vote can be refused; the app language. A problem report can add a
+  redacted log bundle (up to 4 MB) that you review first, and a picture, or be sent with no thread code so
+  there is no way back and nothing stored. Reports and votes can be withdrawn.
+- **Answers to your reports.** If you reported a problem, NOOP looks for movement on your own reports when
+  the app comes forward, at most every six hours (`ProjectReportWatcher`); switch it off under Alerts
+  (**Answers to my reports**, default on). No push service and no other polling.
+- **Raw-motion donation.** Nothing is ticked by default. When you tick a sport, short windows of raw wrist
+  motion are recorded during that workout; a finished recording waits until you review it and press send.
+  The package carries sport, strap family, firmware, app version, sample rate, offsets from the start and a
+  withdrawal code, never a device id, location, heart data or a clock finer than a date.
+
+Reading the Roadmap (§1.1f) is not gated by this switch because it sends nothing about the reader.
+
+### 1.1h Food data (Open Food Facts and food packs, optional)
+
+In the food setup you choose a product data source: **none** (the default), **online lookups** on
+`world.openfoodfacts.org` (and on `search.openfoodfacts.org` when that search fails or finds nothing; with a country filter, and only for barcodes that are not already known
+locally), or **country packs** downloaded from the fork's public `food-packs` GitHub release and checked
+against a SHA-256 before use (`StrandCore/Food/FoodOnline.swift`, `StrandiOS/Forge/Food/`; Android in
+`ForgeFood.kt`). The requests carry a barcode or a pack name and nothing about the wearer; the food log
+itself stays in the local database. Food data is not available on the Mac.
+
+### 1.1i Self-hosted push and agent inbox on iPhone (Experimental, off by default)
+
+The iPhone speaks the same push as Android, from the same shared package (`Packages/StrandPush`): settings in
+Data & Backup › Self-hosted push, an endpoint you type, a bearer token kept in the Keychain
+(`ThisDeviceOnly`, never in UserDefaults or a backup). Plain HTTP is allowed only to private, link-local and
+tailnet addresses ([AGENT_BRIDGE.md](AGENT_BRIDGE.md)). It sends when the app opens, after a strap sync and
+when iOS grants a background refresh; iOS decides whether and when that happens. Bodies are not compressed.
+Push progress (hashed device scopes, cursors, day hashes, never the URL or token) is kept in the app's
+UserDefaults on iPhone and in the core's settings file on Android.
+
+The agent inbox (own switch, off by default, only while push is set up) asks `<endpoint>/inbox` for food
+blocks, hands each to the food block preview, where nothing is logged until the wearer confirms, and then
+acknowledges it. Every other kind of item is discarded and logged by id and reason, never by content. This
+reads data back from the endpoint, which the push otherwise never does; the owner accepted it on 2026-12-16 as
+that one narrow exception. The push also sends the day's nutrition score (`foodScore`), worked out on the
+phone from the food log.
+
+### 1.1j Weather for races and outdoor training (Open-Meteo, optional, off by default)
+
+The race page and today's outdoor session can count the weather in. The first time, the race page asks; until you say
+yes, no request is made, and **Settings › Your data › Weather** switches it off again. Then the phone reads
+`https://api.open-meteo.com` (the forecast) and `https://archive-api.open-meteo.com` (the same days of earlier years),
+about once a day, and a few times a day in the last week before a race. The address holds a place rounded to one
+decimal degree (about 10 km), dates and the names of the weather values, nothing else: no account, no key, no cookie, no
+identifier, and a fixed `User-Agent` without the phone's model. As with any website, Open-Meteo sees the IP address
+the request comes from. The rounded place comes from the race's GPX file, or from a recorded route when you choose
+"Near where I train". The answer is kept in the local database. The addresses are built and the consent is checked in
+the shared core (`OpenMeteo`, `RaceWeatherKeeper`); only the request itself is each phone's
+(`StrandiOS/Forge/Race/RaceWeatherClient.swift`, `com.noop.core.CoreRace`). Not on the Mac.
+
+### 1.2 The macOS sandbox (and what it means for the controlled network paths)
 
 On macOS the App Sandbox is the backstop. The app ships with a minimal entitlement set
 (`Strand/Resources/Strand.entitlements`):
@@ -238,11 +364,14 @@ That is the entire entitlement file. Four keys:
   explicitly picks (and write the database in its own container).
 - **`network.client`** — outbound socket access. Added for the AI Coach on a
   signed/sandboxed build, where the sandbox otherwise refuses any socket the app tries
-  to open (#128); the Oura history import (§1.1b) now relies on the same entitlement. The
+  to open (#128); the Oura history import (§1.1b), the update check (§1.1c) and the Roadmap page (§1.1f, §1.1g) rely on the same
+  entitlement. The
   ad-hoc distributed build applies **no** entitlements at all (unsigned build + ad-hoc
-  re-sign), so this key only matters for a signed/sandboxed build. The update check (§1.1c)
-  also uses outbound network access. The entitlement permits connections; feature code
-  determines when they happen and what they carry.
+  re-sign), so this key only matters for a signed/sandboxed build. The entitlement only
+  permits the socket the sandbox would otherwise refuse — it does not initiate traffic. Requests
+  happen only when you use the Coach, connect Oura or Hevy, request the exercise media pack or an
+ExerciseDB source, check for updates (the automatic check is on by default), open the Roadmap page or send
+something from it.
 
 Notably **absent**:
 
@@ -251,11 +380,10 @@ Notably **absent**:
   the app cannot wander the disk; it sees only what the user hands it through the
   open panel, plus its own sandbox container.
 
-The sandbox restricts filesystem and device access, but `network.client` is **not a
-destination allow-list** or proof that only the documented features can connect. As
-[Apple documents](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.network.client),
-it permits outgoing connections. The network boundaries in §1.1 rely on the source's feature
-gates and request construction, not on an OS restriction to particular servers.
+This is the structural guarantee behind "offline-first" on macOS: the sandbox
+permits the deliberate outbound paths above and no inbound listener — no
+undeclared entitlement could smuggle out a connection the user didn't ask for. The
+property is enforced by the OS, not merely by convention.
 
 > **Note on Hardened Runtime.** `project.yml` currently sets
 > `ENABLE_HARDENED_RUNTIME: NO` for local development builds. Distributable /
@@ -267,20 +395,65 @@ gates and request construction, not on an OS restriction to particular servers.
 On iOS NOOP can hand your metrics to **Apple Health**. This is the one path where data leaves
 NOOP's own store — but it never leaves your **device**, and never touches the network.
 
-- **You initiate it; NOOP writes only what you enable.** Nothing is exported automatically. You
-  choose which metrics to push, and NOOP writes only those, only when you trigger the export. There
-  is no background sync.
+- **You switch it on; NOOP writes only what you permit.** Apple Health stays off until you enable it on the
+  Apple Health page and grant access per data type in the system sheet. Once it is on, NOOP writes new
+  records after a strap offload and through a best-effort hourly background task (`HealthWritebackBackgroundScheduler`),
+  and rewrites only what changed. Waist is a separate opt-in. Without the permission nothing is written, and
+  the background task is then a no-op.
 - **On-device, not a network upload.** The export is a local hand-off to Apple Health on the same
   phone. No NOOP server, no cloud, no telemetry is involved — consistent with §1.
-- **HealthKit-free option.** The **"Export for Shortcuts"** path produces data for the Apple
-  Shortcuts app rather than writing through HealthKit directly, so you can route it with a Shortcut
-  you control. Where it does write to Apple Health, it does so through Apple's permission-gated APIs:
+- **HealthKit-free option.** The **"Export for Shortcuts"** path rewrites a plain-text file in NOOP's
+  On My iPhone folder each time you leave the app, for the Apple Shortcuts app to pick up, rather than
+  writing through HealthKit directly, so you can route it with a Shortcut you control. Where it does write to Apple Health, it does so through Apple's permission-gated APIs:
   you grant access per data type, and you can revoke it in iOS Settings at any time.
 - **Once it's in Apple Health, it's yours and Apple's, not NOOP's.** NOOP cannot read back, manage,
   or delete what you exported; that store, its backups (e.g. iCloud Health if *you* enabled it), and
   its sharing settings are governed by Apple and by your choices. **You are responsible for the data
   you push into Apple Health and for anything you or your Shortcuts then do with it.** See
   `DISCLAIMER.md` §5.3 and `TERMS.md` §5.
+
+**Android: Health Connect.** The Android app reads from and writes to Health Connect, Android's on-device
+health store, behind per-type permissions you grant in the system dialog (the manifest lists them, among them
+read access to older history for the one-time import and nutrition write-back from the Food page). Writing to Health Connect is a separate option, off by default,
+and records are written once and only re-sent when they change. Like Apple
+Health this is a hand-off on the same phone, not a network path, and NOOP cannot manage what other apps do
+with the data once it is there.
+
+### 1.4 Optional local access CLI — read-only, local process
+
+`Packages/NoopLocalAccess` builds a separate macOS command-line tool; it is not an app background
+service. When you explicitly launch and configure it, the tool opens the selected NOOP SQLite file
+in read-only mode and exposes bounded health summaries to the invoking MCP client over local
+standard input/output. It does not write to the database, open a network connection, or listen on a
+port.
+
+The returned summaries are personal health information. Once a local client receives them, that
+client's storage, model, network, and retention behavior are outside NOOP's control. Only configure
+the CLI with a client you trust.
+
+### 1.5 The Android app (testing)
+
+NOOP Forge for Android holds the `INTERNET` permission for the paths below and opens no other connection. The
+Forge screens and the shared Swift core they read (`Packages/NoopCoreJNI`, `Packages/StrandCore`) talk to the
+strap over Bluetooth and to the store on the phone; the core's network code is the Coach, Hevy, ExerciseDB, Roadmap and food requests listed here.
+
+| Path | When | What leaves the phone |
+|---|---|---|
+| Check for updates (`com.noop.update.UpdateCheck`) | Settings button, and at most once a day after onboarding while **Check automatically** is on (the default; switching it off stops the request) | An unauthenticated HTTPS GET to `https://api.github.com/repos/DX23876/noop_forge/releases?per_page=30`; nothing about the wearer. It reads public release metadata and never downloads or installs anything |
+| AI Coach (`com.noop.core.CoreCoach`, the shared core's coach compiled from `Strand/AI/`; ryanbr's Kotlin `com.noop.ai.AiCoach` remains as a fallback for the classic screens and the daily brief) | Only after the wearer saved their own API key and asked a question | A compact text summary of their metrics plus the question, to the provider they picked (Anthropic, OpenAI, Google Gemini, or an OpenAI-compatible endpoint they enter; no OpenRouter on Android); no raw samples, no identifiers. Kotlin keeps the key in encrypted storage and hands it to the core, which holds it in memory only |
+| Hevy (`com.noop.core.CoreHevyImport`, `CoreHevyClient`, `CoreCoachDrafts` in the core) | Only after the wearer saved their own Hevy API key; optional automatic import | HTTPS GETs to `https://api.hevyapp.com/v1` carrying the key; no health data. A coach routine or workout draft is written to Hevy only after the wearer presses send on its review screen |
+| Roadmap and project writes (§1.1f, §1.1g) | Reads while the page is open; writes only after a press, and only while **Send things from this device** is on (the default) | Public files in; the vote, wish, report or raw-motion donation the wearer sent out |
+| Food data (§1.1h) | Only if the wearer chose online lookups or a country pack | An Open Food Facts barcode request or a pack download; nothing about the wearer |
+| Weather (`com.noop.core.CoreRace`, §1.1j) | Only after the wearer said yes on the race page or in Settings | HTTPS GETs to Open-Meteo with a place rounded to about 10 km and dates; nothing about the wearer |
+| Exercise media pack (`com.noop.core.CoreExerciseMedia`) | Only when the wearer starts the download | The system `DownloadManager` fetches the pinned public archive (§1.1e) over HTTPS; nothing about the wearer |
+| ExerciseDB source (`com.noop.core.CoreExerciseProvider`) | Only when the wearer loads exercises from an endpoint they entered | One HTTPS GET with their optional key (§1.1e); no workout or health data |
+| Self-hosted push (`com.noop.push` around the shared `StrandPush`, Experimental) | Off by default; only to an endpoint the wearer owns and configures (#1314), on Wi-Fi only unless the wearer allows other networks | One-way export of the record kinds the receiver accepts (heart-rate and R-R samples, events, battery, SpO₂, skin temperature, respiration, gravity, daily metrics, sleep sessions, workouts, journal and, with protocol 1.1, the food diary) with a bearer token held in encrypted storage. With the separate inbox switch on, food blocks are fetched back from the same endpoint into the preview only (§1.1i); nothing else is read back and no receiver ships in this repository |
+
+Data at rest stays in the app's private storage: the shared core's store (`files/core/noop-core.sqlite`) and the
+strap log (`files/strap-log`). Since the core-only change (`docs/fork/android/CORE-ONLY-PLAN.md`) the app keeps
+no Room database of its own; an older install's Room file is handed to the core once, then kept under a new name
+until the wearer deletes it in Settings or, at the latest, 30 days later. A `.noopbak` export goes only where the
+wearer saves it through the system picker. No analytics, crash reporting or telemetry is built in.
 
 ---
 
@@ -297,12 +470,10 @@ iOS, which share the `WhoopStore` package) open it at (`Strand/Collect/StorePath
 
 Because the app is sandboxed, `<Application Support>` resolves **inside the app's
 sandbox container**, not the user's global `~/Library/Application Support`. Other
-apps cannot read it through normal filesystem access. (On Android the equivalent store
-is a Room/SQLite database in the app's private storage; the rest of this section
-describes the GRDB/SQLite store shared by the macOS and iOS apps.)
+apps cannot read it through normal filesystem access.
 
 The schema is defined by a versioned `DatabaseMigrator` in
-`Packages/WhoopStore/Sources/WhoopStore/Database.swift` (currently schema version 9).
+`Packages/WhoopStore/Sources/WhoopStore/Database.swift` (currently through migration v40).
 It holds exactly the kinds of data you would expect from the features:
 
 - **Decoded biometric streams** (durable): `hrSample`, `rrInterval`, `spo2Sample`,
@@ -327,12 +498,10 @@ database — they live in the same container.
 The SQLite file is **not encrypted at rest by NOOP itself.** Confidentiality of the
 data on disk relies on the platform:
 
-- **FileVault** (full-disk encryption, on by default on modern Macs) protects the
-  database whenever the disk is at rest / the machine is powered off. On iOS and
-  Android the equivalent is the platform's on-by-default device encryption / data
-  protection, which guards the file while the device is locked.
-- The **sandbox container** (app container on macOS/iOS, private app storage on
-  Android) keeps other user-space apps from reading the file directly.
+- **FileVault** protects the macOS database whenever the disk is at rest. On iOS, Apple's Data
+  Protection and device encryption guard app-container files while the device is locked.
+- The **app sandbox container** on macOS/iOS keeps other user-space apps from reading the file
+  directly through normal filesystem access.
 
 What this does **not** protect against: an attacker with your unlocked, logged-in
 session, or a backup/Time Machine copy of the container made while FileVault is
@@ -362,57 +531,17 @@ aid.)
 
 ### 2.4 Diagnostics: the strap connection log
 
-When a strap won't connect or behaves oddly, the single most useful thing a user can
-send is the connection log. NOOP keeps one so it can be shared **without** needing
-`adb` or a developer setup (this is what made issues #17/#18 reportable), and the same
-log doubles as the primary tool for **debugging and protocol development** (see
-`ANDROID.md` → "Debugging the strap connection").
-
-**What it is.** The BLE client (`android/.../ble/WhoopBleClient.kt`,
-`Strand/BLE/BLEManager.swift` on the Swift side — macOS and iOS) keeps an **in-memory
-ring buffer** — the last
-2000 log lines on Android — of the connection's control flow: scan results (strap
-advertised name + RSSI), the bond/handshake state machine, command names with their
-outbound payload **hex**, and offload progress (trim cursors, chunk acks). It is held
-in RAM only; the "Share strap log" button writes it to a private app-cache file at
-share time and hands that file to the OS share sheet. Nothing is uploaded by NOOP.
+When a strap will not connect or behaves oddly, NOOP's Apple BLE client
+(`Strand/BLE/BLEManager.swift` and `LiveState`) keeps a bounded in-memory connection log. The log
+records control flow such as scans, connection/handshake state, command names and offload progress.
+Sharing is explicit: the app materializes a temporary file only when you choose the share action and
+hands it to the system share sheet. NOOP does not upload it.
 
 **What it does *not* contain.** No account credentials (there is no account), no
 decoded biometric *values* (heart-rate numbers, R-R intervals, SpO₂, skin-temp are not
 written to the log — only control-plane command names and frame-routing), and no
-hello-token or serial hex (the handshake lines log *that* a step happened, not its
-secret payload). The one mild identifier is the strap's advertised name (e.g.
-`WHOOP 5AG…`), which the user chooses to include when they tap Share.
-
-**logcat is opt-in (debug mode), off by default.** By default the log is mirrored
-**only** to the in-app buffer — it is *not* written to Android's system log
-(`Log.d`/logcat). A user has no reason to emit the connection log to the device-wide
-log, so they don't. Developers who want to watch a session live over
-`adb logcat -s WhoopBleClient` turn on **Settings → Strap → "Debug logging"**
-(persisted as `NoopPrefs.KEY_DEBUG_LOGGING`, default `false`); the flag drives
-`WhoopBleClient.debugLogcat`, which gates the single `Log.d` call. The in-app buffer
-and the "Share strap log" export work the same whether or not debug logging is on, so
-the diagnostic path is always available without ever defaulting users into logcat.
-
-### 2.5 Wrist alerts: the Android notification listener
-
-Android wrist alerts (buzz the strap when chosen apps notify you) need a
-`NotificationListenerService` — that's the only way to register in the OS's
-**Notification Access** list and be told a notification was posted. Notification
-access is a powerful permission, so for a privacy-first app it's worth being precise
-about what NOOP does and does not do with it:
-
-- **Off by default, double opt-in.** The service does nothing until you both grant
-  Notification Access in system settings *and* turn on **Wrist alerts** in NOOP, then
-  enable specific apps (each app is off by default).
-- **It reads only the posting package name — never content.** On a posted
-  notification NOOP looks at *which app* posted (and skips ongoing / foreground-service /
-  group-summary noise), checks your settings (master toggle, that app's opt-in, quiet
-  hours, only-when-worn), and if all pass, sends a haptic-pattern command to the strap.
-  The notification's title, text, sender, and extras are never read, stored, logged, or
-  transmitted.
-- **Nothing leaves the device.** There is no server; the only output is a Bluetooth
-  buzz to your own strap. (`android/.../notif/NoopNotificationListener.kt`.)
+hello-token or serial hex (the handshake lines log *that* a step happened, not its secret payload).
+The mild identifier is the strap's advertised name, which you choose to include when sharing.
 
 ---
 
@@ -469,7 +598,7 @@ let parsed = parseFrame(frame)
 guard parsed.ok else { return }
 ```
 
-The same gate guards clock correlation (`Strand/Collect/ClockCorrelation.swift`),
+The same gate guards clock correlation (`Packages/StrandCore/Sources/StrandCore/ClockCorrelation.swift`),
 historical-metadata classification, live and historical stream extraction, and the
 data-range reply — so a corrupt frame can neither update the displayed metrics, nor
 poison the device-clock model, nor advance the strap's trim cursor. `parsed.rejectReason`
@@ -604,9 +733,11 @@ dedicated source id `nutrition-csv`, alongside your other metrics and entirely o
   OAuth — NOOP never sees your Oura password, only the resulting tokens, kept in the
   Keychain.
 - **No telemetry / analytics / crash reporting.** No third-party SDKs of that kind.
-- **No NOOP cloud, account sync, or operated remote backup.** The Oura history import (§1.1b) is
-  **inbound only**. Android self-hosted push (§1.1d) is the sole standing outbound export: off by
-  default, one-way, and directed only to the endpoint the user configured and owns.
+- **No cloud, no sync, no remote backup of NOOP's own data.** Your NOOP data never
+  leaves the machine via NOOP, except what you press send on (a report, a wish, a donation, a Hevy
+  draft) and the self-hosted push you configure yourself (Android and iPhone). The Oura history import (§1.1b) is the one path that
+  reaches a cloud service, and it is **inbound only** — it pulls your own Oura data in;
+  it does not sync or back up any NOOP data out.
 - **No advertising identifiers, no tracking.**
 - **No WHOOP account or API credentials.** NOOP talks only to the strap over local
   BLE; it does not authenticate against, or pull from, any WHOOP server. (Oura is the
@@ -618,7 +749,8 @@ dedicated source id `nutrition-csv`, alongside your other metrics and entirely o
 
 | Surface | Risk | Mitigation | Where |
 |---------|------|------------|-------|
-| Process | Data exfiltration / network egress | Feature defaults, triggers, destinations and payloads are documented once in the [§1.1 inventory](#11-network-paths-canonical-inventory), including update checks and platform-service boundaries. No NOOP server, account or telemetry. Internet permission is not a destination allow-list. | App HTTP clients and source paths in §1.1 |
+| Process | Data exfiltration / network egress | Network paths are isolated and user-controlled: Coach text to the configured provider (§1.1a), source-built inbound Oura import (§1.1b), a metadata-only GitHub release check (§1.1c, default on, switchable off), a master switch over roadmap writes and the raw-motion donation (§1.1g), optional food lookups (§1.1h), optional weather with a rounded place (§1.1j), and the inbound Hevy strength sync (§1.1d), whose only outbound writes are routine and workout drafts the user reviewed and sent by hand. Raw streams are never payloads. | `Strand/AI/`, `Strand/Oura/`, `Strand/Hevy/`, `Strand/System/UpdateChecker.swift` |
+| Local access | Unintended disclosure to a local client | Separate user-launched CLI; SQLite opened read-only; bounded tools over standard input/output; no network listener. The user controls the downstream client (§1.4). | `Packages/NoopLocalAccess/` |
 | Oura history import | OAuth token / scope leakage, cross-account data mixing | Compiled out by default (`OURA_CLOUD_IMPORT`, §1.1b); tokens Keychain-only (`kSecAttrAccessibleAfterFirstUnlock`, never UserDefaults/plist); fixed OAuth scopes set at build time; raw + normalized rows partitioned under `deviceId = "oura-api"`; Oura's own scores kept reference-only (`ref_*`/`oura_*` metricSeries keys, never NOOP's Charge/Effort/Rest); `.cloudImport` is structurally priority-2 so it never seizes a WHOOP day; Forget Oura access purges tokens + every `oura-api` row incl. the raw archive | `Strand/Oura/OuraTokenStore.swift`, `Strand/Oura/OuraConnectModel.swift`, `Packages/WhoopStore/Sources/WhoopStore/OuraRawStore.swift` |
 | Filesystem | Broad disk access | Only `files.user-selected.read-write`; data stays in the sandbox container | `Strand.entitlements`, `Strand/Collect/StorePaths.swift` |
 | BLE frames | Malformed / adversarial packets | CRC8 + CRC32 (+ CRC16 for v5) gating; reject on failure | `WhoopProtocol/Framing.swift`, `Strand/BLE/FrameRouter.swift` |
@@ -630,7 +762,7 @@ dedicated source id `nutrition-csv`, alongside your other metrics and entirely o
 | CSV import | Zip bomb / oversized entries | 256 MB per-entry cap (declared + running budget); CRC32 verify | `StrandImport/WhoopExportImporter.swift` |
 | CSV import | Arbitrary archive members | Filename allow-list; tolerant optional-column parsing | `StrandImport/WhoopExportImporter.swift` |
 | Data at rest | Disk theft / offline access | Relies on FileVault + sandbox container; SQLCipher available as an option | `WhoopStore/WhoopStore.swift` |
-| Diagnostics log | Leaking the strap log to the device-wide system log | In-app ring buffer only; logcat mirroring is **opt-in** (Settings → Strap → "Debug logging", default off); no biometric values / tokens logged (§2.4) | `android/.../ble/WhoopBleClient.kt` (`debugLogcat`), `android/.../ui/MainActivity.kt` (`NoopPrefs`) |
+| Diagnostics log | Accidental disclosure when sharing | Bounded in-memory log, temporary file created only for the explicit share action; no decoded biometric values or tokens (§2.4) | `Strand/BLE/BLEManager.swift`, `Strand/BLE/LiveState.swift` |
 
 ---
 

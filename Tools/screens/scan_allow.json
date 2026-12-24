@@ -1,0 +1,20 @@
+{
+  "about": [
+    "Exemptions of Tools/i18n_screen_scan.py that only make sense on a screen. Terms kept in English belong in",
+    "docs/fork/i18n/glossary.json and echoes of one key in Tools/i18n_allow.json; this file is for what the",
+    "screens show beyond the catalogs: demo-seed content, formats, and reviewed findings.",
+    "`lang` is a report language (de, zh, en-XA, en-pseudo), a list of them, or \"*\".",
+    "words: a word that may stand in the given languages wherever it appears.",
+    "texts: a whole visible text that may stand. patterns: a regex the whole visible text matches.",
+    "findings: a reviewed finding (text, lang, optional page and platform) with the reason it stays.",
+    "`python3 Tools/i18n_screen_scan.py <run> --suggest-allow` prints entries for the current findings; keep",
+    "only those that are correct as they are, each with a reason, and fix the rest."
+  ],
+  "words": [],
+  "texts": [],
+  "patterns": [
+    {"pattern": "(?i)v?\\d+(\\.\\d+){1,3}( \\(\\d+\\))?( [a-z]+)?", "lang": "*", "reason": "an app or firmware version number"},
+    {"pattern": "[0-9A-F]{2}(:[0-9A-F]{2}){5}", "lang": "*", "reason": "a Bluetooth address"}
+  ],
+  "findings": []
+}

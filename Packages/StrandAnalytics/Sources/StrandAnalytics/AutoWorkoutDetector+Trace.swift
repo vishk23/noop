@@ -83,7 +83,10 @@ extension AutoWorkoutDetector {
             spanStart = nil
             dipStart = nil
         }
+        var lastTs: Int? = nil
         for sample in seg {
+            if spanStart != nil, let last = lastTs, sample.ts - last > maxDipS { closeSpan() }
+            lastTs = sample.ts
             if sample.bpm >= floor {
                 if spanStart == nil { spanStart = sample.ts }
                 spanEnd = sample.ts
@@ -397,6 +400,40 @@ public enum WorkoutsTrace {
         return line
     }
 
+    /// The app moved between foreground and background while a session ran. `event` is "background" /
+    /// "foreground"; `kind` is "cardio" / "strength". Lets an export show whether a gap coincides with
+    /// leaving the app. Apple-only line: the fork does not carry the Kotlin twin.
+    public static func appStateLine(event: String, kind: String) -> String {
+        "appState event=\(event) session=\(kind)"
+    }
+
+    /// Outcome of asking the system to treat a cardio session as a workout. `result` is "started" /
+    /// "unavailable" (OS too old) / "notAuthorized" / "failed" / "recovered" / "ended".
+    public static func systemSessionLine(result: String) -> String {
+        "systemSession result=\(result)"
+    }
+
+    /// CoreLocation paused or resumed delivery on its own (not a user pause). `event` is "paused" / "resumed".
+    public static func locationDeliveryLine(event: String) -> String {
+        "location event=\(event) by=system"
+    }
+
+    /// A running session restored after the app was relaunched, with what survived the relaunch.
+    public static func restoreLine(sportKey: String, hrSamples: Int, routePoints: Int) -> String {
+        "session event=restored sport=\(sportKey) hrSamples=\(hrSamples) routePoints=\(routePoints)"
+    }
+
+    /// A gap longer than the threshold between consecutive samples of one live stream. `stream` is "hr" /
+    /// "gps"; `gapSec` is whole seconds.
+    public static func gapLine(stream: String, gapSec: Int) -> String {
+        "gap stream=\(stream) seconds=\(gapSec)"
+    }
+
+    /// Which source supplies a metric for the running session. Source is a fixed label, never a device name.
+    public static func sourceLine(metric: String, source: String) -> String {
+        "source metric=\(metric) from=\(source)"
+    }
+
     /// A GPS-fix-progress line: the raw fixes seen, how many the accuracy / speed filter accepted, and the
     /// running distance. So a route that under-records (a weak signal, a denied permission) is visible.
     ///
@@ -407,6 +444,17 @@ public enum WorkoutsTrace {
     public static func gpsLine(rawFixes: Int?, acceptedPoints: Int, distanceM: Double) -> String {
         "gps rawFixes=\(rawFixes.map(String.init) ?? "n/a") accepted=\(acceptedPoints) "
             + "distanceM=\(Int(distanceM.rounded())) (filter: accuracy+speed gate)"
+    }
+
+    /// One raw GPS fix and what the route filter did with it: `skip` (unusable signal), `hold` (usable but
+    /// not yet movement), `join`, `bridge` (joined across an outage) or `anchor` (starts a segment). It
+    /// carries the measurement quality only, never a coordinate, so the filter thresholds can be tuned
+    /// against a walk of known length. Speed values are nil when Core Location reported them invalid.
+    public static func gpsFixLine(decision: String, accuracyM: Double, speedMps: Double?,
+                                  speedAccuracyMps: Double?, stationary: Bool) -> String {
+        func f(_ v: Double?) -> String { v.map { String(format: "%.2f", $0) } ?? "n/a" }
+        return "gpsfix decision=\(decision) accM=\(f(accuracyM)) speed=\(f(speedMps)) "
+            + "speedAcc=\(f(speedAccuracyMps)) stationary=\(stationary)"
     }
 
     /// An analytics detected-bout decision line. IntelligenceEngine derives a bout from raw HR/motion for

@@ -6,6 +6,7 @@ import android.util.Xml
 import com.noop.analytics.RouteMath
 import com.noop.data.DailyMetric
 import com.noop.data.HrSample
+import com.noop.core.ImportFailures
 import com.noop.data.ImportSummary
 import com.noop.data.WhoopRepository
 import com.noop.data.WorkoutRow
@@ -181,19 +182,16 @@ object ActivityFileImporter {
         val filename = displayName(context, uri)
         val bytes: ByteArray = try {
             context.contentResolver.openInputStream(uri)?.use { it.readCapped(MAX_BYTES) }
-                ?: return ImportSummary.failure(SOURCE_LABEL, "Could not open the selected file.")
+                ?: return ImportFailures.of(SOURCE_LABEL, ImportFailures.Source.ACTIVITY, ImportFailures.Problem.FILE_MISSING)
         } catch (e: Exception) {
-            return ImportSummary.failure(SOURCE_LABEL, "Could not read the file: ${e.message ?: "unknown error"}")
+            return ImportFailures.of(SOURCE_LABEL, ImportFailures.Source.ACTIVITY, e)
         }
 
         val result = parse(bytes, filename)
         val activity = result.activity
         val durationS = activity?.durationS
         if (activity == null || durationS == null || durationS <= 0) {
-            return ImportSummary.failure(
-                SOURCE_LABEL,
-                "No usable activity found - point at a .gpx, .tcx or .fit workout file.",
-            )
+            return ImportFailures.of(SOURCE_LABEL, ImportFailures.Source.ACTIVITY, ImportFailures.Problem.NOTHING_USABLE)
         }
 
         val row = WorkoutRow(
@@ -253,7 +251,7 @@ object ActivityFileImporter {
             counts = counts,
             firstDay = dayString(activity.startTs),
             lastDay = dayString(activity.endTs),
-            message = summaryText(activity),
+            message = com.noop.core.StudioText.t("Imported 1 workout"),
         )
     }
 
@@ -607,6 +605,7 @@ internal class FitDecoder(raw: ByteArray) {
     private var recordCount = 0
 
     private var sessionSport: String? = null
+    private var sessionSubSport: Long? = null
     private var sessionStartS: Long? = null
     private var sessionElapsedS: Double? = null
     private var sessionDistance: Double? = null
@@ -754,6 +753,8 @@ internal class FitDecoder(raw: ByteArray) {
             when (f.num) {
                 2 -> u(off, f.size, def.bigEndian)?.let { sessionStartS = fitDate(it) }
                 5 -> u(off, f.size, def.bigEndian)?.let { sessionSport = sportName(it) }
+                // sub_sport: names the training kinds that share sport 10.
+                6 -> u(off, f.size, def.bigEndian)?.let { sessionSubSport = it }
                 7 -> u(off, f.size, def.bigEndian)?.let { if (it != 0xFFFFFFFFL) sessionElapsedS = it.toDouble() / 1000.0 }
                 9 -> u(off, f.size, def.bigEndian)?.let { if (it != 0xFFFFFFFFL) sessionDistance = it.toDouble() / 100.0 }
                 11 -> u(off, f.size, def.bigEndian)?.let { if (it != 0xFFFFL) sessionCalories = it.toDouble() }
@@ -815,8 +816,14 @@ internal class FitDecoder(raw: ByteArray) {
 
     private fun sportName(v: Long): String? = when (v) {
         0L -> "Generic"; 1L -> "Running"; 2L -> "Cycling"; 5L -> "Swimming"
-        11L -> "Walking"; 13L -> "Strength Training"; 14L -> "Cardio"; 15L -> "Hiking"
+        11L -> "Walking"; 13L -> "Alpine Skiing"; 14L -> "Snowboarding"; 15L -> "Rowing"
         17L -> "Hiking"; 4L -> "Fitness Equipment"; 10L -> "Training"
+        else -> null
+    }
+
+    /** The training kinds FIT files as sport 10 with a `sub_sport`; null leaves the plain "Training". */
+    private fun trainingName(subSport: Long): String? = when (subSport) {
+        19L -> "Stretching"; 20L -> "Strength Training"; 26L -> "Cardio"; 43L -> "Yoga"; 44L -> "Pilates"
         else -> null
     }
 
@@ -861,7 +868,7 @@ internal class FitDecoder(raw: ByteArray) {
             kind = ActivityFileImporter.Kind.FIT,
             startTs = minOf(start, sessionStartS ?: start),
             endTs = maxOf(end, start),
-            sport = sessionSport,
+            sport = if (sessionSport == "Training") sessionSubSport?.let(::trainingName) ?: sessionSport else sessionSport,
             distanceM = distance,
             energyKcal = calories,
             steps = steps,

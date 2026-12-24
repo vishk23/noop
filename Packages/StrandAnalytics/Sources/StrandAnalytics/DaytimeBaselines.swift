@@ -116,7 +116,7 @@ public extension DaytimeStress {
     /// decide whether to use `.baselineRelative` at all). The RMSSD baseline is returned ONLY when it is
     /// `.usable` (≥ `Baselines.minNightsSeed` days actually carried a daytime RMSSD); otherwise `nil`, so
     /// the scorer honestly runs HR-only rather than z-scoring against a 1–2-day, untrustworthy HRV
-    /// baseline — the whole-baseline grain of the per-hour graceful-nil already in `rawScore`.
+    /// baseline — the whole-baseline grain of the per-hour graceful-nil in the scorer.
     static func foldDaytimeBaselines(days: [DaytimeDayStreams]) -> (hr: BaselineState, rmssd: BaselineState?) {
         foldAggregates(days.map {
             dayDaytimeAggregate(hr: $0.hr, rr: $0.rr, tzOffsetSeconds: $0.tzOffsetSeconds)

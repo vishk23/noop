@@ -108,7 +108,14 @@ struct WhatsNewView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     SourceBadge("v\(release.version)")
-                    Text(release.title).font(StrandFont.headline)
+                    // `LocalizedStringKey`, not the bare String, for two reasons at once. It renders the
+                    // entry's markdown — every item is written `**Lead.** rest`, and `Text(String)` printed
+                    // those asterisks literally on the card — and it looks the text up in the String
+                    // Catalog, which is what finally makes a release entry translatable: `expectations`
+                    // above has always used `String(localized:)`, while the release list was the one part
+                    // of this sheet that shipped English to everyone. An entry whose text is not in the
+                    // catalog falls back to itself, so older releases read exactly as before.
+                    Text(LocalizedStringKey(release.title)).font(StrandFont.headline)
                         .foregroundStyle(StrandPalette.textPrimary)
                     Spacer()
                     Text(release.date).font(StrandFont.caption)
@@ -118,13 +125,33 @@ struct WhatsNewView: View {
                     HStack(alignment: .top, spacing: 8) {
                         Circle().fill(StrandPalette.accent).frame(width: 5, height: 5)
                             .padding(.top, 7)
-                        Text(item).font(StrandFont.subhead)
+                        Text(LocalizedStringKey(item)).font(StrandFont.subhead)
                             .foregroundStyle(StrandPalette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                if let link = release.link {
+                    Button { follow(link) } label: {
+                        Label(LocalizedStringKey(link.title), systemImage: "arrow.right.circle.fill")
+                            .font(StrandFont.subhead.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(StrandPalette.accent)
+                    .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Close the sheet, then route once it has gone: a screen that presents a sheet of its own (the goals
+    /// explainer) cannot do so while this one is still on its way out.
+    private func follow(_ link: AppChangelog.Link) {
+        onClose()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            NotificationCenter.default.post(name: NavRouter.changelogLinkNotification, object: link.target)
         }
     }
 
@@ -134,8 +161,8 @@ struct WhatsNewView: View {
             Button(action: onClose) {
                 Text("Got it").frame(minWidth: 120).padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(StrandPalette.accent)
+            .buttonStyle(.noopProminent)
+            .appleInspiredTint("updates")
             .keyboardShortcut(.defaultAction)
         }
         .padding(16)

@@ -7,12 +7,10 @@ import android.content.Context
  * actively using a feature (Breathing pacer, Interval timer, Live Session coach cues, workout start/end,
  * biofeedback/resonance).
  *
- * These are feedback to something the user explicitly started, so they DEFAULT ON (opt-OUT): a fresh
- * install buzzes exactly as the features always did, and a user can turn any individual cue off. (The
- * AMBIENT cues — inactivity / stress / calls / notifications — stay opt-in via their OWN keys; that's where
- * "off by default" belongs, since those interrupt you unprompted.)
+ * Each cue defaults on within Wrist alerts. Its saved choice is independent of the master,
+ * quiet hours and wear checks applied when the cue is delivered.
  *
- * Byte-parity twin of the Apple `HapticPrefs` (same key strings, same default-on).
+ * Target-zone coaching has a separate Android preference.
  */
 object HapticPrefs {
     private const val NAME = "noop_haptics_prefs"
@@ -25,12 +23,36 @@ object HapticPrefs {
     const val INTERVALS = "haptics.intervals"
     const val LIVE_SESSION = "haptics.liveSession"
     const val WORKOUT = "haptics.workout"
+    const val TARGET_ZONE = "haptics.targetZone"
 
-    /** Whether an in-session cue may fire. DEFAULT-ON: an unset key reads true, so no migration is needed —
-     *  a fresh install buzzes as the features always did, and turning a cue off is an explicit user choice. */
+    /** Saved choice for this cue, even while wrist alerts are disabled. */
     fun enabled(ctx: Context, key: String): Boolean = p(ctx).getBoolean(key, true)
 
     fun setEnabled(ctx: Context, key: String, value: Boolean) {
         p(ctx).edit().putBoolean(key, value).apply()
+    }
+}
+
+/**
+ * The moments marked with a double-tap (Strap Actions › Double-tap › Recent moments), as the iPhone keeps them: the
+ * timestamps only, at most 500, newest last. A plain list of times, so it lives in preferences like the other
+ * strap-action settings.
+ */
+object MomentsStore {
+    private const val KEY = "moments"
+    private const val LIMIT = 500
+    private fun p(ctx: Context) = ctx.getSharedPreferences("noop_moments", Context.MODE_PRIVATE)
+
+    /** Epoch milliseconds, oldest first. */
+    fun all(ctx: Context): List<Long> =
+        p(ctx).getString(KEY, "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }
+
+    fun add(ctx: Context, epochMs: Long) {
+        val next = (all(ctx) + epochMs).takeLast(LIMIT)
+        p(ctx).edit().putString(KEY, next.joinToString(",")).apply()
+    }
+
+    fun clear(ctx: Context) {
+        p(ctx).edit().remove(KEY).apply()
     }
 }

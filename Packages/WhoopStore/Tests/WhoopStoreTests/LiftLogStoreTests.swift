@@ -226,6 +226,24 @@ final class LiftLogStoreTests: XCTestCase {
         XCTAssertEqual(vocabulary.first?.id, "e1", "the original id survives")
     }
 
+    /// A save that names the primary muscle carries the whole classification: an empty secondary list
+    /// clears the stored one. Only a caller that knows no group at all (nil primary) leaves it alone.
+    func testReclassifyingCanClearTheSecondaryMuscles() async throws {
+        let store = try await WhoopStore.inMemory()
+        _ = try await store.upsertLiftExercises([
+            LiftExerciseRow(id: "e1", deviceId: dev, name: "Leg Press",
+                            primaryMuscle: .quads, secondaryMuscles: [.glutes],
+                            createdAt: 100, lastUsedTs: 100),
+        ])
+        _ = try await store.upsertLiftExercises([
+            LiftExerciseRow(id: "e1", deviceId: dev, name: "Leg Press",
+                            primaryMuscle: .quads, secondaryMuscles: [],
+                            createdAt: 100, lastUsedTs: 200),
+        ])
+        let vocabulary = try await store.liftExercises(deviceId: dev)
+        XCTAssertEqual(vocabulary.first?.secondaryMuscles, [])
+    }
+
     /// Recently used first, then never-used, alphabetical within each — the picker's order.
     func testExercisePickerOrdersByRecencyThenName() async throws {
         let store = try await WhoopStore.inMemory()

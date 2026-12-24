@@ -1,4 +1,6 @@
 import Foundation
+import os
+import StrandCore
 #if os(macOS)
 import AppKit
 #else
@@ -127,7 +129,81 @@ enum BackupSync {
             // identically to Kotlin's `compareByDescending { timeMs }.thenBy { name }`.
             .sorted { $0.timeMs != $1.timeMs ? $0.timeMs > $1.timeMs : $0.name < $1.name }
     }
+
+    // MARK: - Where the backups live
+
+    /// Whether the backups would outlive deleting the app. iOS removes an app's whole container with
+    /// the app, so NOOP's own `Documents/Backups` (the #52 fallback), or any folder picked inside that
+    /// container through Files, goes with it. Anything else (iCloud Drive, another provider, a folder
+    /// the wearer created under On My iPhone) stays.
+    enum Placement: Equatable {
+        /// No folder chosen.
+        case none
+        /// Inside NOOP's own container: deleting NOOP deletes the backups.
+        case deviceOnly
+        /// Outside the container.
+        case elsewhere
+    }
+
+    /// The placement for a configuration. `appContainerPath` is the app's own container root (the
+    /// parent of its Documents folder); `folderPath` the resolved backup folder, nil when none is set.
+    /// Pure and path-only so it is testable without a sandbox; `/private/var` and `/var` name the same
+    /// place on iOS, and a resolved bookmark may use either spelling.
+    static func placement(useInternalFolder: Bool, folderPath: String?, appContainerPath: String?) -> Placement {
+        if useInternalFolder { return .deviceOnly }
+        guard let folderPath else { return .none }
+        guard let appContainerPath else { return .elsewhere }
+        let folder = normalizedPath(folderPath)
+        let container = normalizedPath(appContainerPath)
+        guard !container.isEmpty else { return .elsewhere }
+        return folder == container || folder.hasPrefix(container + "/") ? .deviceOnly : .elsewhere
+    }
+
+    private static func normalizedPath(_ path: String) -> String {
+        var p = path
+        while p.count > 1, p.hasSuffix("/") { p.removeLast() }
+        if p.hasPrefix("/private/var/") { p.removeFirst("/private".count) }
+        return p
+    }
+
+    /// The backups to copy when the folder moves: every `.noopbak` in `source` that `destination` does
+    /// not already hold under the same name, oldest first so the copy order matches the rotation.
+    /// Hand-named files come along too; prune never touches them in either folder.
+    static func backupsToCopy(source: [String], destination: [String]) -> [String] {
+        let present = Set(destination)
+        return source.filter { isBackupFile($0) && !present.contains($0) }
+            .sorted { (snapshotTimeMs($0) ?? 0, $0) < (snapshotTimeMs($1) ?? 0, $1) }
+    }
+
+    /// How long the bell waits before it says again that the backups are on this device only.
+    static let deviceOnlyReminderIntervalMs = 7 * 24 * 60 * 60 * 1000
+
+    /// True when the bell should say the backups are on this device only: they are, and the last such
+    /// notice is at least `deviceOnlyReminderIntervalMs` old (`lastNoticeMs == 0`: never shown).
+    static func shouldRemindDeviceOnly(placement: Placement, lastNoticeMs: Int, nowMs: Int) -> Bool {
+        placement == .deviceOnly && nowMs - lastNoticeMs >= deviceOnlyReminderIntervalMs
+    }
 }
+
+#if os(iOS)
+/// The extra run time iOS grants an app that leaves the foreground while a backup is being written.
+@MainActor
+private final class BackupBackgroundTime {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    static func begin() -> BackupBackgroundTime {
+        let time = BackupBackgroundTime()
+        time.id = UIApplication.shared.beginBackgroundTask(withName: "noop.backup") { [weak time] in time?.end() }
+        return time
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
+    }
+}
+#endif
 
 /// The folder destination: a security-scoped bookmark of a user-chosen folder, plus write / list /
 /// restore / prune and an on-launch daily catch-up.
@@ -160,6 +236,8 @@ enum FolderBackup {
         set { UserDefaults.standard.set(min(max(newValue, 1), 100), forKey: keepKey) }
     }
     private static let dayMs = 24 * 60 * 60 * 1000
+    /// True while `backupNow` writes into the folder.
+    private static let running = OSAllocatedUnfairLock(initialState: false)
 
     // MARK: - Persisted state
 
@@ -299,11 +377,32 @@ enum FolderBackup {
 
     /// Write one snapshot into the bookmarked folder, stamp the last-backup time, then prune to keepN.
     /// Returns true on success. Runs the whole-DB ZIP off the caller's thread; never touches UI.
+    /// `automatic` is the daily catch-up: only it rings the bell when backups keep failing, since a person
+    /// who pressed Back up now is told on the spot.
     @discardableResult
-    static func backupNow(checkpoint: @escaping () async -> Bool) async -> Bool {
-        guard let folder = resolveFolder() else { return false }
+    static func backupNow(automatic: Bool = false, checkpoint: @escaping () async -> Bool) async -> Bool {
+        // One run at a time: the catch-up fires on every return to the foreground and Back up now can be pressed
+        // meanwhile, and a second run would remove the first one's partial file as a leftover.
+        guard running.withLock({ busy in
+            if busy { return false }
+            busy = true
+            return true
+        }) else { return false }
+        defer { running.withLock { $0 = false } }
+        guard let folder = resolveFolder() else {
+            noteRun(.folderUnavailable, automatic: automatic)
+            return false
+        }
         let scoped = folder.startAccessingSecurityScopedResource()
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        // A run the system stopped mid-write left its archive under the partial name; it never became a backup.
+        BackupArchive.removeLeftoverPartials(in: folder)
+        #if os(iOS)
+        // Writing a large store takes minutes. Leaving the app in that time used to suspend it at once; this asks
+        // iOS for the extra time it grants, so a short switch away does not stop the backup.
+        let backgroundTime = await BackupBackgroundTime.begin()
+        defer { Task { @MainActor in backgroundTime.end() } }
+        #endif
 
         let nowMs = Int(Date().timeIntervalSince1970 * 1000.0)
         let dest = folder.appendingPathComponent(BackupSync.snapshotName(nowMs))
@@ -322,13 +421,32 @@ enum FolderBackup {
             // run writes another. (A torn file already deleted itself; this covers the rest.)
             // Twin of the Android FolderBackup delete.
             try? FileManager.default.removeItem(at: dest)
+            noteRun(.writeFailed, automatic: automatic)
             return false
         }
 
         UserDefaults.standard.set(nowMs, forKey: lastKey)
+        // `writeVerified` read the whole file back against its fingerprint before this line.
+        if let size = (try? dest.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+            BackupChecks.record(.verified, for: BackupChecks.File(name: dest.lastPathComponent, size: Int64(size)),
+                                nowMs: Int64(nowMs))
+        }
         prune(in: folder)
+        BackupChecks.keepOnly(listSnapshots().map(\.file))
+        noteRun(.succeeded, automatic: automatic)
         return true
     }
+
+    /// Counts the run and, for the daily catch-up, rings the bell once backups have failed twice.
+    private static func noteRun(_ outcome: BackupChecks.RunOutcome, automatic: Bool) {
+        guard BackupChecks.noteRun(outcome), automatic else { return }
+        AlertInbox.post(.backupFailing,
+                        title: String(localized: "Backups are failing"),
+                        message: String(localized: "NOOP could not save a working backup to your folder. Open Backup to see what is wrong."))
+    }
+
+    /// True while backups keep failing: the red mark on the Backup page.
+    static var isFailing: Bool { BackupChecks.isFailing() }
 
     /// Best-effort retention: delete snapshots beyond `keepCount`. Listing failures are ignored, and
     /// non-snapshot files in the folder are never touched (only files matching the backup scheme).
@@ -344,10 +462,34 @@ enum FolderBackup {
     /// backup, write one. Gated entirely on the toggle being ON (must-fix #4). The caller MUST invoke
     /// this off the launch-critical path; it does no UI work and is safe to run after the first refresh.
     static func catchUpIfDue(checkpoint: @escaping () async -> Bool) async {
+        // Runs whether or not auto-backup is on: backups in NOOP's own folder are at risk either way.
+        remindIfDeviceOnly()
         guard autoEnabled, hasFolder else { return }
+        #if os(iOS)
+        // Only while the app is on screen. A launch in the background (the strap waking the app at night) gives a
+        // few seconds of run time and a CPU budget that compressing the whole store exceeds, so iOS stopped such
+        // backups halfway: two torn files reached a wearer's iCloud folder in November 2026. The shell calls this
+        // again on every return to the foreground, so a day without a backup is caught up the next time it opens.
+        guard await MainActor.run(body: { UIApplication.shared.applicationState == .active }) else { return }
+        #endif
         let nowMs = Int(Date().timeIntervalSince1970 * 1000.0)
-        guard nowMs - lastBackupMs >= dayMs else { return }
-        await backupNow(checkpoint: checkpoint)
+        if nowMs - lastBackupMs >= dayMs {
+            await backupNow(automatic: true, checkpoint: checkpoint)
+        }
+        recheckOneIfDue()
+    }
+
+    /// The weekly check: reads one backup that is on this device back against its fingerprint, at most one
+    /// per app start, and never downloads a file a cloud client keeps only in the cloud.
+    static func recheckOneIfDue(now: Date = Date()) {
+        guard let folder = resolveFolder() else { return }
+        let snapshots = listSnapshots()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000.0)
+        guard let due = BackupChecks.dueForRecheck(snapshots.map(\.file), nowMs: nowMs) else { return }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        let verdict = BackupArchive.verifyContents(at: folder.appendingPathComponent(due.name))
+        BackupChecks.record(verdict, for: due, nowMs: nowMs)
     }
 
     /// Diagnostic-only snapshot of the restore list's health: the chosen folder's name, its raw entry
@@ -374,7 +516,15 @@ enum FolderBackup {
     struct Snapshot: Identifiable, Hashable {
         let name: String
         let timeMs: Int
+        /// Bytes; 0 when the file system does not say.
+        var size: Int64 = 0
+        /// False while the file is only in the cloud (an undownloaded iCloud file).
+        var onDevice: Bool = true
         var id: String { name }
+
+        var file: BackupChecks.File { BackupChecks.File(name: name, size: size, onDevice: onDevice) }
+        /// What the list says about this backup (`BackupChecks`).
+        var state: BackupChecks.State { BackupChecks.state(of: file) }
     }
 
     /// List the backups in the user's chosen folder, NEWEST FIRST - the source for the restore picker
@@ -400,8 +550,93 @@ enum FolderBackup {
             guard let modified else { return 0 }
             return Int((modified.timeIntervalSince1970 * 1000.0).rounded())
         }
-        return BackupSync.restorablesNewestFirst(names, fileDateMs: fileDateMs)
-            .map { Snapshot(name: $0.name, timeMs: $0.timeMs) }
+        return BackupSync.restorablesNewestFirst(names, fileDateMs: fileDateMs).map { restorable in
+            let facts = fileFacts(restorable.name, in: folder, rawNames: rawNames)
+            return Snapshot(name: restorable.name, timeMs: restorable.timeMs, size: facts.size, onDevice: facts.onDevice)
+        }
+    }
+
+    /// Size and presence of one listed backup. An old-style iCloud placeholder (`.name.icloud`) is a small
+    /// property list that records the real size; a newer dataless file keeps its name and says through its
+    /// download status whether the bytes are here.
+    private static func fileFacts(_ name: String, in folder: URL, rawNames: [String]) -> (size: Int64, onDevice: Bool) {
+        if !rawNames.contains(name) {
+            let placeholder = folder.appendingPathComponent("." + name + ".icloud")
+            let plist = (try? Data(contentsOf: placeholder))
+                .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+            let size = (plist?["NSURLFileSizeKey"] as? NSNumber)?.int64Value ?? 0
+            return (size, false)
+        }
+        let values = try? folder.appendingPathComponent(name)
+            .resourceValues(forKeys: [.fileSizeKey, .ubiquitousItemDownloadingStatusKey])
+        let status = values?.ubiquitousItemDownloadingStatus
+        return (Int64(values?.fileSize ?? 0), status == nil || status == .current)
+    }
+
+    /// The newest backup that is checked or thoroughly checked, to suggest when another one is damaged.
+    static func newestUsableSnapshot() -> Snapshot? {
+        let snapshots = listSnapshots()
+        guard let file = BackupChecks.newestUsable(snapshots.map(\.file)) else { return nil }
+        return snapshots.first { $0.name == file.name }
+    }
+
+    /// What "Check thoroughly" found, with the space it needed when it could not start.
+    enum ThoroughOutcome: Equatable {
+        case passed
+        case damaged
+        case needsSpace(needed: Int64, free: Int64)
+        case couldNotCheck
+    }
+
+    /// Restores `snapshot` into a throwaway copy (`BackupChecks.thoroughCheck`) and records the result. A file
+    /// that is only in iCloud is downloaded first, because the person asked for this one.
+    static func thoroughCheck(_ snapshot: Snapshot) async -> ThoroughOutcome {
+        guard let folder = resolveFolder() else { return .couldNotCheck }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        guard let source = downloadedFile(named: snapshot.name, in: folder) else { return .couldNotCheck }
+        let scratch = FileManager.default.temporaryDirectory
+        let free = freeBytes(at: scratch)
+        let result = await BackupChecks.thoroughCheck(at: source, scratchRoot: scratch, availableBytes: free)
+        // The file may have just come down from iCloud; its facts are read again so the record matches the list.
+        let size = Int64((try? source.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? Int(snapshot.size))
+        BackupChecks.recordThorough(result, for: BackupChecks.File(name: snapshot.name, size: size),
+                                    nowMs: Int64(Date().timeIntervalSince1970 * 1000.0))
+        switch result {
+        case .passed: return .passed
+        case .damaged: return .damaged
+        case .needsSpace(let needed): return .needsSpace(needed: needed, free: free)
+        case .couldNotCheck: return .couldNotCheck
+        }
+    }
+
+    /// Free bytes on the volume holding `url`, as the system counts them for work the person asked for.
+    static func freeBytes(at url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                       .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        return Int64(values?.volumeAvailableCapacity ?? 0)
+    }
+
+    /// The backup's local file, downloading it from iCloud first when needed (up to 15 seconds), or nil.
+    /// The caller holds the folder's security scope.
+    private static func downloadedFile(named name: String, in folder: URL) -> URL? {
+        let fm = FileManager.default
+        let source = folder.appendingPathComponent(name)
+        func isHere() -> Bool {
+            guard fm.fileExists(atPath: source.path) else { return false }
+            let status = (try? source.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?
+                .ubiquitousItemDownloadingStatus
+            return status == nil || status == .current
+        }
+        if isHere() { return source }
+        let placeholder = folder.appendingPathComponent("." + name + ".icloud")
+        let target = fm.fileExists(atPath: placeholder.path) ? placeholder : source
+        guard fm.fileExists(atPath: target.path) else { return nil }
+        try? fm.startDownloadingUbiquitousItem(at: target)
+        let deadline = Date().addingTimeInterval(15)
+        while !isHere(), Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        return isHere() ? source : nil
     }
 
     /// Restore a snapshot the user picked FROM THE CONFIGURED FOLDER. Resolves the bookmark, brackets
@@ -437,8 +672,134 @@ enum FolderBackup {
                 ? "That backup is still downloading from iCloud - wait a moment and try again."
                 : "That backup is no longer in your folder.")
         }
-        return DataBackup.restore(from: source)
+        let result = DataBackup.restore(from: source)
+        guard case .failure(let message) = result else { return result }
+        // A refused file is read once more against its fingerprint, so the list marks it and the message can
+        // point at the newest backup that is known to be whole.
+        let verdict = BackupArchive.verifyContents(at: source)
+        let size = Int64((try? source.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        BackupChecks.record(verdict, for: BackupChecks.File(name: name, size: size),
+                            nowMs: Int64(Date().timeIntervalSince1970 * 1000.0))
+        guard verdict == .damaged, let usable = newestUsableSnapshot(), usable.name != name else { return result }
+        return .failure(message + "\n\n" + suggestion(for: usable))
     }
+
+    /// "Your newest checked backup is from …", for a message about a damaged file.
+    static func suggestion(for usable: Snapshot) -> String {
+        guard usable.timeMs > 0 else {
+            return String(localized: "Your newest checked backup is \(usable.name).")
+        }
+        let f = DateFormatter()
+        f.locale = AppClock.formattingLocale
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        let when = f.string(from: Date(timeIntervalSince1970: Double(usable.timeMs) / 1000.0))
+        return String(localized: "Your newest checked backup is from \(when).")
+    }
+
+    // MARK: - Backups that would go with the app
+
+    private static let deviceOnlyNoticeKey = "backupSync.deviceOnlyNoticeMs"
+
+    /// Where the current backups live (see `BackupSync.Placement`). Only iOS deletes an app's container
+    /// with the app; a macOS container stays when the app goes to the Bin, so there the answer is never
+    /// `.deviceOnly`.
+    static func placement() -> BackupSync.Placement {
+        #if os(iOS)
+        let container = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .deletingLastPathComponent().resolvingSymlinksInPath().path
+        let folder = useInternalFolder ? nil : resolveFolder()?.resolvingSymlinksInPath().path
+        return BackupSync.placement(useInternalFolder: useInternalFolder, folderPath: folder,
+                                    appContainerPath: container)
+        #else
+        return hasFolder ? .elsewhere : .none
+        #endif
+    }
+
+    /// Posts the bell notice that the backups would be deleted with the app, at most once a week.
+    /// Called from the on-launch catch-up; touches no UI itself.
+    static func remindIfDeviceOnly(now: Date = Date()) {
+        let nowMs = Int(now.timeIntervalSince1970 * 1000.0)
+        let lastMs = UserDefaults.standard.integer(forKey: deviceOnlyNoticeKey)
+        guard BackupSync.shouldRemindDeviceOnly(placement: placement(), lastNoticeMs: lastMs, nowMs: nowMs) else { return }
+        UserDefaults.standard.set(nowMs, forKey: deviceOnlyNoticeKey)
+        AlertInbox.post(.backupDeviceOnly,
+                        title: String(localized: "Your backups are only on \(Platform.deviceNounPhrase)"),
+                        message: String(localized: "Deleting NOOP deletes them too. Open Backup to move them to iCloud Drive."),
+                        now: now)
+    }
+
+    /// What moving the backup folder did.
+    enum MoveOutcome: Equatable {
+        /// The picker closed without a folder.
+        case cancelled
+        /// The chosen folder is inside NOOP's container as well, so nothing changed.
+        case stillDeviceOnly
+        /// The new folder is set; `failed` of the earlier backups could not be copied there.
+        case moved(copied: Int, failed: Int)
+    }
+
+    /// Pick a new folder and copy the backups NOOP already has into it. The originals stay where they
+    /// were: a copy that failed halfway must not cost the only backup there is. A folder inside NOOP's
+    /// own container is refused, because it would leave the backups exactly as exposed as before.
+    @MainActor
+    static func moveToPickedFolder() async -> MoveOutcome {
+        let oldFolder = resolveFolder()
+        let wasInternal = useInternalFolder
+        let oldBookmark = UserDefaults.standard.data(forKey: bookmarkKey)
+        #if os(macOS)
+        guard let newFolder = pickFolder() else { return .cancelled }
+        #else
+        // Files decides where to start: the old folder is the one being left.
+        guard let newFolder = await pickFolder(startingAt: nil) else { return .cancelled }
+        #endif
+        guard placement() != .deviceOnly else {
+            // Put the old setting back so the screen keeps describing where the backups really are.
+            useInternalFolder = wasInternal
+            if let oldBookmark { UserDefaults.standard.set(oldBookmark, forKey: bookmarkKey) }
+            else { UserDefaults.standard.removeObject(forKey: bookmarkKey) }
+            return .stillDeviceOnly
+        }
+        guard let oldFolder, oldFolder.standardizedFileURL != newFolder.standardizedFileURL else {
+            return .moved(copied: 0, failed: 0)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            copyBackups(from: oldFolder, to: newFolder)
+        }.value
+    }
+
+    private static func copyBackups(from source: URL, to destination: URL) -> MoveOutcome {
+        let sourceScoped = source.startAccessingSecurityScopedResource()
+        defer { if sourceScoped { source.stopAccessingSecurityScopedResource() } }
+        let destinationScoped = destination.startAccessingSecurityScopedResource()
+        defer { if destinationScoped { destination.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        let sourceNames = (try? fm.contentsOfDirectory(atPath: source.path)) ?? []
+        let destinationNames = (try? fm.contentsOfDirectory(atPath: destination.path)) ?? []
+        var copied = 0, failed = 0
+        for name in BackupSync.backupsToCopy(source: sourceNames, destination: destinationNames) {
+            do {
+                try fm.copyItem(at: source.appendingPathComponent(name), to: destination.appendingPathComponent(name))
+                copied += 1
+            } catch {
+                failed += 1
+            }
+        }
+        return .moved(copied: copied, failed: failed)
+    }
+
+    #if os(iOS)
+    /// The fallback where the folder picker's Open does nothing (#52): hand the newest backup to the
+    /// export sheet, which saves a copy anywhere Files reaches, iCloud Drive included. Returns false
+    /// when there is no backup yet; nil when the sheet was dismissed.
+    @MainActor
+    static func saveNewestCopy() async -> Bool? {
+        guard let folder = resolveFolder(), let newest = listSnapshots().first else { return false }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        return await DocumentPicker.export(folder.appendingPathComponent(newest.name)) == nil ? nil : true
+    }
+    #endif
 
     // MARK: - Folder picker
 
@@ -458,12 +819,18 @@ enum FolderBackup {
     }
     #else
     /// Present a folder picker (`UIDocumentPicker`) and persist the bookmark. Returns the chosen URL.
-    /// Starts in the previously-chosen folder when one resolves (else the picker falls back to our
-    /// Documents) — part of the #1000a "Select button never enables" mitigation; see
-    /// `DocumentPicker.pickFolder`.
+    /// Starts in the previously chosen folder when one resolves. With no prior grant, Files chooses
+    /// its own default location; forcing our Documents container there broke the re-signed case in
+    /// #2356. See `DocumentPicker.pickFolder`.
     @MainActor
     static func pickFolder() async -> URL? {
-        let url = await DocumentPicker.pickFolder(startingAt: resolveFolder())
+        await pickFolder(startingAt: resolveFolder())
+    }
+
+    /// The same picker with an explicit starting folder; nil lets Files choose its own.
+    @MainActor
+    static func pickFolder(startingAt root: URL?) async -> URL? {
+        let url = await DocumentPicker.pickFolder(startingAt: root)
         if let url { saveFolder(url) }
         return url
     }

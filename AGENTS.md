@@ -1,4 +1,5 @@
 # AGENTS.md — working on NOOP
+> **DX23876 fork:** read [`docs/fork/AGENT_RULES.md`](docs/fork/AGENT_RULES.md) first; it overrides this file where they conflict.
 
 Guidance for anyone (human or AI agent) submitting a pull request. This is the high-signal map;
 [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md) is the full guide (BLE safety contract, design-system

@@ -1,0 +1,8 @@
+// llama.cpp for the Android core (2026-12-12), named like the iOS XCFramework's module so the one embedding provider
+// (`NomicTextEmbeddingProvider.swift`) compiles on both. The headers and libllama.so come from the pinned build in
+// android/swift-core/build-llama.sh; only Android links this target.
+module llama [system] {
+    header "shim.h"
+    link "llama"
+    export *
+}

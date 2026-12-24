@@ -15,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -34,8 +35,13 @@ import androidx.compose.ui.unit.sp
  * The inline parser (parseInline) is pure and unit-tested in CoachMarkdownTest; block layout is above.
  */
 @Composable
-fun CoachMarkdown(text: String, color: Color = Palette.textPrimary) {
-    Column {
+fun CoachMarkdown(
+    text: String,
+    color: Color = Palette.textPrimary,
+    modifier: Modifier = Modifier,
+    bodyStyle: TextStyle = NoopType.body,
+) {
+    Column(modifier) {
         val lines = text.replace("\r\n", "\n").split("\n")
         var i = 0
         var firstBlock = true
@@ -52,6 +58,8 @@ fun CoachMarkdown(text: String, color: Color = Palette.textPrimary) {
             }
             val raw = lines[i]
             val line = raw.trimEnd()
+            val listLine = line.trimStart()
+            val numbered = NUMBERED.matchEntire(line)
             when {
                 line.isBlank() -> Spacer(Modifier.height(6.dp))
                 line.startsWith("### ") -> {
@@ -66,14 +74,12 @@ fun CoachMarkdown(text: String, color: Color = Palette.textPrimary) {
                     if (!firstBlock) Spacer(Modifier.height(10.dp))
                     HeadingText(line.removePrefix("# "), 20.sp, color)
                 }
-                line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ") ->
-                    BulletItem("•", parseInline(line.drop(2), color), color)
-                NUMBERED.matchEntire(line) != null -> {
-                    val m = NUMBERED.matchEntire(line)!!
-                    BulletItem(m.groupValues[1] + ".", parseInline(m.groupValues[2], color), color)
-                }
+                listLine.startsWith("- ") || listLine.startsWith("* ") || listLine.startsWith("+ ") ->
+                    BulletItem("•", parseInline(listLine.drop(2), color), color, bodyStyle)
+                numbered != null ->
+                    BulletItem(numbered.groupValues[1] + ".", parseInline(numbered.groupValues[2], color), color, bodyStyle)
                 else -> androidx.compose.material3.Text(
-                    parseInline(line, color), style = NoopType.body, color = color,
+                    parseInline(line, color), style = bodyStyle, color = color,
                 )
             }
             firstBlock = firstBlock && line.isBlank()
@@ -99,14 +105,14 @@ private fun HeadingText(text: String, size: androidx.compose.ui.unit.TextUnit, c
 }
 
 @Composable
-private fun BulletItem(marker: String, content: AnnotatedString, color: Color) {
+private fun BulletItem(marker: String, content: AnnotatedString, color: Color, style: TextStyle) {
     Row(modifier = Modifier.padding(start = 2.dp)) {
         androidx.compose.material3.Text(
-            marker, style = NoopType.body, color = Palette.textTertiary,
+            marker, style = style, color = Palette.textTertiary,
             modifier = Modifier.width(if (marker.length > 2) 22.dp else 14.dp),
         )
         Spacer(Modifier.width(2.dp))
-        androidx.compose.material3.Text(content, style = NoopType.body, color = color)
+        androidx.compose.material3.Text(content, style = style, color = color)
     }
 }
 

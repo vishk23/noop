@@ -189,6 +189,72 @@ final class JournalWorkoutAppleCacheTests: XCTestCase {
         XCTAssertNil(rows[0].notes)
     }
 
+    func testLegacyEnergyCorrectionIsConditionalAndMarksOnlyUneditedRows() async throws {
+        let store = try await WhoopStore.inMemory()
+        let row = WorkoutRow(startTs: 1_000, endTs: 4_600, sport: "Walking", source: "manual",
+                             durationS: 3_600, energyKcal: 2_000, avgHr: 140, maxHr: 160,
+                             strain: nil, distanceM: 4_000, zonesJSON: nil, notes: "preserve",
+                             steps: nil)
+        try await store.upsertWorkouts([row], deviceId: "my-whoop")
+        let key = WorkoutKey(deviceId: "my-whoop", startTs: row.startTs, sport: row.sport)
+        let wrongValue = try await store.correctLegacyWorkoutEnergy(for: key, matching: 1_999, to: 800)
+        XCTAssertFalse(wrongValue)
+        let corrected = try await store.correctLegacyWorkoutEnergy(for: key, matching: 2_000, to: 800)
+        XCTAssertTrue(corrected)
+        let repeated = try await store.correctLegacyWorkoutEnergy(for: key, matching: 800, to: 700)
+        XCTAssertFalse(repeated)
+        let saved = try await store.workouts(deviceId: "my-whoop", from: 1_000, to: 1_000, limit: 1)
+        XCTAssertEqual(saved.first?.energyKcal, 800)
+        XCTAssertEqual(saved.first?.notes, "preserve")
+        let sources = try await store.workoutEnergySources(deviceId: "my-whoop", from: 1_000, to: 1_000)
+        XCTAssertEqual(sources[key], .computed)
+
+        let entered = WorkoutKey(deviceId: "my-whoop", startTs: 5_000, sport: "Walking")
+        try await store.upsertWorkouts([
+            WorkoutRow(startTs: 5_000, endTs: 8_600, sport: "Walking", source: "manual",
+                       durationS: 3_600, energyKcal: 2_000, avgHr: 140, maxHr: 160,
+                       strain: nil, distanceM: 4_000, zonesJSON: nil, notes: nil, steps: nil)
+        ], deviceId: "my-whoop")
+        try await store.setWorkoutEnergySource(.entered, for: entered)
+        let protected = try await store.correctLegacyWorkoutEnergy(for: entered, matching: 2_000, to: 800)
+        XCTAssertFalse(protected)
+    }
+
+    func testComputedEnergyRepriceTouchesOnlyUneditedComputedRows() async throws {
+        let store = try await WhoopStore.inMemory()
+        func walk(_ start: Int) -> WorkoutRow {
+            WorkoutRow(startTs: start, endTs: start + 3_600, sport: "Walking", source: "manual",
+                       durationS: 3_600, energyKcal: 1_500, avgHr: 140, maxHr: 160,
+                       strain: nil, distanceM: 4_000, zonesJSON: nil, notes: "preserve", steps: nil)
+        }
+        try await store.upsertWorkouts([walk(1_000), walk(9_000), walk(20_000)], deviceId: "my-whoop")
+        let computed = WorkoutKey(deviceId: "my-whoop", startTs: 1_000, sport: "Walking")
+        let entered = WorkoutKey(deviceId: "my-whoop", startTs: 9_000, sport: "Walking")
+        let unmarked = WorkoutKey(deviceId: "my-whoop", startTs: 20_000, sport: "Walking")
+        try await store.setWorkoutEnergySource(.computed, for: computed, at: 1)
+        try await store.setWorkoutEnergySource(.entered, for: entered, at: 1)
+
+        let stale = try await store.repriceComputedWorkoutEnergy(for: computed, matching: 1_499, to: 900)
+        XCTAssertFalse(stale)
+        let repriced = try await store.repriceComputedWorkoutEnergy(for: computed, matching: 1_500, to: 900)
+        XCTAssertTrue(repriced)
+        let keptEntered = try await store.repriceComputedWorkoutEnergy(for: entered, matching: 1_500, to: 900)
+        XCTAssertFalse(keptEntered)
+        let keptUnmarked = try await store.repriceComputedWorkoutEnergy(for: unmarked, matching: 1_500, to: 900)
+        XCTAssertFalse(keptUnmarked)
+
+        let rows = try await store.workouts(deviceId: "my-whoop", from: 0, to: 30_000, limit: 10)
+        let kcal = Dictionary(uniqueKeysWithValues: rows.map { ($0.startTs, $0.energyKcal) })
+        XCTAssertEqual(kcal[1_000], 900)
+        XCTAssertEqual(kcal[9_000], 1_500)
+        XCTAssertEqual(kcal[20_000], 1_500)
+        XCTAssertEqual(rows.first { $0.startTs == 1_000 }?.notes, "preserve")
+        let sources = try await store.workoutEnergySources(deviceId: "my-whoop", from: 0, to: 30_000)
+        XCTAssertEqual(sources[computed], .computed)
+        XCTAssertEqual(sources[entered], .entered)
+        XCTAssertNil(sources[unmarked])
+    }
+
     func testWorkoutDistinctSportSameStartCoexist() async throws {
         let store = try await WhoopStore.inMemory()
         try await store.upsertWorkouts([
@@ -345,6 +411,33 @@ final class JournalWorkoutAppleCacheTests: XCTestCase {
         _ = try await store.deleteWorkouts(deviceId: "devA", sport: "running", from: 100, to: 100)
         let afterDelete = try await store.workoutExists(deviceId: "devA", startTs: 100, sport: "running")
         XCTAssertFalse(afterDelete, "a deleted workout must no longer report as existing")
+    }
+
+    /// A deleted workout takes its filled heart rate and its energy source with it, so a later workout on the
+    /// same key does not inherit them.
+    func testDeleteWorkoutsTakesItsHeartRateFillAndEnergySource() async throws {
+        let store = try await WhoopStore.inMemory()
+        let row = WorkoutRow(startTs: 1_000, endTs: 1_600, sport: "run", source: "manual",
+                             durationS: 600, energyKcal: 50, avgHr: nil, maxHr: nil, strain: nil,
+                             distanceM: nil, zonesJSON: nil, notes: nil, steps: nil)
+        try await store.upsertWorkouts([row], deviceId: "devA")
+        try await store.registryWriter.write { db in
+            try db.execute(sql: """
+                INSERT INTO workoutHeartRateFill (deviceId, startTs, sport, avgHr, maxHr, strain, hrSource,
+                    restingHrUsed, coveredMinutes, possibleMinutes, updatedAtTs)
+                VALUES ('devA', 1000, 'run', 140, 170, 9.0, 'strap', 55, 10, 10, 1)
+                """)
+            try db.execute(sql: """
+                INSERT INTO workoutEnergySource (deviceId, startTs, sport, kind, updatedAtTs)
+                VALUES ('devA', 1000, 'run', 'computed', 1)
+                """)
+        }
+        try await store.deleteWorkouts(deviceId: "devA", sport: "run", from: 1_000, to: 1_000)
+        let left = try await store.registryWriter.read { db in
+            [try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM workoutHeartRateFill") ?? -1,
+             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM workoutEnergySource") ?? -1]
+        }
+        XCTAssertEqual(left, [0, 0])
     }
 
     // MARK: - appleDaily

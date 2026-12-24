@@ -20,18 +20,15 @@ import i18n_audit as audit
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The complete Android Today implementation plus the small Today-only helpers it calls.
+# The Android Today helpers that outlived the classic Today screen (removed in Android plan E-3f; Today is the
+# Forge screen now, whose strings are checked by the i18n gate).
 # AppRoot is deliberately handled separately below: most of that file is the unrelated
 # More/navigation UI, while only its Today tab and quick-action resources belong here.
 ANDROID_HOME_FILES = {
-    "android/app/src/main/java/com/noop/ui/TodayScreen.kt",
-    "android/app/src/main/java/com/noop/ui/TodayDayNav.kt",
     "android/app/src/main/java/com/noop/ui/TodayLayoutPrefs.kt",
     "android/app/src/main/java/com/noop/ui/TodayMetricsLogic.kt",
     "android/app/src/main/java/com/noop/ui/TodayProvenance.kt",
     "android/app/src/main/java/com/noop/ui/TodayScoring.kt",
-    "android/app/src/main/java/com/noop/ui/AutoWorkoutNudge.kt",
-    "android/app/src/main/java/com/noop/ui/JournalReminder.kt",
     "android/app/src/main/java/com/noop/ui/CycleTrackerDialog.kt",
     "android/app/src/main/java/com/noop/ui/KeyMetricPrefs.kt",
     "android/app/src/main/java/com/noop/ui/DashboardCards.kt",
@@ -50,7 +47,7 @@ APPLE_HOME_FILES = {
     "Strand/Screens/TodayCustomizationMetadata.swift",
     "Packages/StrandDesign/Sources/StrandDesign/DayNavBar.swift",
     "StrandiOS/System/HomeScreenQuickActions.swift",
-    "Strand/Screens/AutoWorkoutCard.swift",
+    "Strand/Screens/ActivitySuggestionViews.swift",
     "Strand/Screens/JournalReminderCard.swift",
     "Strand/Screens/SkinTempCardsView.swift",
     "Strand/Screens/HealthAlertBanner.swift",
@@ -80,7 +77,6 @@ ANDROID_DISPLAY_HELPERS = {
 ANDROID_INDIRECT_COPY_FILES = {
     "android/app/src/main/java/com/noop/analytics/ReadinessEngine.kt",
     "android/app/src/main/java/com/noop/analytics/StepsEstimateEngine.kt",
-    "android/app/src/main/java/com/noop/ui/AutoWorkoutNudge.kt",
     "android/app/src/main/java/com/noop/ui/KeyMetricPrefs.kt",
     "android/app/src/main/java/com/noop/ui/DashboardCards.kt",
     "android/app/src/main/java/com/noop/analytics/RecoveryDrivers.kt",
@@ -93,7 +89,7 @@ ANDROID_INDIRECT_NON_UI_LITERALS = {
     # Stable KeyMetric raw values + preferences.
     "charge", "effort", "rest", "restingHr", "bloodOxygen", "respiratory", "steps",
     "weight", "calories", "today.keyMetrics", "today.keyMetricsDetailed",
-    "today.keyMetricsWindowDays", ",",
+    "today.keyMetricsWindowDays", "today.keyMetricsColumns", ",",
     # Stable DashboardCard raw values + preference; units remain measurement metadata.
     "stress", "fitnessAge", "vo2max", "vitality", "skinTemp", "sleep", "hydration", "coupled",
     "coach", "stepsAverage30",
@@ -120,6 +116,7 @@ ANDROID_HELPER_NON_UI_LITERALS = {
     # TodayLayoutPrefs stable backup/persistence wire values.
     "hero", "liveSession", "synthesis", "keyMetrics", "workouts", "heartRate",
     "recoveryVitals", "yourCards", "menstrualCycle", "journal", "addedCards",
+    "coach", "goals", "trainingLoad", "energy", "dataSources",
     "today.sectionOrder", "today.hiddenSections",
     # TodayScoring parse/default formats.
     "9999-12-31", "d MMM", "24h", "12h", "6h", "3h", "1h",
@@ -194,6 +191,10 @@ def _android_resource_names(path: Path) -> set[str]:
 class HomeLocalizationTest(unittest.TestCase):
     maxDiff = None
 
+    def setUp(self) -> None:
+        if self._testMethodName.startswith("test_android_") and not (ROOT / "android").is_dir():
+            self.skipTest("Android tree is not present in this Apple-only fork")
+
     def test_android_home_has_no_audit_findings(self) -> None:
         findings = [row for row in audit.scan_android() if row[0] in ANDROID_HOME_FILES]
         self.assertEqual([], findings, "Unlocalized Android Home UI:\n" + _format_findings(findings))
@@ -218,25 +219,12 @@ class HomeLocalizationTest(unittest.TestCase):
                     findings.append((relative, line, literal))
         self.assertEqual([], findings, "Raw indirect Android Home copy:\n" + _format_findings(findings))
 
-    def test_android_today_runtime_producer_copy_is_resource_backed(self) -> None:
-        relative = "android/app/src/main/java/com/noop/ui/TodayScreen.kt"
-        findings = [
-            (relative, line, literal)
-            for line, literal in _all_kotlin_literals(ROOT / relative)
-            if literal in ANDROID_TODAY_RUNTIME_COPY
-        ]
-        self.assertEqual([], findings, "Raw Today runtime producer copy:\n" + _format_findings(findings))
-
     def test_android_score_section_label_is_resolved_at_ui_boundary(self) -> None:
         relative = "android/app/src/main/java/com/noop/ui/ScoringGuideScreen.kt"
         source = audit._mask_comments((ROOT / relative).read_text(encoding="utf-8"))
         self.assertNotRegex(source, r"val\s+label\s*:\s*String", "ScoreSection must expose a resource contract")
 
     def test_android_home_score_labels_and_explain_copy_are_resource_backed(self) -> None:
-        today_relative = "android/app/src/main/java/com/noop/ui/TodayScreen.kt"
-        today = audit._mask_comments((ROOT / today_relative).read_text(encoding="utf-8"))
-        self.assertNotIn("domain.label", today, "Home score names must be resolved from Android resources")
-
         guide_relative = "android/app/src/main/java/com/noop/ui/ScoringGuideScreen.kt"
         findings = [
             (guide_relative, line, literal)
@@ -250,30 +238,12 @@ class HomeLocalizationTest(unittest.TestCase):
         ]
         self.assertEqual([], findings, "Raw Android score-explainer copy:\n" + _format_findings(findings))
 
-    def test_android_home_score_labels_and_empty_states_fit_localized_copy(self) -> None:
-        source = (ROOT / "android/app/src/main/java/com/noop/ui/TodayScreen.kt").read_text(encoding="utf-8")
-        self.assertIn("text = domainLabel.uppercase()", source)
-        self.assertIn(".padding(horizontal = Metrics.space16)", source)
-        self.assertIn("minScale = 0.7f", source)
-        self.assertIn("private fun RingNoData(diameter: Dp)", source)
-        self.assertIn("maxLines = 2", source)
-        self.assertIn("overflow = TextOverflow.Clip", source)
-        self.assertNotIn("Text(domainLabel.uppercase()", source)
-        self.assertNotIn("private fun RingNoData()", source)
-
     def test_android_section_header_trailing_copy_does_not_squeeze_title(self) -> None:
         source = (ROOT / "android/app/src/main/java/com/noop/ui/Components.kt").read_text(encoding="utf-8")
         section_header = source.split("fun SectionHeader(", 1)[1].split("// MARK: - StrandTone", 1)[0]
         self.assertIn("if (overline != null || trailing != null)", section_header)
         self.assertIn("Text(title, style = NoopType.title2", section_header)
         self.assertLess(section_header.index("if (trailing != null)"), section_header.index("Text(title"))
-
-    def test_android_today_source_counts_use_two_plural_resources(self) -> None:
-        relative = "android/app/src/main/java/com/noop/ui/TodayScreen.kt"
-        source = audit._mask_comments((ROOT / relative).read_text(encoding="utf-8"))
-        self.assertIn("R.plurals.today_source_days", source)
-        self.assertIn("R.plurals.today_source_workouts", source)
-        self.assertNotIn("R.string.today_source_counts", source)
 
     def test_android_analytics_stays_free_of_ui_resources(self) -> None:
         source = (ROOT / "android/app/src/main/java/com/noop/analytics/ReadinessEngine.kt").read_text(encoding="utf-8")
@@ -324,25 +294,8 @@ class HomeLocalizationTest(unittest.TestCase):
         }
         self.assertEqual({}, {key: (strings.get(key), value) for key, value in expected.items() if strings.get(key) != value})
 
-    def test_android_today_chrome_and_click_labels_are_resource_backed(self) -> None:
-        relative = "android/app/src/main/java/com/noop/ui/TodayScreen.kt"
-        source = audit._mask_comments((ROOT / relative).read_text(encoding="utf-8"))
-        patterns = {
-            "raw SectionHeader/Overline": re.compile(r"\b(?:SectionHeader|Overline)\s*\(\s*\""),
-            "raw onClickLabel": re.compile(r"\bonClickLabel\s*=\s*\""),
-        }
-        findings = []
-        for kind, pattern in patterns.items():
-            findings.extend(
-                (relative, source.count("\n", 0, match.start()) + 1, kind)
-                for match in pattern.finditer(source)
-            )
-        self.assertEqual([], findings, "Raw Today chrome/a11y copy:\n" + _format_findings(findings))
-
     def test_android_home_display_formatting_is_not_pinned_to_us_locale(self) -> None:
-        display_files = ANDROID_INDIRECT_COPY_FILES | ANDROID_DISPLAY_HELPERS | {
-            "android/app/src/main/java/com/noop/ui/TodayScreen.kt",
-        }
+        display_files = ANDROID_INDIRECT_COPY_FILES | ANDROID_DISPLAY_HELPERS
         findings = []
         for relative in sorted(display_files):
             source = audit._mask_comments((ROOT / relative).read_text(encoding="utf-8"))
@@ -351,11 +304,6 @@ class HomeLocalizationTest(unittest.TestCase):
                 for match in re.finditer(r"\b(?:java\.util\.)?Locale\.US\b", source)
             )
         self.assertEqual([], findings, "US-pinned Android Home display formatting:\n" + _format_findings(findings))
-
-    def test_android_source_joiner_preserves_spaces_through_aapt(self) -> None:
-        root = ET.parse(ROOT / "android/app/src/main/res/values/strings.xml").getroot()
-        node = next(n for n in root.findall("string") if n.attrib.get("name") == "today_source_joiner")
-        self.assertEqual('" + "', node.text, "Quote source_joiner so aapt preserves both spaces")
 
     def test_android_home_resources_cover_focus_locales(self) -> None:
         used = set(ANDROID_HOME_SHELL_RESOURCES)
@@ -378,30 +326,12 @@ class HomeLocalizationTest(unittest.TestCase):
                 if node.tag in {"string", "plurals"}
             }
             missing.extend(f"{lang}: {name}" for name in sorted(used - names))
+        # Every offered language is checked; a gap the translation backlog already lists is known debt the
+        # i18n gate tracks per key (Tools/i18n_backlog.json), so only an untracked gap fails here.
+        tracked = {f"{key[2]}: {key[3]}" for key in audit.load_backlog()
+                   if key[0] == "missing" and key[1] == audit.ANDROID_CATALOG}
+        missing = [item for item in missing if item not in tracked]
         self.assertEqual([], missing, "Missing Android Home resources:\n" + "\n".join(missing))
-
-    def test_android_home_locale_context_values_are_natural_and_complete(self) -> None:
-        expected = {
-            "pl": {
-                "l10n_today_screen_no_cardio_load_yet_effort_builds_e952006c":
-                    "Nie ma jeszcze obciążenia kardio. Wysiłek zwiększa się, gdy tętno osiągnie strefę wysiłku (około 50% rezerwy tętna). Spokojny dzień szczerze odczytuje się w pobliżu zera.",
-            },
-            "zh": {
-                "l10n_today_screen_edit_key_metrics_f95e61a4": "编辑关键指标",
-                "l10n_today_screen_no_new_nights_from_your_strap_for_stale_days_8863bcfe":
-                    "你的手环已有 %1$d 天没有记录到新的夜间数据。请检查它是否已连接并正在保存数据。",
-            },
-            "pt-rPT": {"l10n_today_screen_synthesis_876bc749": "SÍNTESE"},
-            "es": {"l10n_today_screen_unitformatter_effortdisplay_strain_effortscale_effort_53dbd951": "%1$s Esfuerzo"},
-        }
-        mismatches = {}
-        for directory, locale_values in expected.items():
-            root = ET.parse(ROOT / f"android/app/src/main/res/values-{directory}/strings.xml").getroot()
-            strings = {node.attrib["name"]: node.text or "" for node in root.findall("string")}
-            for key, value in locale_values.items():
-                if strings.get(key) != value:
-                    mismatches[f"{directory}:{key}"] = (strings.get(key), value)
-        self.assertEqual({}, mismatches)
 
     def test_apple_home_has_no_audit_findings(self) -> None:
         findings, _ = audit.scan_ios()
@@ -486,10 +416,11 @@ class HomeLocalizationTest(unittest.TestCase):
     def test_apple_liquid_runtime_copy_and_pt_terms_are_localized(self) -> None:
         source = (ROOT / "Strand/Liquid/LiquidTodayView.swift").read_text(encoding="utf-8")
         self.assertIn(
-            'private var stressText: String { stress.map { String(Int($0.rounded())) } ?? String(localized: "Calibrating") }',
+            'private var stressText: String { stress.map { "\\(StressTrace.formatLevel($0)) / 3" } ?? String(localized: "Calibrating") }',
             source,
         )
-        self.assertIn('return "\\(base) · \\(String(localized: \"Charging\"))"', source)
+        # The strap-battery "· Charging" line lived in Liquid's Data Sources card, which the Liquid Today
+        # redesign removed from Today (6f6068672); the battery screen keeps the localized word.
 
         strings = audit.load_catalog(ROOT / "Strand/Resources/Localizable.xcstrings")["strings"]
         expected = {
@@ -525,8 +456,10 @@ class HomeLocalizationTest(unittest.TestCase):
         self.assertNotIn("LocalizedStringKey(s.detail)", today)
 
         self.assertIn("badge: Self.whoopBrandName", today)
-        self.assertIn('case .nutritionCsv: return String(localized: "Nutrition")', today)
-        self.assertIn('case .localCache: return String(localized: "Cached")', today)
+        # The provider names come from the core (`ScoreProvenance.label`); the words that are not names are
+        # still translated here.
+        self.assertIn('case .nutrition: return String(localized: "Nutrition")', today)
+        self.assertIn('case .cached: return String(localized: "Cached")', today)
 
         strings = audit.load_catalog(ROOT / "Strand/Resources/Localizable.xcstrings")["strings"]
         for key in (
@@ -575,13 +508,18 @@ class HomeLocalizationTest(unittest.TestCase):
         ]
         joined = "\n".join(values)
         self.assertNotIn("Erholungherz", joined)
+        self.assertNotIn("Rest-HF", joined)        # the resting pulse is the Ruhepuls, never the score
         self.assertNotIn("Erholungqualität", joined)
         self.assertNotIn("Erholung- und Live-Herzfrequenz", joined)
         for key, expected in {
-            "Charge": "Energie",
-            "Effort": "Belastung",
-            "Rest": "Erholung",
-            "How Rest is calculated": "So wird Erholung berechnet",
+            # The owner named these on 2026-11-19 to keep English names, and on 2026-12-07 chose WHOOP's: Recovery,
+            # Strain and Sleep in every language. Each German word for them is already the translation of a general
+            # concept in this same app ("Erholung" renders "recovery" in some 200 strings, "Belastung" renders "load"),
+            # so the German words live only in the opt-in `ScoreNames` table, never in the default catalogue.
+            "Charge": "Recovery",
+            "Effort": "Strain",
+            "Rest": "Sleep",
+            "How Rest is calculated": "So wird Sleep berechnet",
         }.items():
             self.assertEqual(expected, strings[key]["localizations"]["de"]["stringUnit"]["value"])
 
@@ -592,10 +530,16 @@ class HomeLocalizationTest(unittest.TestCase):
         self.assertIn("localizedDayCount", today)
         self.assertIn("localizedSleepCount", today)
         self.assertIn("localizedWorkoutCount", today)
+        # Chinese has a single plural category (CLDR `other`), so a plain translated value is complete there.
+        single_form = {"zh-Hans", "zh-Hant"}
         for key in ("%lld days", "%lld sleeps", "%lld workouts"):
-            for lang in ("en", *audit.LANGS, "it"):
+            for lang in ("en", *audit.LANGS):
                 localization = strings[key].get("localizations", {}).get(lang, {})
                 plural = localization.get("variations", {}).get("plural", {})
+                if lang in single_form and not plural:
+                    self.assertEqual("translated", localization.get("stringUnit", {}).get("state"),
+                                     f"{lang}: {key} untranslated")
+                    continue
                 self.assertIn("one", plural, f"{lang}: {key} missing singular")
                 self.assertIn("other", plural, f"{lang}: {key} missing plural")
 

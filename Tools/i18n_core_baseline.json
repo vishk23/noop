@@ -1,0 +1,329 @@
+{
+  "about": ["English sentences in the shared core's own sources (Packages/StrandCore, StrandAnalytics,", "StrandTraining, StrandImport, NoopCoreJNI) that are neither String(localized:) nor a catalog key", "the UI translates. Keyed by file and literal text, never by line. May only SHRINK. Move a site", "to String(localized:) with every language, return a state the UI translates, or mark text that", "never reaches a screen with `// i18n: ignore <why>` (see docs/fork/i18n/README.md)."],
+  "sites": {
+    "Packages/NoopCoreJNI/Sources/NoopCore/CoreGoalEditor.swift": [
+      "Anything more personal? (optional)"
+    ],
+    "Packages/NoopCoreJNI/Sources/NoopCore/CoreGoalOnboarding.swift": [
+      "Anything more personal? (optional)"
+    ],
+    "Packages/NoopCoreJNI/Sources/NoopCore/CoreGoalReview.swift": [
+      "A routine this draft wanted to update no longer exists.",
+      "Every selected routine must support at least one goal.",
+      "The goal this draft wanted to update no longer exists.",
+      "This draft is no longer waiting for review.",
+      "You already have %lld active goals. Close or set one aside first."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/BehaviorInsights.swift": [
+      "On days you logged ‘\\(…)’, \\(…) was \\(…) "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/BreathProtocolCatalog.swift": [
+      "About 15 minutes for a few rounds.",
+      "Pick a length that feels safe.",
+      "Short rounds (about 30–60s) with rests.",
+      "Short rounds only.",
+      "Start around 10 minutes.",
+      "Try about 10 minutes.",
+      "Up to 15 minutes; ease off if strained."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/CircadianEngine.swift": [
+      "Get bright light early after waking and keep the evening dim - this nudges your ",
+      "Get bright light in the evening and go easy on bright morning light - this nudges ",
+      "No meaningful body-clock shift needed - you're about aligned.",
+      "Shifting your clock \\(…) h \\(…), about ",
+      "Your body clock looks \\(…).",
+      "Your rhythm is hard to read right now - keep wearing it for a clearer picture."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/CoachSuggestions.swift": [
+      "Active recovery only today — what should I do?",
+      "Green light — how hard can I push today?",
+      "Have I done enough today, or push more?",
+      "How's my recovery trending this week?",
+      "I slept poorly — how do I recover today?",
+      "Quality over volume today — plan my session",
+      "Why is my HRV trending down?"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/ConnectionReadout.swift": [
+      " CLOCK-WARNING (newest banked record \\(…)d behind wall; strap clock reset or history stale)",
+      " FUTURE-DATED (strap clock ahead of wall)",
+      " RTC-EPOCH (strap clock reads 1970/71, never set; charge to 100% and reconnect so it latches)",
+      "Charge the strap to 100% and reconnect so the clock latches.",
+      "Link epitaph: up \\(…)ms, inbound \\(…) frames / ",
+      "Strap clock reads 1970/71 (never set since its last reset), so it is not banking history. ",
+      "The strap is already charged, so charging again will not change this. Export a strap "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/CyclePhaseEngine.swift": [
+      "Around your mid-cycle shift - temperature is turning.",
+      "Follicular range - temperature sitting at your baseline.",
+      "Learning your pattern - keep wearing it overnight.",
+      "Learning your pattern from your nightly temperature - keep wearing it overnight.",
+      "Luteal range - temperature is running above your baseline.",
+      "No clear pattern yet.",
+      "No clear temperature pattern yet - this can happen with irregular cycles, ",
+      "Your temperature shift came at a different time than your logged date - "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/DoseResponseEngine.swift": [
+      "Each extra unit tends to line up with about \\(…) \\(…) \\(…) for you ",
+      "Each extra unit typically lines up with about \\(…) \\(…) \\(…) ",
+      "In your data so far, this doesn't move your \\(…) the way it typically "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/EnergyValidation.swift": [
+      "Apple Watch comparator missing for \\(…) holdout rows",
+      "NOOP \\(…) WAPE exceeds \\(…)",
+      "NOOP absolute bias exceeds \\(…)",
+      "NOOP interval coverage \\(…) is outside the registered range",
+      "NOOP is outside the Apple Watch non-inferiority margin",
+      "NOOP overall WAPE exceeds \\(…)",
+      "NOOP uncertainty intervals missing"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/FitnessAgeEngine.swift": [
+      "Add it in Settings",
+      "Optional - sharpens VO₂max"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/GuidedCaptureProgress.swift": [
+      "Capture complete. Tap Report to export.",
+      "Captured \\(…) of \\(…) nights. Wear it again tonight.",
+      "No data last night. Wear the strap tonight to continue."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/IllnessSignalEngine.swift": [
+      "A few signals are mildly up (\\(…)). Nothing alarming - worth a calmer ",
+      "Heads-up - your body looks strained. \\(…). With \\(…), consider ",
+      "Nothing notable - your signals look like your normal range.",
+      "On-device estimate - not a diagnosis.",
+      "Rest up - you logged feeling unwell, and your numbers agree. \\(…)",
+      "Rest up - you logged feeling unwell. Take it easy today. \\(…)",
+      "Some signals are up",
+      "Some signals are up (\\(…)), but you logged \\(…) - likely that, ",
+      "Still learning your baseline - keeping an eye out."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/LivePersistTrace.swift": [
+      " Re-buffered for the next cadence.",
+      "Live persist FAILED on \\(…) — \\(…)\\(…) (hr=\\(…) rr=\\(…))."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/MeasuredVO2.swift": [
+      "Watch readings tend to be lower than a lab test for many people."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/ReadinessEngine.swift": [
+      "Wear the strap for a few nights and your readiness read will appear here."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/RecoveryScorer+Trace.swift": [
+      "Easing DETECTED ONLY, not applied: the score above is unchanged)"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/RhythmExport.swift": [
+      "NOOP Rhythm export — experimental wellness visualization, NOT a diagnosis. Not an ECG and ",
+      "Share with a qualified professional if you wish; in an emergency, contact your local emergency service."
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/SleepStager.swift": [
+      "REM-funnel: \\(…) sleep-epochs, classify=\\(…) rem, "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/SpotHrvReading.swift": [
+      " On a WHOOP 5.0/MG the intervals come from the optical pulse signal, which is ",
+      "Take it seated, still, and at a consistent time of day for comparable numbers, and ",
+      "This is a spot reading over a short, still capture, not your overnight HRV baseline. "
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/StepsEstimateEngine.swift": [
+      "Calibrated by hand",
+      "Connect your phone's step count to estimate steps",
+      "Estimated from \\(…) day\\(…) your phone also counted",
+      "Need \\(…) more day\\(…) where your phone also counted steps"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/TestModeRegistry.swift": [
+      "Any awake-but-still windows in bed?",
+      "Any battery-saver apps running?",
+      "Any shift work, night shifts or time-zone travel in this window?",
+      "Circadian & Body Clock",
+      "Did you charge during the capture?",
+      "Did you start it manually or expect auto-detect?",
+      "Did you wear it through the day as well as at night?",
+      "Import & Data Ingest",
+      "Is Apple Health / Health Connect also feeding sleep?",
+      "Is another app feeding HRV to Apple Health / Health Connect?",
+      "Is another phone or the WHOOP app paired to the strap right now?",
+      "Is another phone paired to the strap?",
+      "Is the official WHOOP app installed?",
+      "Recent recalibration? Is Apple Health / Health Connect feeding HRV?",
+      "Shift work or an unusual schedule?",
+      "Turn this on if Charge looks wrong, to see which term moved it.",
+      "Turn this on if HRV reads nil or looks off, to see the clean beats.",
+      "Turn this on if a file import dropped rows or came in wrong.",
+      "Turn this on if a screen looks wrong or feels laggy, then grab a shot.",
+      "Turn this on if a workout went missing or auto-detect didn't fire.",
+      "Turn this on if the strap keeps dropping or won't finish a sync.",
+      "Turn this on if your step count looks off versus your phone.",
+      "Wear it a few days so we can fit your real discharge slope.",
+      "Wear it a few nights so we can see which gate kept or dropped each sleep run.",
+      "Wear it a week so we can see the activity profile, the cosinor fit and which gate kept or dropped it.",
+      "What did your phone or another tracker report for the same day?",
+      "What screen, and what looked or felt wrong (laggy/clipped)?",
+      "When did you charge the strap?",
+      "Which app/format, and what did you expect to import?",
+      "Your actual sleep, wake and out-of-bed times?",
+      "Your usual sleep and wake times during the capture?"
+    ],
+    "Packages/StrandAnalytics/Sources/StrandAnalytics/WeeklyDigest.swift": [
+      "A steady week: Rest held even (±\\(…) pts) and nothing moved much.",
+      "A steady week: no metric moved meaningfully from last week.",
+      "Effort and Charge tracked together this week: a sustainable load.",
+      "Last week only had \\(…) \\(…) of data, so week-over-week ",
+      "Only \\(…) \\(…) into this week so far, too early to ",
+      "You carried more Charge than you spent this week: there's room to push if you want it.",
+      "Your Effort outpaced your Charge this week: you leaned into the red. Watch for a recovery dip."
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Acknowledgements.swift": [
+      "Absolute skin temperature on import, beat-to-beat intervals and nightly vitals in Apple Health",
+      "Cheaper strap clock readout",
+      "Config read-back check",
+      "Connect failure message",
+      "Cryptographic primitives. Copyright Apple Inc. and the Swift project authors.",
+      "Day cycle on an early bedtime",
+      "Deleted-nights list, sync reminder, SDNN guard, wind-down sleep need, skin temperature once and in your unit, translations",
+      "Exercise media (images and animations)",
+      "Exercise names, body parts, equipment, targets, muscle groups and instructions via hasaneyldrm/exercises-dataset. MIT licence.",
+      "ExerciseDB v1 exercise data",
+      "Gaps in an ECG placed by the strap's clock, beats on the strip and the comparison of readings (ideas)",
+      "German wording corrected across both catalogues",
+      "Health Connect permissions",
+      "Italian WHOOP exports",
+      "Liquid clocks stand down when still, a short last sleep stretch is kept",
+      "Mac menu-bar redraws",
+      "Maximum heart rate resolver",
+      "MuscleMap body geometry",
+      "No sleep merge across a data gap",
+      "No startup zero heart rate",
+      "Offload data-loss fixes, Bluetooth power-off teardown, deep-sleep onset hold, delete versus re-score, trained sleep-stage model (Lab)",
+      "On-device inference for the coach's memory index (iPhone). Copyright (c) 2023-2026 The ggml authors.",
+      "On-device text embedding model for the coach's memory index (iPhone). Nomic AI.",
+      "Reads export archives during import. Copyright (c) 2017-2025 Thomas Zoechling.",
+      "Renders the coach's replies. Copyright (c) 2020 Guillermo Gonzalez.",
+      "Respiratory-rate grid, off-wrist sleep cut, an offload data-loss path",
+      "Restore rollback through the WAL",
+      "SQLite database layer. Copyright (C) 2015-2024 Gwendal Roué.",
+      "Sleep marks through Shortcuts, DST tests, gravity witness, workout edits shown before the rescore",
+      "Strap model stamped only after a scan accepts it",
+      "The WHOOP MG ECG reading flow, ported from release v0.10.0. Copyright (c) 2026 OpenStrap.",
+      "Trends report on the phone",
+      "Used for the Exercise Library's muscle picker. melihcolpan / repository contributors, MIT licence.",
+      "Used for the Strength screen's muscle load map. Copyright (c) 2022 ELABBASSI Hicham, MIT licence.",
+      "Weekly sets per muscle (idea), recent naps for the coach"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Backfiller.swift": [
+      "Backfill: #1007 \\(…)/\\(…) sampled frame(s) all-zero (empty payload) - hex dump skipped",
+      "Backfill: \\(…) frame(s) this chunk carried no sensor records (strap console/diagnostic output) — normal, nothing to persist (trim=\\(…)).",
+      "Backfill: \\(…) undecodable sensor record(s) of \\(…) frame(s) (trim=\\(…)) — archiving raw bytes before ack (CRC/unmapped layout).",
+      "Backfill: dropped record(s) with an implausible timestamp (trim=\\(…))\\(…) — the strap's clock is wrong (records dated far in the past or future), so those samples were skipped rather than misfiled onto the wrong day. Fully charge and reconnect the strap so its clock re-syncs.",
+      "Backfill: failed to enqueue raw batch (trim=\\(…)): \\(…) — holding ack so the strap re-sends this chunk; raw capture must be durable before the trim advances.",
+      "Backfill: failed to persist decoded rows (trim=\\(…)): \\(…) — holding ack so the strap re-sends this chunk; history won't advance until the write succeeds.",
+      "Backfill: failed to write strap_trim cursor (trim=\\(…)): \\(…) — holding ack so the strap re-sends this chunk; history won't advance until the cursor write succeeds.",
+      "Backfill: hex dumps capped at \\(…) frame(s) while this connection lasts ",
+      "Backfill: historical records use layout v\\(…)",
+      "Backfill: no history to offload (trim=0xFFFFFFFF) and the strap's last wrist event was WRIST_OFF - an off-wrist strap may have nothing new to bank, so this is not read as a clock or charge state.",
+      "Backfill: persist stalled earlier this session — NOT acking trim=\\(…) so the strap can't trim past un-stored history. Reconnect once the store is healthy (#57).",
+      "Backfill: reached the end of available history (trim=0xFFFFFFFF) - caught up after persisting \\(…) row(s) this run. Nothing more to offload.",
+      "Backfill: reached the end of available history (trim=0xFFFFFFFF) - caught up; the strap handed over its banked history earlier this sync. Nothing more to offload.",
+      "Backfill: rejected frame[\\(…)] \\(…)B: \\(…)",
+      "Backfill: rejected-frame archive failed (trim=\\(…)) — holding ack so the strap re-sends.",
+      "Backfill: rows landed on \\(…)",
+      "Backfill: session persisted \\(…) rows (\\(…) with motion, \\(…) skin-temp) across \\(…) night(s).",
+      "Backfill: strap reported \\(…) with an implausible own-timestamp \\(…) (\\(…) vs now) — the strap's RTC reset to a wrong base (#324/#928); this is the ground-truth cause of the future-dated banking, not a NOOP decode bug.",
+      "Backfill: strap reported no flash cursor (trim=0xFFFFFFFF) - it has no banked history to offload. This is a clock/charge state on the strap, not a decode problem; fully charge it and reconnect so it starts banking.",
+      "Backfill: the database was replaced by a restore — NOT acking trim=\\(…); quit and reopen NOOP so the strap re-sends this history.",
+      "Backfill: the offload session ended while chunk trim=\\(…) was in progress; ",
+      "Backfill: the strap reported a record dated about \\(…) day(s) in the FUTURE - its clock (RTC) is corrupt, not a NOOP problem. Those records can't be filed onto the right day. Fully charge the strap to 100% and reconnect so it re-syncs its clock; if it persists, forget and re-pair the strap.",
+      "Backfill: the strap sent \\(…) record(s) of packet type \\(…), which this ",
+      "Backfill: this sync banked nothing and the strap's newest stored record is about \\(…) day(s) old. If you have worn it since then, it has stopped saving history to its flash. NOOP already re-sends the clock on every connect, so charging alone may not be enough: charge to 100% and reconnect, then use Restart strap in Devices, and if that does not help forget and re-pair. If the official WHOOP app is also missing these days, the strap is the cause and not NOOP.",
+      "Backfill: unmapped type \\(…) first frame \\(…)B: \\(…)",
+      "Historical records use firmware layout v\\(…), which NOOP doesn't decode yet: those records carry no heart rate or motion, so any night made only of them can't be staged from the strap. A strap emitting a mix of layouts still stages the nights it can. Please report this (issue #1992).",
+      "Historical records use firmware layout v\\(…). NOOP decodes it, but these records carry no per-second heart rate and no motion (they hold raw sensor channels nothing scores yet), so any night made only of them can't be staged from the strap. A strap emitting a mix of layouts still stages the nights it can. Please report this (issue #1992).",
+      "Historical records use firmware layout v\\(…): a flash-banked ECG reading. NOOP stores these records whole and reads nothing from them (issue #752) - no rhythm interpretation, no alerts. Nothing is missing and nothing needs reporting."
+    ],
+    "Packages/StrandCore/Sources/StrandCore/BackupArchive.swift": [
+      "Couldn't create the rollback copy.",
+      "Couldn't finish the rollback copy: \\(…).",
+      "Couldn't open the current database for the rollback copy.",
+      "Couldn't start the rollback copy: \\(…)."
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Collector.swift": [
+      "Collector.ingest: threaded ParsedFrame != fresh parse (#47 parse-once invariant)"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/DailyAnalysis.swift": [
+      "Dedup(#1284): dropped \\(…) kept \\(…) - heal",
+      "Dedup(#899): removed \\(…) overlapping duplicate sleep ",
+      "Dedup(#899): swept \\(…) device id(s), removed ",
+      "Heal(#547): purged \\(…) raw + \\(…) computed row(s) with implausible (bad-clock) timestamps; rescoring the real days."
+    ],
+    "Packages/StrandCore/Sources/StrandCore/ExerciseDBProviderClient.swift": [
+      "Exercise data: ExerciseDB V1 / AscendAPI — oss.exercisedb.dev."
+    ],
+    "Packages/StrandCore/Sources/StrandCore/ExerciseMediaPack.swift": [
+      "Gym visual (gymvisual.com)"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Food/FoodDemoSeed.swift": [
+      "High Protein Pudding Vanilla",
+      "High Protein Pudding Vanille",
+      "Porridge mit Beeren",
+      "Porridge with berries"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Food/FoodNutrientReport.swift": [
+      "EFSA (EPA plus DHA)",
+      "EFSA (phytate 600 mg)",
+      "Reynolds 2019, EFSA 25 g"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Food/FoodOnline.swift": [
+      "NOOP-Forge/1 (offline-first health app; food search)"
+    ],
+    "Packages/StrandCore/Sources/StrandCore/Journal/JournalCleanup.swift": [
+      "Catalogue (id | English name | category | records):",
+      "You set up one entry in a habit journal from the person's own sentence. Write exactly one line and nothing else:\nENTRY <category> | <captures> | <unit> | <morning|evening> | <daily|mostlySame> | <short name in the app language>\n\n<category> is one of the listed categories. <captures> is a comma list of amount, time, duration, scale, or - for a plain yes/no. <unit> is one of mg, g, ug, iu, ml, drinks, minutes, or - when nothing is measured. Ask in the evening for things done before sleep, otherwise in the morning. mostlySame is for things that rarely change (being single, living situation). The name is short, without a question mark.\nIf the sentence describes something the catalogue already has, write instead:\nCATALOGUE <catalogue id>",
+      "You sort the questions of one person's habit journal onto a fixed catalogue. The person imported them from another app; they may be in any language and are worded as questions. You get the catalogue (id, English name, category, what it records) and a numbered list of questions the catalogue table did not recognise.\n\nFor every numbered question write exactly one line, and nothing else:\nMAP <number> <catalogue id> [low|high]\nNEW <number> <category> <captures> <unit> | <name in the app language> | <name in English>\nSAME <number> <other number>\nSKIP <number>\n\nRules:\n- MAP when the question asks the same thing as a catalogue entry, in any language or wording.\n- The three feelings (mood, tension, energy) are scales. A yes/no question about a feeling maps to its end: \"felt down\" is MAP mood low, \"stressed\", \"anxious\", \"irritable\" or \"nervous\" is MAP tension high, \"full of energy\" or \"felt rested\" is MAP energy high. Never write low or high for anything else.\n- \"Late\" is part of the entry, not a new one: late caffeine is caffeine_late, eating late is late_meal.\n- Different supplements, nutrients, substances or activities are different entries: magnesium is not zinc, fat is not carbohydrates, meat is not caffeine, reading in bed is not screen time in bed. A shared sentence frame (\"Did you take ...?\", \"Hast du ... eingenommen?\") is never a reason to match.\n- Medication only matches medication with the same active ingredient.\n- NEW only when nothing in the catalogue fits. <category> is one of the catalogue categories. <captures> is a comma list of amount, time, duration, scale, or - for a plain yes/no. <unit> is one of mg, g, ug, iu, ml, drinks, minutes, or - when nothing is measured. Names are short, without a question mark.\n- SAME when two numbered questions are one habit and nothing in the catalogue fits; the first follows the second.\n- SKIP when the question is not a habit or circumstance worth keeping.\nNever invent an id or a number, never write prose."
+    ],
+    "Packages/StrandImport/Sources/StrandImport/ImportModels.swift": [
+      "Expected a folder or .zip: \\(…)",
+      "Export contained no usable data: \\(…)",
+      "File not found: \\(…)",
+      "Required entry not found: \\(…)",
+      "XML parse failed: \\(…)"
+    ],
+    "Packages/StrandImport/Sources/StrandImport/LabReportTextImport.swift": [
+      "C reactive protein"
+    ],
+    "Packages/StrandImport/Sources/StrandImport/LiftProgramSheetImporter.swift": [
+      "The sheet is larger than a program can be, so only the first "
+    ],
+    "Packages/StrandImport/Sources/StrandImport/MarkerCatalog.swift": [
+      "From your own report (optional)"
+    ],
+    "Packages/StrandImport/Sources/StrandImport/WearableExportImporter.swift": [
+      "CSV, and import that instead.",
+      "That file is Oura's raw heart-rate log, which has no daily sleep or recovery values to "
+    ],
+    "Packages/StrandTraining/Sources/StrandTraining/ExerciseAnatomyCatalog.swift": [
+      "Barbell Bench Press",
+      "Bulgarian Split Squat",
+      "Dumbbell Bench Press",
+      "Rear Delt Fly",
+      "Seated Cable Row"
+    ],
+    "Packages/StrandTraining/Sources/StrandTraining/PlanBuilder.swift": [
+      "Five day plan",
+      "Full body A",
+      "Full body B",
+      "Full body C",
+      "Full body plan",
+      "Push, pull and legs plan",
+      "Upper and lower plan"
+    ],
+    "Packages/StrandTraining/Sources/StrandTraining/TrainingCatalog.swift": [
+      "Barbell Bench Press",
+      "Bulgarian Split Squat",
+      "Full Body A",
+      "Full Body B",
+      "Incline Dumbbell Press",
+      "Seated Cable Row"
+    ],
+    "Packages/StrandTraining/Sources/StrandTraining/TrainingProgramCatalog.swift": [
+      "Body weight plan",
+      "Sessions take turns: A, B, A one week, then B, A, B the next. A missed session ",
+      "Sessions take turns: A, B, A one week, then B, A, B the next. The last set of "
+    ]
+  }
+}

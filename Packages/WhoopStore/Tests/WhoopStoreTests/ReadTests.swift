@@ -20,6 +20,47 @@ final class ReadTests: XCTestCase {
         return store
     }
 
+    func testStreamingMeasuredAndOpticalHeartRatePreservesEachSecond() async throws {
+        let store = try await WhoopStore.inMemory()
+        try await store.upsertDevice(id: "dev1", mac: nil, name: nil)
+        let measured = HRSample(ts: 20, bpm: 96)
+        let ppg = [30, 20, 10].map { PpgHrSample(ts: $0, bpm: 81, conf: 0.8) }
+        _ = try await store.insert(Streams(hr: [measured], ppgHr: ppg), deviceId: "dev1")
+        let expected = [HRSample(ts: 10, bpm: 81), measured, HRSample(ts: 30, bpm: 81)]
+        for limit in [0, 1, 2, Int.max] {
+            let rows = try await store.hrSamples(deviceId: "dev1", from: 10, to: 30, limit: limit)
+            XCTAssertEqual(rows, Array(expected.prefix(limit)))
+        }
+        let empty = try await store.hrSamples(deviceId: "dev1", from: 21, to: 29, limit: 100)
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    /// Stored optical estimates are REAL: the merged read rounds them half away from zero into the Int domain,
+    /// keeps the measured beat at a shared second, honours both inclusive bounds and stays inside one device.
+    func testMergedHeartRateRoundsOpticalValuesAndKeepsBoundsAndDevice() async throws {
+        let store = try await WhoopStore.inMemory()
+        try await store.upsertDevice(id: "dev1", mac: nil, name: nil)
+        try await store.upsertDevice(id: "other", mac: nil, name: nil)
+        _ = try await store.insert(Streams(hr: [HRSample(ts: 102, bpm: 70), HRSample(ts: 105, bpm: 71)]),
+                                   deviceId: "dev1")
+        _ = try await store.insert(Streams(hr: [HRSample(ts: 103, bpm: 99)]), deviceId: "other")
+        try await store.registryWriter.write { db in
+            for (ts, bpm) in [(100, 80.4), (101, 80.5), (102, 55.0), (103, 80.6), (104, 79.49), (106, 90.0)] {
+                try db.execute(sql: "INSERT INTO ppgHrSample (deviceId, ts, bpm, conf) VALUES ('dev1', ?, ?, 0.9)",
+                               arguments: [ts, bpm])
+            }
+            try db.execute(sql: "INSERT INTO ppgHrSample (deviceId, ts, bpm, conf) VALUES ('other', 101, 40.0, 0.9)")
+        }
+        let all = try await store.hrSamples(deviceId: "dev1", from: 100, to: 106, limit: .max)
+        XCTAssertEqual(all, [HRSample(ts: 100, bpm: 80), HRSample(ts: 101, bpm: 81), HRSample(ts: 102, bpm: 70),
+                             HRSample(ts: 103, bpm: 81), HRSample(ts: 104, bpm: 79), HRSample(ts: 105, bpm: 71),
+                             HRSample(ts: 106, bpm: 90)])
+        let inner = try await store.hrSamples(deviceId: "dev1", from: 101, to: 105, limit: .max)
+        XCTAssertEqual(inner.map(\.ts), [101, 102, 103, 104, 105], "both bounds inclusive")
+        let firstThree = try await store.hrSamples(deviceId: "dev1", from: 100, to: 106, limit: 3)
+        XCTAssertEqual(firstThree, Array(all.prefix(3)), "the limit keeps the oldest across both tables")
+    }
+
     func testHrSamplesRangeOrderLimitAndDeviceScope() async throws {
         let store = try await seeded()
         let all = try await store.hrSamples(deviceId: "dev1", from: 0, to: 1000, limit: 100)
@@ -148,11 +189,19 @@ final class ReadTests: XCTestCase {
         // sample is 62, so a Max taken off the means understates the busiest moment. The extremes are
         // asserted beside the mean here so a query that stopped carrying them fails rather than silently
         // handing the card the mean again.
-        XCTAssertEqual(buckets, [HRBucket(ts: 0, bpm: 60, minBpm: 60, maxBpm: 60),
-                                 HRBucket(ts: 200, bpm: 61.5, minBpm: 61, maxBpm: 62)])
+        XCTAssertEqual(buckets, [HRBucket(ts: 0, bpm: 60, minBpm: 60, maxBpm: 60, sampleSeconds: 1),
+                                 HRBucket(ts: 200, bpm: 61.5, minBpm: 61, maxBpm: 62, sampleSeconds: 2)])
         // The decoy on "other" (ts200, bpm99) must never bleed into dev1's bucket.
         let other = try await store.hrBuckets(deviceId: "other", from: 0, to: 1000, bucketSeconds: 200)
-        XCTAssertEqual(other, [HRBucket(ts: 200, bpm: 99, minBpm: 99, maxBpm: 99)])
+        XCTAssertEqual(other, [HRBucket(ts: 200, bpm: 99, minBpm: 99, maxBpm: 99, sampleSeconds: 1)])
+    }
+
+    // #2800: startup hr=0 or corrupt samples must not drag minBpm down to 0
+    func testHrBucketsFiltersOutZeroBpm() async throws {
+        let store = try await seeded()
+        _ = try await store.insert(Streams(hr: [HRSample(ts: 150, bpm: 0)]), deviceId: "dev1")
+        let buckets = try await store.hrBuckets(deviceId: "dev1", from: 0, to: 199, bucketSeconds: 200)
+        XCTAssertEqual(buckets, [HRBucket(ts: 0, bpm: 60, minBpm: 60, maxBpm: 60, sampleSeconds: 1)])
     }
 
     /// Both same-second beats survive the v24 key. Since #823 the read order is EMISSION order, and
@@ -381,12 +430,43 @@ final class ReadTests: XCTestCase {
         let store = try await WhoopStore.inMemory()
         let counts = try await store.storageRowCounts()
         let expected = ["hr", "rr", "events", "battery", "spo2", "skinTemp", "resp", "gravity",
-                        "steps", "ppgHr", "sleepState", "ppgWaveform", "ecgWaveform", "v18Aux", "spo2Pct"]
+                        "steps", "ppgHr", "sleepState", "ppgWaveform", "ecgWaveform", "v18Aux", "spo2Pct",
+                        "whoop4Aux"]
         XCTAssertEqual(Set(counts.keys), Set(expected),
                        "key set must match Android's WhoopRepository.storageRowCounts exactly")
         for k in expected {
             XCTAssertEqual(counts[k], 0, "\(k) starts empty in a fresh store")
         }
+    }
+
+    /// The Test Centre's fast row figures name the same tables and match the exact counts on a store nothing
+    /// was deleted from; an empty table reads zero rather than going missing.
+    func testStorageRowEstimatesMatchTheCountsOnAnAppendOnlyStore() async throws {
+        let store = try await seeded()
+        let counts = try await store.storageRowCounts()
+        let estimates = try await store.storageRowEstimates()
+        XCTAssertEqual(estimates, counts)
+        let empty = try await WhoopStore.inMemory()
+        let emptyEstimates = try await empty.storageRowEstimates()
+        XCTAssertEqual(Set(emptyEstimates.values), [0])
+    }
+
+    /// Table by table it is the same two maps the whole-store reads give, and no index past the end answers.
+    func testTableFootprintMatchesTheWholeStoreEstimates() async throws {
+        let store = try await seeded()
+        var rows: [String: Int] = [:], bytes: [String: Int] = [:]
+        for index in 0..<WhoopStore.footprintTableCount {
+            let answer = await store.tableFootprint(at: index)
+            let table = try XCTUnwrap(answer)
+            rows[table.key] = table.rows
+            if let b = table.bytes { bytes[table.key] = b }
+        }
+        let allRows = try await store.storageRowEstimates()
+        let allBytes = try await store.storageByteEstimates(rowCounts: allRows)
+        XCTAssertEqual(rows, allRows)
+        XCTAssertEqual(bytes, allBytes)
+        let past = await store.tableFootprint(at: WhoopStore.footprintTableCount)
+        XCTAssertNil(past)
     }
 
     /// The total and the breakdown are derived from ONE list, so they cannot disagree about which tables

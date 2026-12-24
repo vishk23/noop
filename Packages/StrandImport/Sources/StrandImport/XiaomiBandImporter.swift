@@ -41,7 +41,7 @@ public struct XiaomiBandImporter {
         }
 
         if days.isEmpty && sleeps.isEmpty {
-            throw ImportError.emptyExport("No Mi Fitness health rows found in \(dbURL.lastPathComponent)")
+            throw ImportError.emptyExport("No Mi Fitness health rows found") // i18n: ignore log text
         }
         return XiaomiImportResult(days: days, sleeps: sleeps, summary: Self.summarize(days: days, sleeps: sleeps))
     }
@@ -80,6 +80,7 @@ public struct XiaomiBandImporter {
             try fm.unzipItem(at: url, to: tempDir)
         } catch {
             try? fm.removeItem(at: tempDir)
+            if ImportProblem.isOutOfSpace(error) { throw error }
             throw ImportError.notAZipOrFolder(url.path)
         }
         guard let db = bestHealthDB(under: tempDir) else {
@@ -242,13 +243,22 @@ public struct XiaomiBandImporter {
         let rows = try Row.fetchAll(db, sql: """
             SELECT sid, time, value, zone_offset FROM "\(table)" WHERE deleted = 0 ORDER BY time
             """)
+        // Read every column as a raw database value and convert it here: GRDB's typed subscript stops
+        // the app with a fatal error when a value does not convert (text in `time`, a blob in `sid`),
+        // and a foreign file can hold anything. A row that does not convert is skipped.
         return rows.compactMap { row in
-            guard let time: Int = row["time"] else { return nil }
-            let json: String = row["value"] ?? ""
+            let rawTime: DatabaseValue = row["time"]
+            guard let time = Int.fromDatabaseValue(rawTime) else { return nil }
+            let rawJson: DatabaseValue = row["value"]
+            let json = String.fromDatabaseValue(rawJson) ?? ""
             guard let data = json.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
-            return RawRow(sid: row["sid"] ?? "", time: time, zoneOffset: row["zone_offset"] ?? 0, value: obj)
+            let rawSid: DatabaseValue = row["sid"]
+            let rawZone: DatabaseValue = row["zone_offset"]
+            // A zone more than a day from UTC is not a zone; it would also overflow `time + zone`.
+            let zone = Int.fromDatabaseValue(rawZone).flatMap { abs($0) <= 86_400 ? $0 : nil } ?? 0
+            return RawRow(sid: String.fromDatabaseValue(rawSid) ?? "", time: time, zoneOffset: zone, value: obj)
         }
     }
 

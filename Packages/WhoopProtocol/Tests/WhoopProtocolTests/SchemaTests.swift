@@ -52,10 +52,16 @@ final class SchemaTests: XCTestCase {
         XCTAssertEqual(imu?.axes[5].off, 1092)
         let opt = raw?.variants["1921"]
         XCTAssertEqual(opt?.kind, "optical")
-        XCTAssertEqual(opt?.configFrom, 15)
+        XCTAssertEqual(opt?.configFrom, 17)
         XCTAssertEqual(opt?.ppgOff, 42)
         XCTAssertEqual(opt?.ppgStride, 4)
-        XCTAssertEqual(opt?.ppgSamples, 419)
+        XCTAssertEqual(opt?.ppgSamples, 50)
+        XCTAssertEqual(opt?.slotFrom, 17)
+        XCTAssertEqual(opt?.slotStride, 425)
+        XCTAssertEqual(opt?.slots, 4)
+        XCTAssertEqual(opt?.slotDescLen, 25)
+        XCTAssertEqual(opt?.laneOffs, [25, 225])
+        XCTAssertEqual(opt?.trailerFrom, 1717)
     }
 
     func testLoadSchemaIsCached() {
@@ -64,5 +70,21 @@ final class SchemaTests: XCTestCase {
         let b = loadSchema()
         XCTAssertEqual(a.enums.count, b.enums.count)
         XCTAssertFalse(a.enums.isEmpty)
+    }
+
+    func testInstalledSchemaDecodesTheSameProtocolAndRejectsBrokenReplacements() throws {
+        // Exercise the explicit asset path Android uses rather than SwiftPM's generated bundle accessor.
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/WhoopProtocol/Resources/whoop_protocol.json")
+        try installSchema(from: source)
+        XCTAssertEqual(loadSchema().enumName("EventNumber", 23), "BLE_BONDED(23)")
+        XCTAssertEqual(loadSchema().packet(forType: 47)?.name, "HISTORICAL_DATA")
+
+        let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: invalid) }
+        try Data("not json".utf8).write(to: invalid)
+        XCTAssertThrowsError(try installSchema(from: invalid))
+        XCTAssertEqual(loadSchema().enumName("EventNumber", 23), "BLE_BONDED(23)",
+                       "a rejected replacement must not discard the schema already in use")
     }
 }

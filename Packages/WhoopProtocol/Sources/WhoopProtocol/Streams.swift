@@ -4,7 +4,7 @@ import Foundation
 // Phase E and WhoopStore depend on these EXACT shapes. ts is wall-clock unix seconds
 // EXCEPT inside extractStreams' inputs; the structs themselves always carry wall-clock ts.
 
-public struct HRSample: Equatable, Codable {
+public struct HRSample: Equatable, Codable, Sendable {
     public let ts: Int          // wall-clock unix seconds
     public let bpm: Int
     public init(ts: Int, bpm: Int) { self.ts = ts; self.bpm = bpm }
@@ -81,8 +81,24 @@ public enum RRSourceChannel: Int, Equatable, Codable, Sendable, CaseIterable {
 
     public var isWhoop5Transport: Bool { (5...7).contains(rawValue) }
 
+    /// WHOOP 4.0 provenance labels: type-47 history, type-40 realtime, standard 0x2A37.
+    public var isWhoop4Transport: Bool { (8...10).contains(rawValue) }
+
     /// The ring's beat trains (0x80, 0x6E, 0x60, 0x44), as opposed to a WHOOP transport.
     public var isOura: Bool { (1...4).contains(rawValue) }
+}
+
+/// Transport that delivered an R-R interval to the app.
+///
+/// WHOOP can expose the same heartbeat through its historical/proprietary stream and through the
+/// standard 0x2A37 Heart Rate service. Keeping this provenance lets the read side choose one copy in an
+/// overlap while retaining every raw measurement on disk. Raw values encode preference so an idempotent
+/// re-decode can upgrade an exact duplicate to the best-known transport. They are durable SQLite codes;
+/// never renumber an existing case after this schema ships.
+public enum RRTransport: Int, Equatable, Codable, Sendable, CaseIterable {
+    case whoopRealtime = 1
+    case whoopHistorical = 2
+    case standardHeartRate = 3
 }
 
 public struct RRInterval: Equatable, Codable {
@@ -91,6 +107,9 @@ public struct RRInterval: Equatable, Codable {
     /// The sensor channel this beat came from, or nil when the source does not distinguish one (WHOOP 4
     /// standard BLE and legacy unlabelled rows). See `RRSourceChannel`.
     public let srcChannel: RRSourceChannel?
+    /// How this beat reached the app. nil means a legacy row written before transport provenance existed,
+    /// or a source (such as Oura) for which the optical `srcChannel` already identifies the stream.
+    public let transport: RRTransport?
     /// #1008 diagnostics: this beat's EMISSION ORDER within the batch that delivered it, as stored in
     /// `rrInterval.ord`. nil on a decode (nothing has been stored yet) and on rows written before the
     /// column was surfaced to reads.
@@ -104,16 +123,19 @@ public struct RRInterval: Equatable, Codable {
     /// Storage identity for equal beats in the same second. Defaults to zero so wire decoders and
     /// callers that predate the widened database key remain source- and behaviour-compatible.
     public let seq: Int
-    public init(ts: Int, rrMs: Int, srcChannel: RRSourceChannel? = nil, ord: Int? = nil, seq: Int = 0) {
-        self.ts = ts; self.rrMs = rrMs; self.srcChannel = srcChannel; self.ord = ord; self.seq = seq
+    public init(ts: Int, rrMs: Int, srcChannel: RRSourceChannel? = nil,
+                transport: RRTransport? = nil, ord: Int? = nil, seq: Int = 0) {
+        self.ts = ts; self.rrMs = rrMs; self.srcChannel = srcChannel; self.transport = transport
+        self.ord = ord; self.seq = seq
     }
 
-    private enum CodingKeys: String, CodingKey { case ts, rrMs, srcChannel, ord, seq }
+    private enum CodingKeys: String, CodingKey { case ts, rrMs, srcChannel, transport, ord, seq }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ts = try c.decode(Int.self, forKey: .ts)
         rrMs = try c.decode(Int.self, forKey: .rrMs)
         srcChannel = try c.decodeIfPresent(RRSourceChannel.self, forKey: .srcChannel)
+        transport = try c.decodeIfPresent(RRTransport.self, forKey: .transport)
         ord = try c.decodeIfPresent(Int.self, forKey: .ord)
         seq = try c.decodeIfPresent(Int.self, forKey: .seq) ?? 0
     }
@@ -122,6 +144,7 @@ public struct RRInterval: Equatable, Codable {
         try c.encode(ts, forKey: .ts)
         try c.encode(rrMs, forKey: .rrMs)
         try c.encodeIfPresent(srcChannel, forKey: .srcChannel)
+        try c.encodeIfPresent(transport, forKey: .transport)
         try c.encodeIfPresent(ord, forKey: .ord)
         // Preserve the legacy encoded shape for the overwhelmingly common seq=0 row.
         if seq != 0 { try c.encode(seq, forKey: .seq) }
@@ -211,89 +234,82 @@ public struct SkinTempSample: Equatable, Codable {
 /// Convert a raw `skin_temp_raw` register value to °C, DEVICE-FAMILY-AWARE (#938).
 ///
 /// The two families bank skin temp on DIFFERENT scales, and applying one family's scale to the other
-/// is a real decode bug: the historical `skin_temp_raw` field is a RAW ADC on the WHOOP 4.0 (v24
-/// `@72`, "degC computed server-side" per the schema) but a CENTIDEGREE register on the 5/MG (v18
-/// `@73`). A single family-blind `raw/100` sent every 4.0 night ~8 °C low, below the 28 °C worn gate,
-/// so skin temp and the illness signal vanished (issue #938, reporter dpguglielmi's 4.0 capture).
+/// is a real decode bug: a CENTIDEGREE register on the 5/MG (v18 `@73`), a DECIDEGREE register on the
+/// WHOOP 4.0 (v24 `@76`).
 ///
 /// - `.whoop5`: `raw / 100`. PROVEN on real 5/MG captures — `Whoop5HistoricalTests` reads worn 3057 =
 ///   30.6 °C and off-wrist 2247 = 22.5 °C, physically right on both ends. Unchanged.
 ///
-/// - `.whoop4`: a single-anchor affine map. The 4.0 firmware (41.17.6.0) banks byte-72 at 1 Hz
-///   ON-WRIST ONLY, so there is ONE solid anchor and NO clean off-wrist room anchor from the strap.
-///   The reporter's doff/don capture gives a steady worn resting value of raw ~826 (worn steady
-///   ~830–865; a no-contact floor ~510–520 at removal, then banking stops). Under `/100` that worn
-///   value reads ~8.3 °C — impossible for a wrist streaming a resting HR (~52 bpm). We anchor the
-///   worn value at a defensible nocturnal wrist skin temperature (33.0 °C ↔ the worn anchor raw) and
-///   carry a PROVISIONAL slope until a second calibration point exists. Because the downstream use is a
-///   deviation from the user's OWN nightly baseline (`skinTempDevC`), the offset is what must be right
-///   to clear the absolute 28–42 °C worn gate + 20–42 °C baseline clamp; a slope error only rescales
-///   the deviation and stays directionally correct. All 4.0 values APPROXIMATE.
+/// - `.whoop4`: `raw / 10`, read from v24 `@76`. Until this change the 4.0 path read `@72` and mapped it
+///   through a per-device anchor (826 or the device's own worn median ↔ 33.0 °C) with a provisional slope of
+///   0.05 °C per count. `@72` is not a temperature: it is the most volatile value in the record block, it
+///   saturates at 2047, and two straps sat ~500 counts apart while worn (#938) — which is what forced the
+///   per-device anchor. `@76` behaves like one: decidegrees ~335–343 overnight on the wrist, rising from
+///   ~325 to ~344 within 30 min of sleep onset, ~230 off the body in a ~21.5 °C room, and it tracks the
+///   strap's own whole-degree temperature at `@19` (u16, tenths, always a multiple of 10; r 0.97–0.98). The
+///   repo's one real v24 fixture (`Whoop4HistoricalV24HardwareTests`) reads 297 = 29.7 °C beside `@19` =
+///   280. Absolute accuracy has not been checked against a reference thermometer, so 4.0 values stay
+///   APPROXIMATE; the downstream use (deviation from the wearer's own baseline) does not depend on it.
 ///
-///   PER-DEVICE ANCHOR (#938 second capture): `anchorRaw` is the raw that maps to 33.0 °C. It defaults to
-///   the global `Whoop4SkinTemp.anchorRaw` (826, first reporter's strap) so every existing caller is
-///   byte-identical, but the register OFFSET is per-device — a second real 4.0 strap shows the SAME floor
-///   (~509) and saturation (2047) yet a worn band of ~1100–1600 (nightly mean raw ~1290), which the global
-///   826 anchor maps to 47–72 °C (all samples fail the worn gate). The analytics caller therefore learns
-///   `anchorRaw` from the device's OWN worn median (`Whoop4SkinTemp.deviceAnchorRaw`) so the worn band lands
-///   in range; the constant offset cancels in the deviation-from-own-baseline the app consumes.
-///
-///   TODO(#938): replace the provisional slope with the exact two-point anchor once a second worn
-///   point at a markedly different ambient (the reporter offered a colder + a warmer room) pins the
-///   ADC→°C transfer — including whether it is linear at all. Until then this is a defensible
-///   worn-range mapping, NOT a claimed-accurate absolute thermometer.
+///   `anchorRaw` is accepted for source compatibility with the #938 callers and IGNORED for `.whoop4`, as
+///   it always was for `.whoop5`: an absolute register needs no per-device anchor.
 public func skinTempCelsius(raw: Int, family: DeviceFamily,
                             anchorRaw: Double = Whoop4SkinTemp.anchorRaw) -> Double {
     switch family {
     case .whoop5:
         return Double(raw) / 100.0
     case .whoop4:
-        // Anchor: worn resting raw `anchorRaw` (per-device, default 826) → 33.0 °C. Provisional slope 0.05 °C
-        // per raw unit (a ~35-unit worn-steady spread ≈ ~1.75 °C of nocturnal variation). See TODO above.
-        return Whoop4SkinTemp.anchorCelsius
-            + (Double(raw) - anchorRaw) * Whoop4SkinTemp.provisionalSlopeCPerRaw
+        return Double(raw) / 10.0
     }
 }
 
-/// WHOOP 4.0 (v24) skin-temp mapping constants (#938). Named so the single provisional slope + anchor
-/// live in ONE place and the two-point-calibration TODO has an obvious home. Kept in lockstep with the
-/// Android `Whoop4SkinTemp`.
+/// Which strap generation wrote these skin-temperature rows, read from the rows themselves, or nil when they do not
+/// say. The registry names the strap an id stands for TODAY, so a night from before a change of strap was read on the
+/// wrong scale and lost its temperature.
+///
+/// The two scales never meet: a 4.0 banks `@76` decidegrees, 200–450 on a wrist, and what older builds banked from
+/// `@72` ends at 2047. A 5/MG banks centidegrees, where 200–450 would be a wrist at 2–4.5 °C and a worn one reads far
+/// above 2047; only a 5/MG fills the two auxiliary channels. More than half of the rows have to agree.
+public func skinTempFamily(of samples: [SkinTempSample]) -> DeviceFamily? {
+    var whoop5 = 0, whoop4 = 0
+    for s in samples {
+        if s.aux1Raw != nil || s.aux2Raw != nil || s.raw > 2047 {
+            whoop5 += 1
+        } else if s.raw >= Whoop4SkinTemp.wornMinRaw && s.raw <= Whoop4SkinTemp.wornMaxRaw {
+            whoop4 += 1
+        }
+    }
+    if whoop5 * 2 > samples.count { return .whoop5 }
+    if whoop4 * 2 > samples.count { return .whoop4 }
+    return nil
+}
+
+/// WHOOP 4.0 (v24) skin-temp constants (#938). Kept in lockstep with the Android `Whoop4SkinTemp`.
 public enum Whoop4SkinTemp {
-    /// Worn resting raw register value the GLOBAL anchor pins (first reporter's steady worn baseline, ~826).
-    /// Used as the fallback anchor when a device has too few in-band samples to learn its own (#938).
-    public static let anchorRaw: Double = 826.0
-    /// Physiological nocturnal wrist skin temperature the anchor raw maps to (°C).
+    /// The `@76` decidegree value of a typical worn nocturnal wrist (33.0 °C). Kept as the default
+    /// `anchorRaw` of `skinTempCelsius`, which no longer uses it for the 4.0 (see there).
+    public static let anchorRaw: Double = 330.0
+    /// The temperature `anchorRaw` stands for (°C).
     public static let anchorCelsius: Double = 33.0
-    /// PROVISIONAL °C-per-raw-unit slope. TODO(#938): replace with the two-point anchor slope.
-    public static let provisionalSlopeCPerRaw: Double = 0.05
 
-    // ── Per-device worn anchor (#938, second capture) ─────────────────────────────────────────────────
-    // The @72 skin-temp field is a raw ADC whose register OFFSET is per-device: two real 4.0 straps show the
-    // IDENTICAL no-contact floor (~509) and 11-bit saturation ceiling (2047), but DIFFERENT worn bands — the
-    // first strap ~760–865 (anchored anchorRaw=826), a second ~1100–1600 (nightly mean raw ~1290). Under the
-    // single global anchor the second strap maps to 47–72 °C, so 100% of its samples fail the 28–42 °C worn
-    // gate: kept=0, no nightly mean, no baseline, no skin-temp/illness signal. The floor and ceiling agree
-    // across devices; only the worn offset differs → the anchor must be learned per device from that device's
-    // own worn band. Safe because downstream use is deviation-from-own-baseline (skinTempDevC) and the skin
-    // baseline is re-folded from the same scan window's nightly means every run, so a constant per-run offset
-    // cancels in the deviation.
+    // ── Plausible band of the `@76` register ───────────────────────────────────────────────────────────
+    // Samples outside it never enter a nightly mean or the anchor median. The band also keeps samples banked
+    // under the OLD mapping out of every computation: those were `@72` counts (no-contact floor ~509, worn
+    // 760–1600, saturation 2047), all above `wornMaxRaw`, so a store holding both kinds never averages them.
 
-    /// Lower raw bound of the plausible WORN band. Clear of the no-contact floor (~509–520 observed on two
-    /// devices); banking stops at removal, so floor-and-below values are doff transients, never worn skin —
-    /// excluding them keeps the learned anchor (a median of worn raws) from being dragged down. (#938)
-    public static let wornMinRaw: Int = 550
-    /// Upper raw bound of the plausible WORN band. Clear of the 11-bit register saturation (2047 observed
-    /// pegged during device charging/fault) — a pegged raw is not a worn reading, so it must not enter the
-    /// anchor median or the nightly mean. (#938)
-    public static let wornMaxRaw: Int = 2040
-    /// Minimum in-band samples before a per-device anchor is trusted. Below this, callers fall back to the
-    /// global reporter anchor (`anchorRaw`=826) so sparse-data behavior is byte-identical to today — a
-    /// handful of stray worn raws must not define a device's whole ADC offset. (#938)
+    /// Lower bound of the plausible `@76` band (20.0 °C). Off-wrist room readings near it are removed by the
+    /// worn (valid-HR) match and the 28 °C worn gate downstream, not by this bound.
+    public static let wornMinRaw: Int = 200
+    /// Upper bound of the plausible `@76` band (45.0 °C). Every `@72` count banked before this change
+    /// (≥ ~509) lies above it.
+    public static let wornMaxRaw: Int = 450
+    /// Minimum in-band samples before `deviceAnchorRaw` reports a median.
     public static let minAnchorSamples: Int = 100
 
-    /// Per-device worn anchor: median of the in-band raws across the caller's scan window, or nil when fewer
-    /// than `minAnchorSamples` in-band samples exist (caller falls back to `anchorRaw`). Median (not mean) so
-    /// doff/don transients and tails can't drag the anchor. (#938)
+    /// Median of the in-band raws across the caller's scan window, or nil when fewer than `minAnchorSamples`
+    /// in-band samples exist. With the decidegree register this is the device's worn median temperature
+    /// ×10. It no longer changes the conversion (`skinTempCelsius` ignores `anchorRaw` for the 4.0); callers
+    /// still log it as a diagnostic. (#938)
     public static func deviceAnchorRaw(_ raws: [Int]) -> Double? {
         let inBand = raws.filter { $0 >= wornMinRaw && $0 <= wornMaxRaw }.sorted()
         if inBand.count < minAnchorSamples { return nil }
@@ -340,6 +356,13 @@ public struct GravitySample: Equatable, Codable {
         self.ts = ts; self.x = x; self.y = y; self.z = z; self.unit = unit
         self.dynAccel = dynAccel
     }
+
+    /// A sample only when every axis is a finite number; nil otherwise. A NaN or infinite `dynAccel` is
+    /// dropped on its own, since that column is optional anyway.
+    public static func finite(ts: Int, x: Double, y: Double, z: Double, dynAccel: Double? = nil) -> GravitySample? {
+        guard x.isFinite, y.isFinite, z.isFinite else { return nil }
+        return GravitySample(ts: ts, x: x, y: y, z: z, dynAccel: dynAccel.flatMap { $0.isFinite ? $0 : nil })
+    }
 }
 
 /// WHOOP 5/MG cumulative u16 step / motion counter (step_motion_counter@57). APPROXIMATE — the @57
@@ -349,7 +372,7 @@ public struct GravitySample: Equatable, Codable {
 /// 0=still, 1=walk, 2=run; nil when the byte was 0xFF/invalid or absent. A lightweight, no-cloud
 /// activity readout that rides alongside the counter. Optional + defaulted so existing call sites and
 /// the persisted store (which carries only ts/counter today) are unchanged.
-public struct StepSample: Equatable, Codable {
+public struct StepSample: Equatable, Codable, Sendable {
     public let ts: Int
     public let counter: Int
     public let activityClass: Int?
@@ -367,11 +390,15 @@ public struct StepSample: Equatable, Codable {
 /// feeds the existing, already-verified H7 morning-stillness re-onset CONFIRM guard (KEEP-biased, never
 /// overrides) and a Deep Timeline display track. Mirrors Android `SleepStateRow`.
 ///
+/// A WHOOP 4.0 v24 record carries the same state in bits 4-5 of @84. There the non-zero codes are measured,
+/// not inferred: every firmware console "SLEEPFLAG: moving from state A to B" line in a WHOOP 4.0 capture
+/// (15/15) has a record transition with the same A→B (PostHooks "historical_data").
+///
 /// `rawByte` carries the WHOLE @81 byte alongside the interpreted `state`, so the bits `state` masks off
 /// are not thrown away: b0-1 `onwrist` and b2-3 `wake_quality` are both decoded by the Interpreter and
 /// were discarded at this boundary, and b6-7 have no interpretation at all (0 across every capture held
 /// here). `state` stays exactly `(rawByte >> 4) & 3` and is untouched, so every existing consumer is
-/// bit-identical; `rawByte` is nil on WHOOP 4.0, on any record without the byte, and on every row banked
+/// bit-identical; `rawByte` is the @84 byte on a WHOOP 4.0 v24, nil on any record without the byte and on every row banked
 /// before the column existed. Instrumentation only — nothing reads the extra bits yet.
 public struct SleepStateSample: Equatable, Codable {
     public let ts: Int
@@ -398,7 +425,7 @@ public struct PpgWaveformSample: Equatable, Codable, Sendable {
     /// `ppgWaveformAbsolute(baseCode:deltas:)`.
     public let samples: [Int]
     public let burstIndex: Int?  // raw per-burst counter @21; nil for legacy archives
-    /// #2019: the absolute optical ADC code `samples` are deltas from, at frame-abs 23. nil on a row
+    /// #2019: the absolute optical ADC code `samples` are deltas from, at frame-abs 23. Signed. nil on a row
     /// written before it was read, and that nil is TRUE rather than merely missing: a delta series
     /// cannot be inverted without its starting point, so those windows have no recoverable level.
     public let baseCode: Int?
@@ -571,6 +598,32 @@ public enum V18AuxSlot: Int, CaseIterable, Sendable {
 ///
 /// INSTRUMENTATION ONLY: nothing reads this stream. Every slot is optional, so an absent field stays
 /// absent and never becomes a fabricated 0.
+/// #85: four WHOOP 4.0 v24 per-second fields that were decoded and then lost at the history ACK. Carried raw;
+/// nothing scores from them yet. Each is nil when the record did not carry it, never a fabricated 0.
+///
+/// - `beatConfidence` (`beat_confidence@35`, u8): the strap's per-record beat confidence, 255 = best.
+/// - `motionIntensity` (`motion_intensity@36`, f32): the strap's own per-second motion intensity. Non-finite or
+///   negative decodes are dropped.
+/// - `coarseTemp` (`coarse_temp@19`, u16): whole-degree temperature in tenths of a degree C.
+/// - `byte86` (`spo2_candidate_86@86`, u8): the unvalidated SpO2 candidate, INCLUDING 0 (outside the strap's
+///   measurement windows), so the windows themselves are kept. `v18AuxSample.auxByte82` keeps only nonzero values.
+public struct Whoop4AuxSample: Equatable, Codable, Sendable {
+    public let ts: Int
+    public let beatConfidence: Int?
+    public let motionIntensity: Double?
+    public let coarseTemp: Int?
+    public let byte86: Int?
+
+    public init(ts: Int, beatConfidence: Int? = nil, motionIntensity: Double? = nil, coarseTemp: Int? = nil,
+                byte86: Int? = nil) {
+        self.ts = ts; self.beatConfidence = beatConfidence; self.motionIntensity = motionIntensity
+        self.coarseTemp = coarseTemp; self.byte86 = byte86
+    }
+
+    /// True when the record carried none of the four.
+    public var isEmpty: Bool { beatConfidence == nil && motionIntensity == nil && coarseTemp == nil && byte86 == nil }
+}
+
 public struct V18AuxSample: Equatable, Codable, Sendable {
     public let ts: Int
     public let recordIndex: Int?
@@ -714,6 +767,8 @@ public struct Streams: Equatable, Codable {
     /// Every remaining 5/MG v18 per-second field the decoder produces and this funnel used to discard —
     /// carried verbatim for a later census. Empty on WHOOP 4.0 and on the live path. Nothing reads it.
     public var v18Aux: [V18AuxSample]
+    /// The WHOOP 4.0 v24 per-second fields #85 keeps (`Whoop4AuxSample`). Empty on 5/MG and on the live path.
+    public var whoop4Aux: [Whoop4AuxSample] = []
     public var events: [WhoopEvent]
     public var battery: [BatterySample]
     /// #547 diagnostic: how many historical records `extractHistoricalStreams` DROPPED this chunk for an
@@ -761,6 +816,20 @@ public struct Streams: Equatable, Codable {
     /// arrived so the strap log can answer that from real nights before anyone pays for a migration.
     /// Transient like the counters above — not in `CodingKeys`, defaults keep golden fixtures identical.
     public var dynAccel = DynAccelDiag()
+    /// The v24 placeholders this chunk carried in place of a beat (`Whoop4RRStandIn`, DX23876/noop#134), where they
+    /// would have been stored. Never persisted and never a beat; the repair of rows stored before AI-42 reads
+    /// them from kept frames. Transient like the counters above: not in `CodingKeys`, empty for every other layout.
+    /// A struct and no list, since it is not a stream (`DecoderOracleTests` reads every list here as one).
+    public var rrStandIns = RRStandIns()
+
+    public struct RRStandIns: Equatable, Codable {
+        public var intervals: [RRInterval] = []
+        public init(intervals: [RRInterval] = []) { self.intervals = intervals }
+    }
+    /// #2945 diagnostic: the WHOOP 4.0 v24 record-tail candidates of this chunk (`beat_confidence@35`,
+    /// `spo2_candidate_86`, `step_counter_92`), summarised for the strap log. Transient like `dynAccel`:
+    /// not in `CodingKeys`, empty for every other layout, so golden fixtures stay identical.
+    public var whoop4Tail = Whoop4TailProbe()
 
     /// #520 diagnostic: distribution of `dynamic_acceleration` over one decoded chunk. Deliberately a
     /// summary, not a stream — at 1 Hz a night is ~30k values and the open question needs a shape, not
@@ -838,6 +907,7 @@ public struct Streams: Equatable, Codable {
                 ppgHr: [PpgHrSample] = [], ppgWaveform: [PpgWaveformSample] = [],
                 ecgWaveform: [EcgWaveformSample] = [],
                 v18Aux: [V18AuxSample] = [],
+                whoop4Aux: [Whoop4AuxSample] = [],
                 events: [WhoopEvent] = [], battery: [BatterySample] = []) {
         self.hr = hr; self.rr = rr
         self.spo2 = spo2; self.skinTemp = skinTemp; self.resp = resp; self.gravity = gravity
@@ -845,6 +915,7 @@ public struct Streams: Equatable, Codable {
         self.ppgWaveform = ppgWaveform
         self.ecgWaveform = ecgWaveform
         self.v18Aux = v18Aux
+        self.whoop4Aux = whoop4Aux
         self.events = events; self.battery = battery
     }
 
@@ -854,7 +925,7 @@ public struct Streams: Equatable, Codable {
     public var isEmpty: Bool {
         hr.isEmpty && rr.isEmpty && spo2.isEmpty && skinTemp.isEmpty && resp.isEmpty
             && gravity.isEmpty && steps.isEmpty && sleepState.isEmpty && ppgHr.isEmpty
-            && ppgWaveform.isEmpty && ecgWaveform.isEmpty && v18Aux.isEmpty && events.isEmpty
+            && ppgWaveform.isEmpty && ecgWaveform.isEmpty && v18Aux.isEmpty && whoop4Aux.isEmpty && events.isEmpty
             && battery.isEmpty
     }
 
@@ -865,6 +936,7 @@ public struct Streams: Equatable, Codable {
         case ppgWaveform = "ppg_waveform"
         case ecgWaveform = "ecg_waveform"
         case v18Aux = "v18_aux"
+        case whoop4Aux = "whoop4_aux"
         case events, battery
     }
 
@@ -884,6 +956,7 @@ public struct Streams: Equatable, Codable {
         ppgWaveform = try c.decodeIfPresent([PpgWaveformSample].self, forKey: .ppgWaveform) ?? []
         ecgWaveform = try c.decodeIfPresent([EcgWaveformSample].self, forKey: .ecgWaveform) ?? []
         v18Aux = try c.decodeIfPresent([V18AuxSample].self, forKey: .v18Aux) ?? []
+        whoop4Aux = try c.decodeIfPresent([Whoop4AuxSample].self, forKey: .whoop4Aux) ?? []
         events = try c.decodeIfPresent([WhoopEvent].self, forKey: .events) ?? []
         battery = try c.decodeIfPresent([BatterySample].self, forKey: .battery) ?? []
     }
@@ -937,14 +1010,20 @@ public func extractStreams(_ parsed: [ParsedFrame],
         switch r.typeName {
         case "REALTIME_DATA":
             let ts = toWall(p["timestamp"]?.intValue, deviceClockRef, wallClockRef)
-            if let ts = ts, let bpm = p["heart_rate"]?.intValue {
+            // #2800: skip startup hr=0 (matches historical extraction `bpm != 0`).
+            if let ts = ts, let bpm = p["heart_rate"]?.intValue, bpm > 0 {
                 out.hr.append(HRSample(ts: ts, bpm: bpm))
             }
             // Unlike Python, drop RR rows when timestamp is absent (a ts-less RR row is unstorable).
             if let ts = ts, let rrs = p["rr_intervals"]?.intArrayValue {
+                // #1118: the batch is spread across the time it describes — stamping every
+                // interval at the frame put ~1.5s of beats on 1s of clock. See RrBatchTimestamps.
                 let source = p["rr_source_channel"]?.intValue.flatMap(RRSourceChannel.init(rawValue:))
                     ?? (family == .whoop4 ? .whoop4Realtime : nil)
-                for rr in rrs { out.rr.append(RRInterval(ts: ts, rrMs: rr, srcChannel: source)) }
+                for placed in RrBatchTimestamps.spread(frameTs: ts, rrMs: rrs) {
+                    out.rr.append(RRInterval(ts: placed.ts, rrMs: placed.rrMs, srcChannel: source,
+                                             transport: .whoopRealtime))
+                }
             }
         case "EVENT":
             // EVENT timestamps are real RTC unix seconds — already wall-clock, NOT offset.

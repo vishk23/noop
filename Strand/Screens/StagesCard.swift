@@ -1,6 +1,7 @@
 import SwiftUI
 import StrandDesign
 import StrandAnalytics
+import StrandCore
 import WhoopStore
 
 // MARK: - Stages (read-only Today host card) (#today-hosted-cards)
@@ -56,9 +57,18 @@ struct StageDetailView: View {
     /// The Sleep-chart shape (Settings → Appearance → Sleep chart), so the Today host card switches with
     /// the Sleep tab and Android's `StagesHostCard`. Display-only. (#sleep-chart-style)
     @AppStorage(SleepChartStyle.storageKey) private var sleepChartStyleRaw = SleepChartStyle.classic.rawValue
+    /// A shape that wins over the stored one: the iPhone Sleep page's Mac chart passes the stepped shape the wearer
+    /// picked there, so it never falls back to the rows its other choice already draws.
+    var styleOverride: SleepChartStyle? = nil
+
+    init(night: Night, intervals: [SleepInterval], styleOverride: SleepChartStyle? = nil) {
+        self.night = night
+        self.intervals = intervals
+        self.styleOverride = styleOverride
+    }
 
     var body: some View {
-        // `stageCard` carries its own `.task(id: night.session.startTs)` HR load; clearing the
+        // `stageCard` carries its own per-window `.task(id:)` HR load; clearing the
         // highlight when the night identity changes mirrors SleepView's nightOffset onChange.
         stageCard(night, intervals: intervals)
             .onChange(of: night.session.startTs) { _ in selectedStage = nil }
@@ -73,6 +83,7 @@ struct StageDetailView: View {
         // "stages approximate (on-device)" one that describes NOOP's own sparse-motion staging.
         let stageCaption = repo.activeDeviceIsOura
             ? String(localized: "raw on-device stages")
+            : repo.activeDeviceIsAppleWatch ? String(localized: "stages from your Apple Watch")
             : String(localized: "stages approximate (on-device)")
         let subtitle = isPersisted
             ? String(localized: "\(durationText(night.timeInBed)) in bed · \(efficiencyText(night)) efficiency · \(stageCaption)")
@@ -82,7 +93,7 @@ struct StageDetailView: View {
                 // #sleep-chart-style: Classic keeps the per-stage timeline ROWS (ryanAtriumAi #988);
                 // Filled/Ribbon draw the WHOOP-style stepped hypnogram with the breakdown rows as the
                 // legend — switching with the Sleep tab and Android's StagesHostCard.
-                let chartStyle = SleepChartStyle.resolve(sleepChartStyleRaw)
+                let chartStyle = styleOverride ?? SleepChartStyle.resolve(sleepChartStyleRaw)
                 switch chartStyle {
                 case .classic:
                     stageTimelineCard(s, subtitle: subtitle, intervals: intervals, night: night)
@@ -105,7 +116,8 @@ struct StageDetailView: View {
             // (≥2-segment) hypnogram so the strip aligns with a genuine timeline; the proportional stage-bar
             // fallback has no timeline to anchor to. Placed OUTSIDE the fixed-height ChartCard so it doesn't
             // clip the hypnogram. Honest empty state inside `motionStrip` when no group fragment has motion.
-            if intervals.count >= 2 {
+            if intervals.count >= 2,
+               SleepView.showsMotionStrip(motionEpochCount: night.motionEpochs.count, blocks: night.sourceBlocks) {
                 motionStrip(night)
             }
             // H9 — when the engine's Rest confidence flags this night's staging as low-confidence (a
@@ -116,17 +128,22 @@ struct StageDetailView: View {
             if stageStagingIsLowConfidence(night) {
                 stageLowConfidenceNote
             }
-            // #345 follow-up: when a night was staged on SPARSE motion coverage it can UNDER-detect — the
-            // gravity-only spine fragments and the sub-60-min pieces are dropped, so a real ~8h night can
-            // collapse to a fraction ("slept 8h, app shows 1h"). Say so honestly so the short total isn't
-            // read as fact. Distinct from the H9 note above (a plausible-duration night with an off split).
-            if stageShowsIncompleteNote(night) {
-                stageIncompleteNote
+            // #345 follow-up: a night staged on SPARSE motion can UNDER-detect, but usually does not. Same
+            // tiering as the Sleep tab (`SleepView.sparseStagingNote`): prominent only when the total reads
+            // short, a quiet footnote otherwise, and never a second warning beside the partial-timeline one.
+            let coverage = stageCoverage(night)
+            let partialShown = coverage.map { $0 < HypnogramCoverage.minCoverage } ?? false
+            switch SleepView.sparseStagingNote(sparse: stageStagingIsSparse(night), asleepMin: night.stages.asleep,
+                                               typicalAsleepMin: SleepView.typicalAsleepMin(repo.days),
+                                               partialTimelineShown: partialShown) {
+            case .prominent: stageIncompleteNote
+            case .subtle:    stageSparseFootnote
+            case .none:      EmptyView()
             }
             // #1716 — a device-provided hypnogram whose records never all arrived leaves a HOLE in the
             // timeline while the session still spans the whole night, so a night we saw a fraction of
             // renders as a complete one. Say which fraction, exactly as the Sleep tab does.
-            if let coverage = stageCoverage(night), coverage < HypnogramCoverage.minCoverage {
+            if let coverage, partialShown {
                 stagePartialNote(coverage)
             }
             // For an Oura-provided night, say plainly that this split is the ring's RAW on-device
@@ -138,8 +155,9 @@ struct StageDetailView: View {
         }
         // WHOOP top-chart data (ryanAtriumAi #988): 1-min sleeping-HR buckets for THIS night, reloaded
         // only when the displayed night changes (same `.task(id:)` pattern the other per-night loads use).
-        .task(id: night.session.startTs) {
-            nightHR = await repo.hrBuckets(from: night.session.startTs,
+        // Keyed on the window the night now has, so a corrected bed or wake time reloads the line.
+        .task(id: [night.session.effectiveStartTs, night.session.endTs]) {
+            nightHR = await repo.hrBuckets(from: night.session.effectiveStartTs,
                                            to: night.session.endTs,
                                            bucketSeconds: 60)
         }
@@ -248,17 +266,13 @@ struct StageDetailView: View {
             asleepMin: s.asleep, deepMin: s.deep, remMin: s.rem, efficiency: effPct / 100.0)
     }
 
-    /// True when this night earns the "May be incomplete" caveat: staged on SPARSE motion coverage AND
-    /// actually reading short (#345). `SleepView.stageSparseNoteApplies` carries the reasoning and is the
-    /// single place the rule lives. Reads the day's REAL stored blocks (each carries the day's value), never
-    /// the synthetic merged `session`; a nil flag (imported / pre-migration night) is never flagged.
-    private func stageShowsIncompleteNote(_ night: Night) -> Bool {
-        // Same shared gate as `SleepView.stageShowsIncompleteNote`, for the same reason this host already
-        // borrows `isStagingLowConfidence` and `mainNightGroup`: the two screens render the same night and
-        // must not disagree about whether it earns the caveat.
-        SleepView.stageSparseNoteApplies(
-            stagingSparse: night.sourceBlocks.contains { $0.stagingSparse == true },
-            asleepMin: night.stages.asleep)
+    /// True when this night was staged on SPARSE motion coverage — the persisted `stagingSparse` flag the
+    /// engine sets from `SleepStager.isGravitySparse` (#345). Such a night can UNDER-detect: the gravity-only
+    /// spine fragments and sub-60-min pieces are dropped, so a real night collapses to a fraction. Reads the
+    /// day's REAL stored blocks (each carries the day's value), never the synthetic merged `session`; a nil
+    /// flag (imported / pre-migration night) is never flagged. Mirror in Kotlin.
+    private func stageStagingIsSparse(_ night: Night) -> Bool {
+        night.sourceBlocks.contains { $0.stagingSparse == true }
     }
 
     /// How much of this night's window its stage timeline actually accounts for, or nil when coverage is not
@@ -301,6 +315,15 @@ struct StageDetailView: View {
         .padding(.horizontal, 2)
         // `.combine` builds the a11y label from the badge + body Text (no separate localized string).
         .accessibilityElement(children: .combine)
+    }
+
+    /// Twin of `SleepView.stageSparseFootnote`: the quiet caveat for a sparse night of normal length.
+    private var stageSparseFootnote: some View {
+        Text("Movement data was patchy this night, so the stages are a rough estimate.")
+            .font(StrandFont.footnote)
+            .foregroundStyle(StrandPalette.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 2)
     }
 
     /// The PARTIAL-TIMELINE caveat (#1716) — twin of `SleepView.stagePartialNote(_:)`, same copy and same
@@ -401,15 +424,7 @@ struct StageDetailView: View {
     /// card's breakdown rows, timeline rows and stage-bar read-out print ONE apportionment — and it matches
     /// the SleepView detail for the same night. Bar fills still track the raw `minutes / total` fraction.
     /// Falls back to 0 for a night with no minutes. Same helper as SleepView.stageSharePercent. (tanarchytan)
-    private func stageSharePercent(_ stage: SleepStage, _ s: Stages) -> Int {
-        guard let p = StagePercentages.wholePercentages([s.awake, s.light, s.deep, s.rem]) else { return 0 }
-        switch stage {
-        case .awake: return p[0]
-        case .light: return p[1]
-        case .deep:  return p[2]
-        case .rem:   return p[3]
-        }
-    }
+    private func stageSharePercent(_ stage: SleepStage, _ s: Stages) -> Int { s.sharePercent(stage) }
 
     /// One WHOOP-style stage row. `fraction = minutes / total` sets the bar fill; `percent` is the night's
     /// apportioned share (so the four rows sum to 100). Tappable (WHOOP, ryanAtriumAi #988): selecting a
@@ -476,7 +491,7 @@ struct StageDetailView: View {
         // Light display smoothing (90s) keeps WHOOP's fine tick texture while dropping epoch noise;
         // the hypnogram needed 300s because stages shared one staircase — rows tolerate detail.
         let smoothed = Hypnogram.displaySmoothed(intervals.sorted { $0.start < $1.start }, minDuration: 90)
-        let origin = smoothed.first?.start ?? 0
+        let origin = Night.chartOrigin
         let span = max(1, (smoothed.map(\.end).max() ?? 1) - origin)
         VStack(alignment: .leading, spacing: NoopMetrics.space2) {
             // WHOOP's hero pair: HOURS OF SLEEP + RESTORATIVE SLEEP (deep + REM), each against
@@ -508,7 +523,7 @@ struct StageDetailView: View {
             // WHOOP's per-stage insight: with a stage selected, tonight vs the 30-day typical
             // range; otherwise a quiet hint that the rows are tappable. It grows only when a
             // selected-stage comparison needs a second line, avoiding a permanent empty footer.
-            stageInsight(s)
+            stageInsight(s, wakeDay: StoreReader.sleepEndDayKey(night.session.endTs))
                 .frame(minHeight: NoopMetrics.compactHintMinHeight, alignment: .topLeading)
                 .padding(.horizontal, 2)
         }
@@ -529,8 +544,8 @@ struct StageDetailView: View {
                     .font(StrandFont.overline)
                     .tracking(StrandFont.overlineTracking)
                     .foregroundStyle(StrandPalette.textTertiary)
-                if let t = stageTypical(nil) {
-                    Text("typically \(durationText(t.mean))")
+                if let t = NightSummaryFacts.typicalAsleepMin(repo.days) {
+                    Text("typically \(durationText(t))")
                         .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textTertiary)
                 }
@@ -543,7 +558,7 @@ struct StageDetailView: View {
                     .font(StrandFont.overline)
                     .tracking(StrandFont.overlineTracking)
                     .foregroundStyle(StrandPalette.textTertiary)
-                if let t = restorativeTypical() {
+                if let t = NightSummaryFacts.typicalRestorativeMin(repo.days) {
                     Text("typically \(durationText(t))")
                         .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textTertiary)
@@ -557,10 +572,10 @@ struct StageDetailView: View {
     /// The tonight-vs-typical line under the stage rows. Selected: "REM 2h 45m · typically
     /// 1h 50m to 2h 20m, above your usual." Unselected: the tap affordance hint.
     @ViewBuilder
-    private func stageInsight(_ s: Stages) -> some View {
+    private func stageInsight(_ s: Stages, wakeDay: String) -> some View {
         if let sel = selectedStage {
             let minutes = stageMinutes(sel, in: s)
-            if let t = stageTypical(sel) {
+            if let t = stageTypical(sel, before: wakeDay) {
                 let phrase = minutes > t.hi ? String(localized: "above your usual")
                     : (minutes < t.lo ? String(localized: "below your usual")
                                       : String(localized: "about your usual"))
@@ -595,42 +610,22 @@ struct StageDetailView: View {
     /// Per-stage typical minutes over the trailing 30 scored days: the 25th–75th percentile band
     /// plus the mean — WHOOP's "typical range". Pass nil for total asleep. Returns nil below 5
     /// scored nights (honest cold-start: no fabricated range from a few days).
-    private func stageTypical(_ stage: SleepStage?) -> (lo: Double, hi: Double, mean: Double)? {
-        let values: [Double] = repo.days.suffix(30).compactMap { d in
-            switch stage {
-            case nil:     return d.totalSleepMin
-            case .light?: return d.lightMin
-            case .deep?:  return d.deepMin
-            case .rem?:   return d.remMin
-            case .awake?:
-                // Awake isn't a stored daily column; derive from in-bed minus asleep via efficiency.
-                guard let asleep = d.totalSleepMin, asleep > 0, var e = d.efficiency, e > 0 else { return nil }
-                if e > 1.5 { e /= 100 }   // efficiency arrives as % on some import paths
-                guard e > 0.3, e <= 1 else { return nil }
-                return asleep * (1 - e) / e
-            }
-        }.filter { $0 > 0 }.sorted()
-        guard values.count >= 5 else { return nil }
-        func pct(_ p: Double) -> Double {
-            let idx = p * Double(values.count - 1)
-            let l = Int(idx.rounded(.down)), u = Int(idx.rounded(.up))
-            let frac = idx - Double(l)
-            return values[l] * (1 - frac) + values[u] * frac
+    private func stageTypical(_ stage: SleepStage?, before wakeDay: String? = nil) -> (lo: Double, hi: Double, mean: Double)? {
+        // One resolver for every screen that states the range, Android's stages graph included
+        // (`StageTypicalRange` in StrandCore); this view only maps its stage onto the core's name.
+        let core: StageTypicalRange.Stage?
+        switch stage {
+        case nil:     core = nil
+        case .awake?: core = .wake
+        case .light?: core = .light
+        case .deep?:  core = .deep
+        case .rem?:   core = .rem
         }
-        let mean = values.reduce(0, +) / Double(values.count)
-        return (pct(0.25), pct(0.75), mean)
+        guard let r = StageTypicalRange.range(core, days: repo.days, before: wakeDay) else { return nil }
+        return (r.lo, r.hi, r.mean)
     }
 
     /// 30-day mean restorative minutes (deep + REM per scored night).
-    private func restorativeTypical() -> Double? {
-        let values: [Double] = repo.days.suffix(30).compactMap { d in
-            guard let deep = d.deepMin, let rem = d.remMin else { return nil }
-            let v = deep + rem
-            return v > 0 ? v : nil
-        }
-        guard values.count >= 5 else { return nil }
-        return values.reduce(0, +) / Double(values.count)
-    }
 
     /// One WHOOP stage row: header (STAGE · coloured % · right-aligned duration) above a hatched
     /// night-long track with solid segments where the stage occurred. Tap toggles the highlight:
@@ -715,18 +710,16 @@ struct StageDetailView: View {
 
     private func efficiencyText(_ night: Night) -> String {
         let e = efficiencyPct(night)
-        return e.map { "\(Int($0.rounded()))%" } ?? "—"
+        return e.map { UnitFormatter.percent($0) } ?? "—"
     }
 
-    /// Efficiency in percent. Prefer the stored session value, else asleep / time-in-bed.
-    private func efficiencyPct(_ night: Night) -> Double? {
-        if let stored = night.session.efficiency ?? repo.today?.efficiency {
-            return stored <= 1.0 ? stored * 100 : stored
-        }
-        let bed = night.timeInBed
-        guard bed > 0 else { return nil }
-        return Swift.min(100, night.stages.asleep / bed * 100)
-    }
+    /// Efficiency in percent, through the one resolver every sleep screen reads (`Night.efficiencyPct`,
+    /// which funnels into `NightSummaryFacts.efficiencyPct`).
+    ///
+    /// It takes the SHOWN night's own stored value. It used to fall back to `repo.today`, which is the
+    /// newest day whatever night is on screen, so paging back a week could put today's efficiency under
+    /// a night from last Tuesday.
+    private func efficiencyPct(_ night: Night) -> Double? { night.efficiencyPct }
 
     private func durationText(_ minutes: Double) -> String {
         let m = Swift.max(0, Int(minutes.rounded()))

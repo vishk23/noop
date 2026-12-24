@@ -1,5 +1,7 @@
 import SwiftUI
+import Combine
 import Foundation
+import StrandCore
 import StrandDesign
 import WhoopStore
 
@@ -7,7 +9,7 @@ import WhoopStore
 //
 // A glanceable presence in the macOS menu bar. The label shows a tiny heart-dot
 // tinted by the current HR zone plus the live HR (or "—" when not streaming).
-// The popover gives a compact recovery ring, the live HR, the strap battery, and
+// The popover gives the three rings (Charge, Effort, Rest), last night's stages, the live HR, the strap battery, and
 // a small action area to start/stop the live feed or reconnect.
 //
 // The MenuBarExtra Scene itself is wired in StrandApp centrally; this file only
@@ -17,53 +19,50 @@ import WhoopStore
 
 /// The compact menu-bar item: a zone-tinted dot + the live HR number.
 public struct MenuBarLabel: View {
-    @EnvironmentObject private var repo: Repository
-    @EnvironmentObject private var live: LiveState
-    @EnvironmentObject private var model: AppModel
+    /// The one value the label draws, never the app objects it is read from: every render of the label repaints
+    /// the status item in every menu bar (`MenuBarReading`).
+    @StateObject private var source: MenuBarReadingSource
 
-    public init() {}
-
-    /// HR to display: the spike-filtered median (model.bpm, #39) when available, else reported, else R-R.
-    private var displayHR: Int? {
-        if let hr = model.bpm, hr > 0 { return hr }
-        if let hr = live.heartRate, hr > 0 { return hr }
-        if let last = live.rr.last, last > 0 { return Int((60_000.0 / Double(last)).rounded()) }
-        return nil
+    init(model: AppModel) {
+        _source = StateObject(wrappedValue: MenuBarReadingSource(model: model))
     }
 
-    // A glanceable HR-zone estimate using a typical adult max (~190 bpm). The full
-    // profile-aware zoning lives on the main screens; the menu bar only needs a tint.
-    private let assumedHrMax: Double = 190
-
-    /// HR zone 1...5 from %max, or nil when there's no live reading.
-    private var zone: Int? {
-        guard let hr = displayHR else { return nil }
-        let pct = Double(hr) / assumedHrMax
-        switch pct {
-        case ..<0.60: return 1
-        case ..<0.70: return 2
-        case ..<0.80: return 3
-        case ..<0.90: return 4
-        default:      return 5
-        }
-    }
-
-    private var dotColor: Color {
-        guard live.connected else { return StrandPalette.textTertiary }
-        if let zone { return StrandPalette.hrZoneColor(zone) }
+    private func dotColor(_ reading: MenuBarReading) -> Color {
+        guard reading.connected else { return StrandPalette.textTertiary }
+        if let zone = reading.zone { return StrandPalette.hrZoneColor(zone) }
         return StrandPalette.statusPositive
     }
 
     public var body: some View {
+        let reading = source.reading
         HStack(spacing: 4) {
-            Image(systemName: live.connected ? "heart.fill" : "heart")
+            Image(systemName: reading.connected ? "heart.fill" : "heart")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(dotColor)
-            Text(displayHR.map(String.init) ?? "—")
+                .foregroundStyle(dotColor(reading))
+            Text(reading.displayHR.map(String.init) ?? "—")
                 .font(StrandFont.rounded(12, weight: .semibold))
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(displayHR.map { "Heart rate \($0) beats per minute" } ?? "Strap not connected")
+        .accessibilityLabel(reading.displayHR.map { "Heart rate \($0) beats per minute" } ?? "Strap not connected")
+    }
+}
+
+/// Feeds `MenuBarLabel` its `MenuBarReading`, read once the changes behind it have landed (`LiveHRBannerInputs`).
+@MainActor
+final class MenuBarReadingSource: ObservableObject {
+    @Published private(set) var reading: MenuBarReading
+
+    init(model: AppModel) {
+        let live = model.live
+        let read = {
+            MenuBarReading(bpm: model.bpm, heartRate: live.heartRate, lastRR: live.rr.last, connected: live.connected)
+        }
+        reading = read()
+        let changes = LiveHRBannerInputs.settled([model.liveHR.$bpm.map { _ in () }.eraseToAnyPublisher(),
+                                                  live.$heartRate.map { _ in () }.eraseToAnyPublisher(),
+                                                  live.$rr.map { _ in () }.eraseToAnyPublisher(),
+                                                  live.$connected.map { _ in () }.eraseToAnyPublisher()])
+        MenuBarReading.drawn(changes.map { _ in read() }.eraseToAnyPublisher()).assign(to: &$reading)
     }
 }
 
@@ -74,6 +73,7 @@ public struct MenuBarContent: View {
     @EnvironmentObject private var repo: Repository
     @EnvironmentObject private var live: LiveState
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var liveHR: LiveHeartRate
     /// The menu-bar popover is a SEPARATE scene from the main window, so it doesn't inherit the
     /// window's appearance — drive it from the same setting directly.
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
@@ -83,13 +83,20 @@ public struct MenuBarContent: View {
     // MARK: Derived values
 
     private var displayHR: Int? {
-        if let hr = model.bpm, hr > 0 { return hr }        // #39: spike-filtered median, not raw
-        if let hr = live.heartRate, hr > 0 { return hr }
-        if let last = live.rr.last, last > 0 { return Int((60_000.0 / Double(last)).rounded()) }
-        return nil
+        MenuBarReading.displayHR(bpm: liveHR.bpm, heartRate: live.heartRate, lastRR: live.rr.last)
     }
 
-    private var recovery: Double? { repo.today?.recovery }
+
+    /// Charge and Effort as Today's rings resolve them (`TodaySnapshot`): calibrating and the recalibration floor
+    /// included, Effort from today's own row, never from a carried night.
+    private var rings: (charge: Double?, effort: Double?) { repo.cachedTodayRings() }
+
+    /// The night last night's stages describe, anchored the way the widget anchors it (`widgetAnchor`).
+    private var anchor: DailyMetric? { Repository.widgetAnchor(days: repo.days) }
+
+    /// Today's Rest, as its ring shows it (`loadRest`).
+    @State private var rest: Double?
+    @AppStorage(UnitPrefs.effortScaleKey) private var effortScaleRaw = ""
 
     /// True when the pill should read the green "STREAMING" state. A live Oura ring has no WHOOP-style
     /// encrypted bond, so it signals via `streamingLiveHR`; the WHOOP path still keys off `bonded` (its
@@ -135,7 +142,8 @@ public struct MenuBarContent: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            recoveryBlock
+            ringsBlock
+            sleepStagesBar
             Divider().overlay(StrandPalette.hairline)
             statsRow
             Divider().overlay(StrandPalette.hairline)
@@ -146,6 +154,12 @@ public struct MenuBarContent: View {
         .frame(width: 268)
         .background(NoopChromeSurface())
         .preferredColorScheme(AppearanceMode.resolve(appearanceRaw).colorScheme)
+        .task(id: repo.refreshSeq) { await loadRest() }
+    }
+
+    /// Rest as Today's ring resolves it (`TodaySnapshot.read`).
+    private func loadRest() async {
+        rest = await TodaySnapshot.read(repo: repo, now: Date()).rest
     }
 
     // MARK: Header
@@ -166,51 +180,107 @@ public struct MenuBarContent: View {
         }
     }
 
-    // MARK: Recovery + HR
+    // MARK: Three rings + sleep stages (2026-12-12)
 
-    private var recoveryBlock: some View {
-        HStack(spacing: 16) {
-            if let recovery {
-                RecoveryRing(score: recovery, diameter: 96, lineWidth: 9, showsLabel: true)
-            } else {
-                emptyRing
+    /// Charge, Effort and Rest side by side as Today shows them, the live pulse under them.
+    private var ringsBlock: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 0) {
+                scoreRing(String(localized: "Charge"), value: rings.charge, fraction: (rings.charge ?? 0) / 100,
+                          color: StrandPalette.chargeColor, unit: "%") { "\(Int($0.rounded()))" }
+                // Stored Effort is 0 to 100; the number follows the wearer's 100 or 21 scale.
+                scoreRing(String(localized: "Effort"), value: rings.effort, fraction: (rings.effort ?? 0) / 100,
+                          color: StrandPalette.effortColor, unit: nil) { [scale = UnitPrefs.resolveEffortScale(effortScaleRaw)] in
+                    UnitFormatter.effortDisplay($0, scale: scale)
+                }
+                scoreRing(String(localized: "Rest"), value: rest, fraction: (rest ?? 0) / 100,
+                          color: StrandPalette.restColor, unit: "%") { "\(Int($0.rounded()))" }
             }
-            Spacer(minLength: 0)
-            VStack(alignment: .trailing, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text("HEART RATE")
                     .font(StrandFont.overline)
                     .tracking(StrandFont.overlineTracking)
                     .foregroundStyle(StrandPalette.textTertiary)
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(displayHR.map(String.init) ?? "—")
-                        .font(StrandFont.number(40))
-                        .foregroundStyle(displayHR == nil ? StrandPalette.textTertiary : StrandPalette.textPrimary)
-                        .contentTransition(.numericText())
-                        .animation(StrandMotion.gentle, value: displayHR)
-                    Text("bpm")
-                        .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                }
+                Spacer(minLength: 4)
+                Text(displayHR.map(String.init) ?? "—")
+                    .font(StrandFont.number(22))
+                    .foregroundStyle(displayHR == nil ? StrandPalette.textTertiary : StrandPalette.textPrimary)
+                    .contentTransition(.numericText())
+                    .animation(StrandMotion.gentle, value: displayHR)
+                Text("bpm")
+                    .font(StrandFont.caption)
+                    .foregroundStyle(StrandPalette.textTertiary)
             }
         }
     }
 
-    private var emptyRing: some View {
-        ZStack {
-            Circle()
-                .stroke(StrandPalette.hairline.opacity(0.55), style: StrokeStyle(lineWidth: 9, lineCap: .round))
-                .frame(width: 96, height: 96)
-            VStack(spacing: 2) {
-                Text("—")
-                    .font(StrandFont.number(28))
-                    .foregroundStyle(StrandPalette.textTertiary)
-                Text("NO DATA")
-                    .font(StrandFont.overline)
-                    .tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textTertiary)
+    private func scoreRing(_ title: String, value: Double?, fraction: Double, color: Color, unit: String?,
+                           format: @escaping (Double) -> String) -> some View {
+        VStack(spacing: 4) {
+            if let value {
+                FlatScoreRing(fraction: fraction, value: value, format: format, color: color,
+                              diameter: 62, lineWidth: 6, unit: unit)
+            } else {
+                Circle()
+                    .stroke(StrandPalette.hairline.opacity(0.55), lineWidth: 6)
+                    .frame(width: 62, height: 62)
+                    .overlay(Text("—").font(StrandFont.number(18)).foregroundStyle(StrandPalette.textTertiary))
             }
+            Text(title)
+                .font(StrandFont.caption)
+                .foregroundStyle(StrandPalette.textSecondary)
         }
-        .frame(width: 96, height: 96)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(value.map { format($0) + (unit ?? "") } ?? "—"))
+    }
+
+    /// "1h 36m" in the reader's language.
+    private static func duration(minutes: Double) -> String {
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute]
+        f.unitsStyle = .abbreviated
+        f.zeroFormattingBehavior = .dropLeading
+        return f.string(from: minutes.rounded() * 60) ?? ""
+    }
+
+    /// Last night's stages as one coloured bar, deep, REM and light in their share of the time asleep.
+    @ViewBuilder
+    private var sleepStagesBar: some View {
+        let stages: [(String, Double, Color)] = [
+            (String(localized: "Deep"), anchor?.deepMin ?? 0, StrandPalette.sleepDeep),
+            (String(localized: "REM"), anchor?.remMin ?? 0, StrandPalette.sleepREM),
+            (String(localized: "Light"), anchor?.lightMin ?? 0, StrandPalette.sleepLight),
+        ]
+        let total = stages.reduce(0) { $0 + $1.1 }
+        if total > 0 {
+            VStack(alignment: .leading, spacing: 5) {
+                GeometryReader { geo in
+                    HStack(spacing: 2) {
+                        ForEach(stages, id: \.0) { stage in
+                            if stage.1 > 0 {
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .fill(stage.2)
+                                    .frame(width: max(2, (geo.size.width - 4) * stage.1 / total))
+                            }
+                        }
+                    }
+                }
+                .frame(height: 8)
+                HStack(spacing: 10) {
+                    ForEach(stages, id: \.0) { stage in
+                        HStack(spacing: 4) {
+                            Circle().fill(stage.2).frame(width: 6, height: 6)
+                            Text(stage.0 + " " + Self.duration(minutes: stage.1))
+                                .font(StrandFont.caption)
+                                .foregroundStyle(StrandPalette.textSecondary)
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
     }
 
     // MARK: Stats row
@@ -278,7 +348,7 @@ public struct MenuBarContent: View {
             } else if let error = live.lastSyncError {
                 Text(error)
                     .font(StrandFont.footnote)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let at = live.lastSyncedAt {
                 Text("History synced \(relativeAgo(at))")
@@ -390,19 +460,16 @@ private func previewEnv(
 }
 
 #Preview("Label — zones") {
-    let (repo, live, model) = previewEnv(
+    let (_, _, model) = previewEnv(
         connected: true, bonded: true, hr: 148, battery: 78,
         metric: .sample(recovery: 71, restingHr: 51, hrv: 62)
     )
     return HStack(spacing: 20) {
-        MenuBarLabel()
-        MenuBarLabel()
+        MenuBarLabel(model: model)
+        MenuBarLabel(model: model)
     }
     .padding(24)
     .background(StrandPalette.surfaceBase)
-    .environmentObject(repo)
-    .environmentObject(live)
-    .environmentObject(model)
     .preferredColorScheme(.dark)
 }
 
@@ -415,6 +482,7 @@ private func previewEnv(
         .environmentObject(repo)
         .environmentObject(live)
         .environmentObject(model)
+        .environmentObject(model.liveHR)
 }
 
 #Preview("Popover — offline / no data") {
@@ -425,5 +493,6 @@ private func previewEnv(
         .environmentObject(repo)
         .environmentObject(live)
         .environmentObject(model)
+        .environmentObject(model.liveHR)
 }
 #endif

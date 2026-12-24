@@ -90,7 +90,8 @@ final class LogPublishCoalesceTests: XCTestCase {
     func testEveryLineIsCapturedSynchronouslyDespiteTheCoalescedPublish() {
         let live = LiveState()
         for i in 0..<50 { live.append(log: "coalesce-probe \(i)") }
-        let mine = live.log.filter { $0.contains("coalesce-probe") }
+        // This fork stamps every line at the sink ("[HH:mm:ss] "); compare the bodies.
+        let mine = live.log.filter { $0.contains("coalesce-probe") }.map(LiveState.withoutLeadingTimestamp)
         XCTAssertEqual(mine.count, 50, "every appended line must be readable immediately")
         XCTAssertEqual(mine.first, "coalesce-probe 0")
         XCTAssertEqual(mine.last, "coalesce-probe 49")

@@ -1,5 +1,6 @@
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
+import StrandCore
 #if os(iOS)
 import BackgroundTasks
 import WidgetKit
@@ -41,25 +42,18 @@ enum CoachBriefScheduler {
         static let widgetBriefDateKey = "coachBrief.widgetDate"
     }
 
-    /// 07:00 — a brief waiting when you check your phone (matches `ScheduledDebugExport`'s default).
-    static let defaultTimeMinutes = 7 * 60
+    /// 06:00, the morning letter's earliest time when none is set (`CoachDailyLetters.defaultEarliestMinutes`).
+    static let defaultTimeMinutes = CoachDailyLetters.defaultEarliestMinutes
     private static let minutesPerDay = 24 * 60
 
-    /// Category id the posted notification carries, so `NotificationPresenter` can recognise a brief tap
-    /// (as opposed to any other local notification) and route it to Coach.
-    static let notificationCategoryId = "coach-brief"
-    private static let requestIdPrefix = "coach-brief-"
+    /// Category id the posted notification carries. A tap opens the coach by its voice (`NotificationRoute`).
+    nonisolated static let notificationCategoryId = "coach-brief"
+    private nonisolated static let requestIdPrefix = "coach-brief-"
 
-    /// The Coach master switch, under the same `noop.` key Android writes and `RootTabView` binds.
-    ///
-    /// Read through `object(forKey:)` rather than `bool(forKey:)` because this pref defaults to TRUE and
-    /// `bool(forKey:)` answers FALSE for a key that was never written. Taking the shorter spelling here
-    /// would have disabled the Coach for every install that had never opened the toggle, which is exactly
-    /// the population whose behaviour must not change.
-    static var coachMasterEnabled: Bool {
-        guard UserDefaults.standard.object(forKey: "noop.coachEnabled") != nil else { return true }
-        return UserDefaults.standard.bool(forKey: "noop.coachEnabled")
-    }
+    /// The Coach master switch. This fork already had one (`CoachFeaturePrefs`, off on a fresh install)
+    /// when upstream added its own under `noop.coachEnabled`; the brief obeys the existing switch rather
+    /// than a second one that could disagree with it.
+    static var coachMasterEnabled: Bool { CoachFeaturePrefs.isEnabled }
 
     /// Tear down whatever the brief has left lying around when the Coach master switch goes off.
     ///
@@ -100,10 +94,31 @@ enum CoachBriefScheduler {
     /// meaning while the master switch can veto it outright.
     static var isEnabled: Bool { coachMasterEnabled && UserDefaults.standard.bool(forKey: K.enabled) }
 
+    /// The morning letter (2026-12-12) took this brief's place: while it is on, the brief's time is the letter's
+    /// earliest time and no separate brief is written.
+    static var replacedByLetter: Bool { CoachDailyLetters.isEnabled(.morning) }
+
     /// Time-of-day to generate, minutes since local midnight. Clamped to a valid minute. Default 07:00.
     static var timeMinutes: Int {
         let v = UserDefaults.standard.object(forKey: K.time) as? Int ?? defaultTimeMinutes
         return min(max(v, 0), minutesPerDay - 1)
+    }
+
+    /// `timeMinutes` as a `Date` a `DatePicker` can bind to (today's date, that hour and minute).
+    /// Same shape as `CoachCheckIn.timeAsDate`, so the two settings rows behave identically.
+    static var timeAsDate: Date {
+        Calendar.current.date(
+            bySettingHour: timeMinutes / 60, minute: timeMinutes % 60, second: 0, of: Date()
+        ) ?? Date()
+    }
+
+    /// Minutes-since-midnight from a picker `Date`, reading hour/minute only. The fallback is the
+    /// scheduler's own default rather than a bare 0, so a `Date` with no hour components cannot silently
+    /// move the brief to midnight.
+    static func minutes(from date: Date) -> Int {
+        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+        guard let hour = c.hour else { return defaultTimeMinutes }
+        return hour * 60 + (c.minute ?? 0)
     }
 
     /// The most recently generated full brief text (for the notification tap-through), or nil before the
@@ -142,6 +157,8 @@ enum CoachBriefScheduler {
         // without waiting for the next scheduled refresh. The kind string must match the widget's
         // `kind` property (see CoachBriefWidget.swift in StrandiOSWidgets).
         WidgetCenter.shared.reloadTimelines(ofKind: Self.widgetKind)
+        // Forge Today carries the brief's first sentence too.
+        WidgetCenter.shared.reloadTimelines(ofKind: "ForgeTodayWidget")
     }
     #endif
 
@@ -260,7 +277,7 @@ enum CoachBriefScheduler {
     /// retry on the next wake instead of marking the day done on a failure).
     @discardableResult
     static func catchUpIfDue(generateBrief: () async -> String?) async -> Bool {
-        guard isEnabled else { return true }
+        guard isEnabled, !replacedByLetter else { return true }
         let now = Date()
         let cal = Calendar.current
         let comps = cal.dateComponents([.hour, .minute], from: now)
@@ -269,9 +286,9 @@ enum CoachBriefScheduler {
         guard UserDefaults.standard.string(forKey: K.lastRun) != dayKey(now) else { return true } // already ran today
 
         // One attempt at a time; see `generationInFlight` for why the day guard alone is not enough.
-        guard await claimGeneration() else { return true }
+        guard claimGeneration() else { return true }
         let generated = await generateBrief()
-        await releaseGeneration()
+        releaseGeneration()
 
         guard let text = generated else {
             // No key/consent/network, or the provider returned nothing. Never mark the day done, so the
@@ -308,17 +325,24 @@ enum CoachBriefScheduler {
     }
 
     private static func postNotification(title: String, body: String, isRetry: Bool = false) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        content.categoryIdentifier = notificationCategoryId
-        // Immediate delivery (trigger nil) — this fires the moment generation completes, it is not a
-        // pre-scheduled fixed-content trigger like `WindDownNudge`'s. One id per day, so a retry
-        // replaces rather than stacks the earlier attempt's notification.
-        let request = UNNotificationRequest(identifier: requestIdPrefix + dayKey(Date()),
-                                            content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        let day = dayKey(Date())
+        Task { @MainActor in
+            // One voice says the morning, and the dial governs it (decision 3): the morning letter holds the morning
+            // over the brief, and a morning another voice already spoke in keeps it. A retry is the same saying of
+            // the day, so the ledger lets it replace the first.
+            guard VoiceGate.morningOwner(over: .coachBrief) == nil,
+                  await VoiceGate.ask(.coachBrief, id: "\(NotificationVoice.coachBrief.rawValue).\(day)") else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.categoryIdentifier = notificationCategoryId
+            VoiceGate.dress(content, .coachBrief)
+            // Immediate delivery (trigger nil) — this fires the moment generation completes, it is not a
+            // pre-scheduled fixed-content trigger like `WindDownNudge`'s. One id per day, so a retry
+            // replaces rather than stacks the earlier attempt's notification.
+            let request = UNNotificationRequest(identifier: requestIdPrefix + day, content: content, trigger: nil)
+            try? await UNUserNotificationCenter.current().add(request)
+        }
     }
 
     /// yyyy-MM-dd local-day key for the once-per-day dedup. POSIX locale so the key is stable everywhere.

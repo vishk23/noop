@@ -1,10 +1,10 @@
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 import StrandAnalytics
 
 /// Surfaces the strap battery state as a user notification — a LOW warning when the cell falls to
 /// the threshold so the user can top up before tonight's sleep, and a CHARGED note when it reaches
-/// 100%. Mirrors `IllnessNotifier`: requestAuthorization() up front when the toggle is enabled,
+/// 100%. Mirrors `IllnessNotifier`: the switch asks for the permission (`NotificationAccess`),
 /// status-only check at fire time, and the persisted gate advances even when delivery is deferred.
 /// On-device only; gated behind the user's "Battery alerts" setting (default ON) by the caller (#368).
 enum BatteryNotifier {
@@ -50,12 +50,9 @@ enum BatteryNotifier {
         ///
         /// Deliberately plural-free. "6 hours ago" needs a plural rule in every locale to avoid printing
         /// "1 hours", and the age here is never below the two-hour window anyway, so the compact form
-        /// carries the same meaning for none of the cost. Shared with the Kotlin twin so the two
-        /// notifications cannot word the same fact differently.
-        static func ageLabel(_ seconds: Int) -> String {
-            let hours = seconds / 3600
-            return hours >= 48 ? "\(hours / 24)d" : "\(hours)h"
-        }
+        /// carries the same meaning for none of the cost. Written once in the shared message words, which
+        /// Android reads through the core, so the two notifications cannot word the same fact differently.
+        static func ageLabel(_ seconds: Int) -> String { AppMessageText.ageLabel(seconds) }
 
         private static let no = Decision(fire: false, ageSeconds: 0)
 
@@ -124,13 +121,6 @@ enum BatteryNotifier {
         }
     }
 
-    /// Ask up front (called when the user enables the alerts) so the system dialog appears at a
-    /// predictable moment, not on the first low-battery crossing.
-    static func requestAuthorization() {
-        UNUserNotificationCenter.current()
-            .requestAuthorization(options: [.alert, .sound]) { _, _ in }
-    }
-
     /// Run the policy against a fresh battery reading and post at most one notification per genuine
     /// crossing. No-op when the setting is off. The persisted flags are written back ALWAYS (so the
     /// gate advances even if the user declined notifications or delivery is deferred — mirroring how
@@ -148,18 +138,17 @@ enum BatteryNotifier {
         d.set(result.newLowAlerted, forKey: lowAlertedKey)
         d.set(result.newFullAlerted, forKey: fullAlertedKey)
         if result.fireLow {
-            post(identifier: "battery-low",
-                 title: String(localized: "Low battery"),
-                 body: String(localized: "Recharge your WHOOP before tonight."))
+            AppMessageNotifier.raise(.batteryLow, words: AppMessageText.batteryLow(pct: pct),
+                                     numbers: ["pct": Double(pct)])
         }
+        // A full strap is news for the page, not a notification (`AppMessagePriority.info`).
         if result.fireFull {
-            post(identifier: "battery-full",
-                 title: String(localized: "Strap fully charged"),
-                 body: String(localized: "Your WHOOP is at 100%."))
+            AppMessageNotifier.raise(.batteryFull, words: AppMessageText.batteryFull(), numbers: ["pct": Double(pct)])
         }
         // #514: the strap has dropped below 100% — pull the stale "fully charged" note (delivered
         // banner + any still-pending request) so it can't linger after the cell discharges.
         if result.clearFull {
+            Task { @MainActor in UpdateStore.shared.removeMessages(.batteryFull) }
             let center = UNUserNotificationCenter.current()
             center.removeDeliveredNotifications(withIdentifiers: ["battery-full"])
             center.removePendingNotificationRequests(withIdentifiers: ["battery-full"])
@@ -180,9 +169,9 @@ enum BatteryNotifier {
                                                    alerted: d.bool(forKey: runtimeAlertedKey))
         d.set(result.newAlerted, forKey: runtimeAlertedKey)
         if result.fire {
-            post(identifier: "battery-runtime",
-                 title: String(localized: "Strap battery low"),
-                 body: String(localized: "\(BatteryEstimator.label(hours: remainingHours)) left on your WHOOP — recharge tonight."))
+            AppMessageNotifier.raise(.batteryRuntime,
+                                     words: AppMessageText.batteryRuntime(hoursLabel: BatteryEstimator.label(hours: remainingHours)),
+                                     numbers: ["hours": remainingHours])
         }
     }
 
@@ -219,11 +208,9 @@ enum BatteryNotifier {
             connected: connected,
             alertedForTs: d.object(forKey: staleAlertedTsKey) as? Int)
         guard decision.fire, let lastSocPct, let lastTsSec else { return }
-        let age = StaleBatteryAlertPolicy.ageLabel(decision.ageSeconds)
-        post(identifier: "battery-stale",
-             title: String(localized: "WHOOP last seen low"),
-             body: String(localized: "\(lastSocPct)% when NOOP last heard from it, \(age) ago. Charge it before tonight."),
-             interruptionLevel: .timeSensitive)
+        AppMessageNotifier.raise(.batteryStale,
+                                 words: AppMessageText.batteryStale(pct: lastSocPct, ageLabel: StaleBatteryAlertPolicy.ageLabel(decision.ageSeconds)),
+                                 numbers: ["pct": Double(lastSocPct), "ageSeconds": Double(decision.ageSeconds)])
         // Persisted AFTER posting, keyed on the reading, so a failed post retries on the next wake.
         d.set(lastTsSec, forKey: staleAlertedTsKey)
     }
@@ -236,10 +223,8 @@ enum BatteryNotifier {
                                                     alerted: d.bool(forKey: criticalAlertedKey))
         d.set(result.newAlerted, forKey: criticalAlertedKey)
         if result.fire {
-            post(identifier: "battery-critical",
-                 title: String(localized: "Charge your WHOOP now"),
-                 body: String(localized: "\(pct)% left. The strap stops recording near 10% — it won't capture tonight unless you charge it."),
-                 interruptionLevel: .timeSensitive)
+            AppMessageNotifier.raise(.batteryCritical, words: AppMessageText.batteryCritical(pct: pct),
+                                     numbers: ["pct": Double(pct)])
         }
     }
 
@@ -267,30 +252,10 @@ enum BatteryNotifier {
                                                    alerted: d.bool(forKey: bedtimeAlertedKey))
         d.set(result.newAlerted, forKey: bedtimeAlertedKey)
         if result.fire, let runway = result.runway {
-            post(identifier: "battery-bedtime",
-                 title: String(localized: "Won't last the night"),
-                 body: String(localized: "\(BatteryEstimator.label(hours: runway.usableHours)) of recording left, but tonight needs about \(BatteryEstimator.label(hours: runway.requiredHours)). Charge before bed."),
-                 interruptionLevel: .timeSensitive)
-        }
-    }
-
-    private static func post(identifier: String, title: String, body: String,
-                             interruptionLevel: UNNotificationInterruptionLevel = .active) {
-        let center = UNUserNotificationCenter.current()
-        // Authorization is requested once via requestAuthorization() when alerts are enabled; here
-        // we only check status (no second system prompt).
-        center.getNotificationSettings { settings in
-            guard settings.authorizationStatus == .authorized else { return }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            content.sound = .default
-            // The two escalation alerts ask for .timeSensitive so they can break through a sleep Focus —
-            // the whole point is reaching the user in the hour before bed. Without the time-sensitive
-            // entitlement the OS silently treats this as .active, so it is safe to request either way.
-            content.interruptionLevel = interruptionLevel
-            center.add(UNNotificationRequest(identifier: identifier,
-                                             content: content, trigger: nil))
+            AppMessageNotifier.raise(.batteryBedtime,
+                                     words: AppMessageText.batteryBedtime(leftLabel: BatteryEstimator.label(hours: runway.usableHours),
+                                                                          neededLabel: BatteryEstimator.label(hours: runway.requiredHours)),
+                                     numbers: ["left": runway.usableHours, "needed": runway.requiredHours])
         }
     }
 }

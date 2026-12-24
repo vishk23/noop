@@ -95,6 +95,12 @@ public struct WhoopExportImporter {
         case "sonos.csv":                 return sleepsName
         case "treinos.csv":               return workoutsName
         case "entradas_diário.csv", "entradas_diario.csv": return journalName
+        // Italian: like pt-BR, all four filenames are localized. Names from a real Italian export; none of
+        // them carries a diacritic, so no folded variant is needed.
+        case "cicli_fisiologici.csv":     return cyclesName
+        case "sonno.csv":                 return sleepsName
+        case "allenamenti.csv":           return workoutsName
+        case "voci_diario.csv":           return journalName
         default:                          return nil
         }
     }
@@ -125,6 +131,8 @@ public struct WhoopExportImporter {
     /// a summary.
     public func `import`(from url: URL) throws -> WhoopImportResult {
         let csvData = try loadCSVData(from: url)
+        // Without one of the four tables this is some other file. It used to read as "Imported 0 records".
+        guard !csvData.isEmpty else { throw ImportError.missingEntry("any table of a WHOOP export") }
 
         var cycles: [WhoopCycleRow] = []
         var sleeps: [WhoopSleepRow] = []
@@ -169,7 +177,7 @@ public struct WhoopExportImporter {
             return try loadFromZip(url)
         }
         // Try as a zip anyway; if that fails, it's not a supported input.
-        if let z = try? loadFromZip(url) { return z }
+        if let z = try? loadFromZip(url), !z.isEmpty { return z }
         throw ImportError.notAZipOrFolder(url.path)
     }
 
@@ -216,6 +224,7 @@ public struct WhoopExportImporter {
 
         var result: [String: Data] = [:]
         var total = 0
+        var unreadable = false
 
         for entry in archive {
             guard entry.type == .file else { continue }
@@ -236,6 +245,7 @@ public struct WhoopExportImporter {
                 }
             } catch {
                 // Corrupt / truncated / oversized entry: skip rather than import partial data.
+                unreadable = true
                 continue
             }
             guard !buffer.isEmpty else { continue }
@@ -246,6 +256,8 @@ public struct WhoopExportImporter {
                 total += buffer.count
             }
         }
+        // Nothing left of the archive because its tables could not be read is a damaged file, not an empty export.
+        if result.isEmpty, unreadable { throw ImportError.damagedEntry("a table in the zip") }
         return result
     }
 
@@ -398,7 +410,8 @@ public struct WhoopExportImporter {
             // journal import silently zeroed out to "without" because neither of the old keys ever
             // matched, regardless of the account's actual answers.
             r.answer   = row.cell("answered_yes", "answered_yes_no", "answer", "answer_text")
-            r.notes    = row.cell("notes")
+            // "note": the Italian export's "Note" column (see the Italian block in HeaderNorm.foreignAliases).
+            r.notes    = row.cell("notes", "note")
 
             // A journal row is only meaningful if it has a question.
             if r.question == nil && r.answer == nil && r.notes == nil { continue }

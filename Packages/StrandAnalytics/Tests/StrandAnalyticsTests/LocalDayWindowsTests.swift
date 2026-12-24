@@ -299,31 +299,32 @@ final class LocalDayWindowsTests: XCTestCase {
         XCTAssertLessThanOrEqual(helperDefault, after)
     }
 
-    // MARK: - Both platforms agree, proven by a committed oracle
+    // MARK: - The committed oracle
 
-    /// The committed oracle, loaded by a path derived from this file's own location.
+    /// The committed oracle, beside this file.
+    ///
+    /// Upstream keeps it under `android/app/src/test/resources/` so a Kotlin twin asserts the same
+    /// bytes. This fork has no Android tree (`docs/FORK_GUIDE.md`), so the cross-platform half of the
+    /// contract is gone — but the file itself is not just a parity token: it is 19 recorded starts,
+    /// their windows, day keys and sleep-window ends, produced once and committed, and re-deriving
+    /// them is what catches a change in this helper's zone handling. It therefore moves here rather
+    /// than being deleted with the tree it lived in.
     ///
     /// It fails rather than skips when the file is absent: an oracle nobody can find would otherwise
-    /// let both platforms stay green while they disagree, which is the whole thing this file guards.
+    /// let the suite stay green while the helper drifts, which is the whole thing this file guards.
     private func loadOracle() throws -> [String: Any] {
-        let relative = "android/app/src/test/resources/local_day_windows_oracle.json"
-        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<8 {
-            let candidate = dir.appendingPathComponent(relative)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                let data = try Data(contentsOf: candidate)
-                let parsed = try JSONSerialization.jsonObject(with: data)
-                return try XCTUnwrap(parsed as? [String: Any], "the oracle must be a JSON object")
-            }
-            dir = dir.deletingLastPathComponent()
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Oracles/local_day_windows_oracle.json")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            XCTFail("committed oracle \(url.path) not found — this test must not pass by default")
+            throw CocoaError(.fileNoSuchFile)
         }
-        XCTFail("committed oracle \(relative) not found above \(#filePath) — this test must not pass by default")
-        throw CocoaError(.fileNoSuchFile)
+        let parsed = try JSONSerialization.jsonObject(with: try Data(contentsOf: url))
+        return try XCTUnwrap(parsed as? [String: Any], "the oracle must be a JSON object")
     }
 
     /// Every value in the committed oracle, re-derived by the helper and compared.
-    ///
-    /// The Kotlin twin asserts the same file, so a change on either side reddens one of the two suites.
     func testSwiftTestReadsTheSameCommittedFile() throws {
         let oracle = try loadOracle()
 

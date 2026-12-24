@@ -15,6 +15,9 @@ public enum SleepStageTotals {
         }
     }
 
+    /// The longest a stage total can honestly run: two days. Anything longer in stored stages is a broken import.
+    public static let maxStageMinutes = 2 * 1_440
+
     /// Stage minutes for one session's `stagesJSON`, or nil if it decodes to nothing usable. The on-device
     /// stager calls awake "wake"; the importer "awake" — both map to `awake`.
     public static func minutes(fromStagesJSON json: String?) -> Minutes? {
@@ -25,8 +28,11 @@ public enum SleepStageTotals {
             for seg in arr {
                 guard let s = (seg["start"] as? NSNumber)?.intValue,
                       let e = (seg["end"] as? NSNumber)?.intValue, e > s,
+                      // A broken import: a span that overflows or outlasts any night is not a stage.
+                      case let (span, overflow) = e.subtractingReportingOverflow(s), !overflow,
+                      span <= maxStageMinutes * 60,
                       let name = seg["stage"] as? String else { continue }
-                let mins = Double(e - s) / 60.0
+                let mins = Double(span) / 60.0
                 switch name {
                 case "wake", "awake": m.awake += mins
                 case "light": m.light += mins
@@ -38,7 +44,12 @@ public enum SleepStageTotals {
             return m.inBed > 0 ? m : nil
         }
         if let dict = obj as? [String: Any] {                  // minute dict (imported)
-            func v(_ k: String) -> Double { (dict[k] as? NSNumber)?.doubleValue ?? 0 }
+            // A value no night can hold (negative, non-finite, beyond `maxStageMinutes`) counts as absent: the
+            // callers turn minutes into whole seconds with `Int(_:)`, which traps on it.
+            func v(_ k: String) -> Double {
+                let x = (dict[k] as? NSNumber)?.doubleValue ?? 0
+                return x.isFinite && x >= 0 && x <= Double(maxStageMinutes) ? x : 0
+            }
             let m = Minutes(awake: v("awake"), light: v("light"), deep: v("deep"), rem: v("rem"))
             return m.inBed > 0 ? m : nil
         }
@@ -232,6 +243,20 @@ public enum SleepStageTotals {
         public var asleepMinutes: Double { Double(asleepSeconds) / 60.0 }
     }
 
+    /// Whether a block starting at `start` is BRIDGED onto a block ending at `previousEnd`: the day's one
+    /// two-tier rule, in one place. A negative gap never bridges (pinned legacy semantics), a gap under
+    /// `gapBridgeMaxMin` always does, and a gap under `nightTailBridgeMaxMin` does only while the onset is
+    /// still in the overnight band (#861).
+    ///
+    /// It is a function rather than inline copies because the main-night grouping and the daily total ask
+    /// the SAME question, and a second copy of the test would be a second opinion about one fact.
+    public static func bridges(start: Int, previousEnd: Int, offsetSec: Int) -> Bool {
+        let gap = start - previousEnd
+        return gap >= 0
+            && (gap < gapBridgeMaxMin * 60
+                || (gap < nightTailBridgeMaxMin * 60 && isOvernightOnset(start, offsetSec: offsetSec)))
+    }
+
     /// True when a block's onset falls in the cold-start overnight band (≥ `overnightStartHour` or
     /// < `overnightEndHour`, local). Retained for callers/tests that still ask the binary question, but
     /// the scored selector no longer GATES on it — it only feeds the cold-start alignment bonus.
@@ -330,8 +355,6 @@ public enum SleepStageTotals {
         guard !blocks.isEmpty else { return [] }
         // Sort indices by onset so bridging sees neighbours, exactly as `bridgeAdjacent` sorts the blocks.
         let order = blocks.indices.sorted { blocks[$0].start < blocks[$1].start }
-        let bridgeS = gapBridgeMaxMin * 60
-        let nightTailBridgeS = nightTailBridgeMaxMin * 60
         // Build the bridged spans AND the original indices that compose each one, in one pass over `order`.
         var bridged: [NightBlock] = []
         var groups: [[Int]] = []
@@ -340,16 +363,10 @@ public enum SleepStageTotals {
             let b = blocks[idx]
             if let last = bridged.last {
                 let gap = b.start - last.end
-                // Unconditional short-wake bridge (< gapBridgeMaxMin), byte-identical to `bridgeAdjacent`.
-                // Then a WIDER bridge for a true overnight night-tail (#861): a gap in
-                // [gapBridgeMaxMin, nightTailBridgeMaxMin) folds the fragment in ONLY when its onset is
-                // still in the overnight band: a real mid-night wake, not an isolated daytime nap. This
-                // stops one overnight sleep being split into a nap + a main sleep, while a daytime nap
-                // (daytime onset, or a gap at/over nightTailBridgeMaxMin) still stands as its own block.
-                let bridges = gap >= 0
-                    && (gap < bridgeS
-                        || (gap < nightTailBridgeS && isOvernightOnset(b.start, offsetSec: offsetSec)))
-                if bridges {
+                // The one bridge rule (`bridges`): unconditional under gapBridgeMaxMin, then the wider
+                // overnight night-tail window (#861). Called rather than restated so this pass and the
+                // daily total cannot drift apart.
+                if bridges(start: b.start, previousEnd: last.end, offsetSec: offsetSec) {
                     if gap > 0 {
                         gaps[gaps.count - 1].append(.init(start: last.end, end: b.start))
                     }
@@ -624,24 +641,16 @@ public enum SleepStageTotals {
         }
         // Order by effective onset so bridging sees neighbours.
         let order = blocks.indices.sorted { onset(blocks[$0]) < onset(blocks[$1]) }
-        let bridgeS = gapBridgeMaxMin * 60
-        let nightTailBridgeS = nightTailBridgeMaxMin * 60
         // Bridged groups of ORIGINAL indices, plus the representative (startTs, stages) the score reads.
         var groups: [[Int]] = []
         var groupEnd: [Int] = []     // running effective end of each bridged group
         for idx in order {
             let b = blocks[idx]
             if let last = groupEnd.last {
-                let gap = onset(b) - last
-                // Same two-tier bridge as `mainNightGroupIndices` so the summed daily total folds in EXACTLY
-                // the fragments the Sleep tab folds into the main night (no nap/total divergence): the
-                // unconditional short-wake bridge (< gapBridgeMaxMin), then the wider overnight night-tail
-                // bridge ([gapBridgeMaxMin, nightTailBridgeMaxMin) only when the fragment's onset is still in
-                // the overnight band) that stops one night being split into a nap + a main sleep. (#861)
-                let bridges = gap >= 0
-                    && (gap < bridgeS
-                        || (gap < nightTailBridgeS && isOvernightOnset(onset(b), offsetSec: offsetSec)))
-                if bridges {
+                // Same two-tier bridge as `mainNightGroupIndices`, through the one `bridges` rule, so the
+                // summed daily total folds in EXACTLY the fragments the Sleep tab folds into the main
+                // night (no nap/total divergence). (#861)
+                if bridges(start: onset(b), previousEnd: last, offsetSec: offsetSec) {
                     groups[groups.count - 1].append(idx)
                     groupEnd[groupEnd.count - 1] = max(last, effEnd(b))
                     continue
@@ -787,8 +796,32 @@ public enum SleepStageTotals {
     /// is learned correctly. `offsetSec` turns each midpoint local; `minDays` is the cold-start floor. (#547)
     public static func habitualMidsleepSec(_ history: [HistoryBlock], offsetSec: Int,
                                            minDays: Int = habitualMinDays) -> Int? {
+        habitualTimeOfDay(history, minDays: minDays) {
+            localSecOfDay($0.midpointSec, offsetSec: offsetSec)
+        }
+    }
+
+    /// The wearer's habitual WAKE time as a LOCAL time-of-day, by the same rule as
+    /// ``habitualMidsleepSec(_:offsetSec:minDays:)`` applied to each night's END.
+    ///
+    /// Used to judge whether a recorded wake is so far off the wearer's pattern that the window should
+    /// be doubted rather than scored (`SleepWindowSettledness`). Wake rather than midsleep because the
+    /// failure being detected is specifically a truncated END: a night cut short by an unfinished
+    /// offload moves the wake a long way while barely touching the onset. (#547's learner, new question.)
+    public static func habitualWakeSec(_ history: [HistoryBlock], offsetSec: Int,
+                                       minDays: Int = habitualMinDays) -> Int? {
+        habitualTimeOfDay(history, minDays: minDays) {
+            localSecOfDay($0.end, offsetSec: offsetSec)
+        }
+    }
+
+    /// The shared body of both learners: pick the longest block per local day (selection-INDEPENDENT,
+    /// so naps drop out and there is no chicken-and-egg with main-night selection), then take the
+    /// circular mean of one time-of-day drawn from each. Factored so the two can never drift apart on
+    /// the de-duplication rule or the cold-start floor. Ties within a day → earlier onset (stable).
+    private static func habitualTimeOfDay(_ history: [HistoryBlock], minDays: Int,
+                                          _ timeOfDay: (HistoryBlock) -> Int) -> Int? {
         guard !history.isEmpty else { return nil }
-        // Longest block per local day (selection-independent). Ties within a day → earlier onset (stable).
         var longestByDay: [String: HistoryBlock] = [:]
         for b in history {
             if let cur = longestByDay[b.dayKey] {
@@ -800,11 +833,10 @@ public enum SleepStageTotals {
             }
         }
         guard longestByDay.count >= minDays else { return nil }
-        // Circular mean of each day's midpoint time-of-day: convert each to an angle, take the mean
-        // direction via the unit-vector sum (order-independent), map back to seconds-of-day. nil when
-        // the resultant vector is degenerate (antipodal/uniform midpoints) — falls back to cold-start.
-        let midSecs = longestByDay.values.map { localSecOfDay($0.midpointSec, offsetSec: offsetSec) }
-        return circularMeanSec(midSecs)
+        // Circular mean: convert each to an angle, take the mean direction via the unit-vector sum
+        // (order-independent), map back to seconds-of-day. nil when the resultant vector is degenerate
+        // (antipodal/uniform times) — falls back to cold-start.
+        return circularMeanSec(longestByDay.values.map(timeOfDay))
     }
 
     /// Minimum mean-resultant-vector length (R = |Σ(sin,cos)| / n, in [0, 1]) for a circular mean to be

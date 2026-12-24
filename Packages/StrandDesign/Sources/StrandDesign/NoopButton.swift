@@ -14,6 +14,7 @@ import SwiftUI
 // Labels are sentence-case (never ALL CAPS), single line, optical-centred with the
 // optional leading icon as one unit, and degrade gracefully under Reduce Motion (the
 // press scale drops; only the dim remains).
+// Analysis migration required: no. Multiline labels only change button presentation.
 
 /// The four button roles. Colour + emphasis differ; geometry is identical across all four.
 public enum NoopButtonKind: Sendable {
@@ -50,6 +51,10 @@ public enum NoopButtonMetrics {
     public static let pressedOpacity: Double = 0.82
     /// Disabled dim, shared so call sites don't invent their own.
     public static let disabledOpacity: Double = 0.4
+    /// The new design's filled buttons are tinted, not solid: the accent washed behind accent text, as iOS
+    /// draws a tinted capsule. A solid accent bar under every page's main action was the loudest thing left
+    /// on the older pages.
+    public static let forgeTintOpacity: Double = 0.16
 }
 
 /// Resolves a `NoopButtonKind` to its concrete fill / label / border tokens. Internal
@@ -60,10 +65,14 @@ struct NoopButtonAppearance {
     let border: Color?        // nil = no hairline edge
     let usesPanelSurface: Bool
 
-    init(_ kind: NoopButtonKind) {
+    init(fill: Color?, label: Color, border: Color?, usesPanelSurface: Bool) {
+        self.fill = fill; self.label = label; self.border = border; self.usesPanelSurface = usesPanelSurface
+    }
+
+    init(_ kind: NoopButtonKind, accent: Color = StrandPalette.accent) {
         switch kind {
         case .primary:
-            fill = StrandPalette.accent
+            fill = accent
             label = StrandPalette.goldDeepText   // designated crisp white for text on accent fills
             border = nil
             usesPanelSurface = false
@@ -74,7 +83,7 @@ struct NoopButtonAppearance {
             usesPanelSurface = true
         case .tertiary:
             fill = nil
-            label = StrandPalette.accent
+            label = accent
             border = nil
             usesPanelSurface = false
         case .destructive:
@@ -82,6 +91,29 @@ struct NoopButtonAppearance {
             label = StrandPalette.goldDeepText   // crisp white on the critical fill
             border = nil
             usesPanelSurface = false
+        }
+    }
+}
+
+extension NoopButtonAppearance {
+    /// The new design's kinds: primary and destructive as tinted capsules (their colour washed behind the
+    /// label in that colour), secondary as a neutral wash, tertiary as before. The raised panel surface the
+    /// shipped design gives secondary is the new design's card colour, so on a card it vanished.
+    init(forgeTinted kind: NoopButtonKind, accent: Color) {
+        switch kind {
+        case .secondary:
+            self.init(fill: StrandPalette.textPrimary.opacity(0.07), label: StrandPalette.textPrimary,
+                      border: nil, usesPanelSurface: false)
+        // The label darkens in light appearance until it reads on its own wash (`legibleText`): a bright
+        // accent (pink, orange) on a pale wash of itself fell below a readable contrast.
+        case .primary:
+            self.init(fill: accent.opacity(NoopButtonMetrics.forgeTintOpacity), label: accent.legibleText,
+                      border: nil, usesPanelSurface: false)
+        case .destructive:
+            self.init(fill: StrandPalette.statusCritical.opacity(NoopButtonMetrics.forgeTintOpacity),
+                      label: StrandPalette.statusCritical.legibleText, border: nil, usesPanelSurface: false)
+        case .tertiary:
+            self.init(kind, accent: accent)
         }
     }
 }
@@ -117,16 +149,22 @@ private struct NoopButtonBackground: View {
 public struct NoopButtonStyle: ButtonStyle {
     private let kind: NoopButtonKind
     private let fullWidth: Bool
+    private let multiline: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.appleInspiredControlColor) private var interfaceColor
 
-    public init(_ kind: NoopButtonKind = .primary, fullWidth: Bool = false) {
+    public init(_ kind: NoopButtonKind = .primary, fullWidth: Bool = false, multiline: Bool = false) {
         self.kind = kind
         self.fullWidth = fullWidth
+        self.multiline = multiline
     }
 
     public func makeBody(configuration: Configuration) -> some View {
-        let appearance = NoopButtonAppearance(kind)
+        let forge = NoopVisualStyle.skin == .forge
+        let appearance = forge
+            ? NoopButtonAppearance(forgeTinted: kind, accent: interfaceColor ?? StrandPalette.accent)
+            : NoopButtonAppearance(kind, accent: interfaceColor ?? StrandPalette.accent)
         let pressed = configuration.isPressed
         // Reduce Motion: no scale, dim only. Otherwise subtle scale + dim.
         let scale: CGFloat = (pressed && !reduceMotion) ? NoopButtonMetrics.pressedScale : 1
@@ -136,16 +174,20 @@ public struct NoopButtonStyle: ButtonStyle {
             .labelStyle(.titleAndIcon)
             .font(StrandFont.headline.weight(.semibold))
             .tracking(NoopButtonMetrics.tracking)
-            .lineLimit(1)
+            .lineLimit(multiline ? 2 : 1)
+            .multilineTextAlignment(.center)
             .minimumScaleFactor(0.9)
             .foregroundStyle(appearance.label)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .padding(.horizontal, NoopButtonMetrics.hPadding)
-            .frame(height: NoopButtonMetrics.height)
-            .frame(minHeight: NoopButtonMetrics.minHitTarget)
+            .padding(.vertical, multiline ? 8 : 0)
+            .frame(height: multiline ? nil : NoopButtonMetrics.height)
+            .frame(minHeight: multiline ? 56 : NoopButtonMetrics.minHitTarget)
             .contentShape(Rectangle())
             .background(NoopButtonBackground(appearance: appearance))
-            .clipShape(RoundedRectangle(cornerRadius: NoopButtonMetrics.cornerRadius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: forge && !multiline ? NoopButtonMetrics.height / 2
+                                                                         : NoopButtonMetrics.cornerRadius,
+                                        style: .continuous))
             .opacity(isEnabled ? opacity : NoopButtonMetrics.disabledOpacity)
             .scaleEffect(scale)
             .animation(reduceMotion ? nil : StrandMotion.interactive, value: pressed)
@@ -168,6 +210,7 @@ public struct NoopButton: View {
     private let systemImage: String?
     private let kind: NoopButtonKind
     private let fullWidth: Bool
+    private let multiline: Bool
     private let action: () -> Void
 
     public init(
@@ -175,12 +218,14 @@ public struct NoopButton: View {
         systemImage: String? = nil,
         kind: NoopButtonKind = .primary,
         fullWidth: Bool = false,
+        multiline: Bool = false,
         action: @escaping () -> Void
     ) {
         self.title = title
         self.systemImage = systemImage
         self.kind = kind
         self.fullWidth = fullWidth
+        self.multiline = multiline
         self.action = action
     }
 
@@ -197,7 +242,7 @@ public struct NoopButton: View {
                 Text(title)
             }
         }
-        .buttonStyle(NoopButtonStyle(kind, fullWidth: fullWidth))
+        .buttonStyle(NoopButtonStyle(kind, fullWidth: fullWidth, multiline: multiline))
     }
 }
 
@@ -230,3 +275,29 @@ public struct NoopButton: View {
     .preferredColorScheme(.dark)
 }
 #endif
+
+// MARK: - Prominent system buttons
+
+/// A screen's main system button. The shipped design keeps the solid `.borderedProminent`; the new design
+/// draws it as a tinted capsule, the same quiet main action `NoopButtonStyle` gives there, so a page built on
+/// system buttons does not end in a solid bar the rest of the design no longer has.
+public struct NoopProminentButtonStyle: PrimitiveButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        #if os(iOS)
+        if NoopVisualStyle.skin == .forge {
+            Button(configuration).buttonStyle(.bordered).buttonBorderShape(.capsule)
+        } else {
+            Button(configuration).buttonStyle(.borderedProminent)
+        }
+        #else
+        Button(configuration).buttonStyle(.borderedProminent)
+        #endif
+    }
+}
+
+public extension PrimitiveButtonStyle where Self == NoopProminentButtonStyle {
+    /// `.borderedProminent` in the shipped design, a tinted capsule in the new one.
+    static var noopProminent: NoopProminentButtonStyle { NoopProminentButtonStyle() }
+}

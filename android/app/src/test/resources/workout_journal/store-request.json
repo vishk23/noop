@@ -1,0 +1,13 @@
+{
+  "dir": "/data/workout",
+  "from": 0,
+  "startMs": 1700000000123,
+  "sport": "Tennis",
+  "deviceId": "my-whoop",
+  "avgHr": 132,
+  "peakHr": 145,
+  "liveStrain": 8.4,
+  "pausedAtMs": 1700000090456,
+  "pausedDurationMs": 45000,
+  "samples": [[1700000001, 120], [1700000002, 145]]
+}

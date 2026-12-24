@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The translated score names are found by name at run time (ScoreNamesResources), so resource shrinking
+     cannot see them used. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/*__native" />

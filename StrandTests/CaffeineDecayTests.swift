@@ -140,6 +140,17 @@ final class CaffeineDecayTests: XCTestCase {
         XCTAssertEqual(mg(at: -60), .some(2000))     // clamped upper bound
     }
 
+    /// An entry the watch sends again after the phone stored it carries the same id: logged once.
+    @MainActor
+    func testStoreLogsAnIdOnce() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let store = freshStore(now: now)
+        let id = UUID()
+        store.log(at: now, mg: 95, id: id)
+        store.log(at: now, mg: 95, id: id)
+        XCTAssertEqual(store.intakes.map(\.id), [id])
+    }
+
     @MainActor
     func testStorePrunesOldIntakesOnLoad() {
         let now = Date(timeIntervalSince1970: 1_000_000)

@@ -6,6 +6,7 @@ import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.Watch
 import androidx.compose.ui.graphics.vector.ImageVector
 
 // MARK: - AppChangelog (ported byte-for-byte from Strand/System/AppChangelog.swift)
@@ -26,7 +27,7 @@ object AppChangelog {
      * Bump this when you add a release below. The "What's New" sheet shows automatically when the
      * stored last-seen version is behind this. (Decoupled from the bundle version on purpose.)
      */
-    const val CURRENT_VERSION = "12.0.0"
+    const val CURRENT_VERSION = "13.2.0"
 
     data class Release(
         val version: String,
@@ -37,6 +38,50 @@ object AppChangelog {
 
     /** Newest first. */
     val releases: List<Release> = listOf(
+        Release(
+            version = "13.2.0",
+            title = uiString(R.string.l10n_app_changelog_beyond_the_strap_309d99d9),
+            date = "December 2026",
+            items = listOf(
+                "**NOOP without a strap (Beta).** An Apple Watch, or a watch or ring through Health Connect on Android, can stand in for the strap: its heart rate, HRV and sleep are scored like a strap's.",
+                "**intervals.icu.** Send your workouts and morning wellness there, bring its activities back and train its planned workouts as guided intervals.",
+                "**Food in fewer taps.** Paste a list of what you ate, log a pot once and eat it in portions, and undo any delete from the bar at the bottom.",
+                "**Snappier pages.** Sleep, Health and Training open without the long pauses, and a page reloads only when its own data changed.",
+            ),
+        ),
+        Release(
+            version = "13.1.1",
+            title = uiString(R.string.l10n_app_changelog_calmer_with_your_phone_s_alarm_4314197a),
+            date = "December 2026",
+            items = listOf(
+                "**Your phone's alarm wakes the strap too.** Turn on “Use the phone's alarm” under Alarms and the strap follows it: on Android directly, on iPhone through a Shortcut.",
+                "**Calmer to look at.** Only the score rings glow. Cards and rows lose their colour washes, and Settings opens on search.",
+                "**Sleep your way.** The sleep history shows hours, efficiency, resting heart rate, HRV and more, and the night card can switch to the stages graph from the Mac.",
+                "**Exercises in your language.** All 1,324 exercises carry the names gyms in your country use.",
+            ),
+        ),
+        Release(
+            version = "13.1.0",
+            title = uiString(R.string.l10n_app_changelog_training_planned_for_you_22dd0426),
+            date = "December 2026",
+            items = listOf(
+                "**A Training tab for doing.** One button starts a session, your strength, walking and running plans sit side by side, and the week shows what is planned and what is done.",
+                "**ECG on Android.** A WHOOP MG records an ECG on Android too, and both apps compare, mark and share readings.",
+                "**A new journal.** Every habit once, in your language, with amount and time. Yesterday comes up in the morning, and the journal shows what went together with your days.",
+                "**Every night read again.** After the update NOOP calculates your history once more. A sofa evening your strap scored awake no longer counts as sleep.",
+            ),
+        ),
+        Release(
+            version = "13.0.0",
+            title = uiString(R.string.l10n_app_changelog_effort_recalibrated_2e0ebab7),
+            date = "November 2026",
+            items = listOf(
+                "**Effort, recalibrated.** One curve, fitted on 3,760 workouts that 15 people shared. A quiet day no longer adds up to a moderate one, and hard training counts for more.",
+                "**Your own maximum heart rate.** NOOP learns it from the peaks you hold in workouts. Settings shows where the value comes from, and a value you enter always wins.",
+                "**Every day scored the same way.** After the update NOOP calculates your whole history again, once. Keep NOOP open; if it is closed, it continues where it stopped.",
+                "**A calmer start to the night.** Short quiet spells before you fall asleep no longer pull the start of the night forward. The earlier method stays in Settings.",
+            ),
+        ),
         Release(
             version = "12.0.0",
             title = uiString(R.string.l10n_app_changelog_today_your_way_heart_rate_any_5e1308b3),
@@ -2748,6 +2793,12 @@ object AppChangelog {
             icon = Icons.Outlined.VerifiedUser,
             title = uiString(R.string.l10n_app_changelog_whoop_4_0_is_the_supported_16893d9d),
             body = uiString(R.string.onboarding_expectation_whoop_support_body),
+        ),
+        // NOOP without a strap (2026-12-09): a watch is a full device, and its scores are close, not equal.
+        Expectation(
+            icon = Icons.Outlined.Watch,
+            title = uiString(R.string.onboarding_expectation_watch_title),
+            body = uiString(R.string.onboarding_expectation_watch_body),
         ),
         Expectation(
             icon = Icons.Outlined.HourglassEmpty,

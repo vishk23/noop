@@ -33,6 +33,10 @@ enum AppClock {
         _ = localeObserver
         cacheLock.lock(); defer { cacheLock.unlock() }
         if let cachedSystem24 { return cachedSystem24 }
+        #if os(Android)
+        // The wearer's choice or the phone's switch, resolved by the host; Foundation reads neither here.
+        if let host = CoreLocalization.uses24Hour { cachedSystem24 = host; return host }
+        #endif
         let template = DateFormatter.dateFormat(fromTemplate: "j", options: 0,
                                                 locale: Locale.autoupdatingCurrent) ?? "H"
         let v = !template.contains("a")
@@ -44,12 +48,14 @@ enum AppClock {
         ClockFormat.uses24Hour(preference: preference, systemUses24Hour: systemUses24Hour)
     }
 
-    /// #1829: memoised for the same reason - `AppLanguage.activeLocale` reads
-    /// `Bundle.main.preferredLocalizations` and then CONSTRUCTS a `Locale`, per access.
+    /// #1829: memoised for the same reason - `AppLanguage.bundleLocale()` reads
+    /// `Bundle.main.preferredLocalizations` and then CONSTRUCTS a `Locale`, per access. `AppLanguage.activeLocale`
+    /// reads this memo, so a device region change must reach it: the observer is armed here too.
     static var activeLocale: Locale {
+        _ = localeObserver
         cacheLock.lock(); defer { cacheLock.unlock() }
         if let cachedActiveLocale { return cachedActiveLocale }
-        let l = AppLanguage.activeLocale
+        let l = AppLanguage.bundleLocale()
         cachedActiveLocale = l
         return l
     }

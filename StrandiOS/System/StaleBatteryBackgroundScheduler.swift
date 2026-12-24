@@ -36,6 +36,14 @@ enum StaleBatteryBackgroundScheduler {
                 // re-arming means one expiry leaves the warning permanently unscheduled, which is the
                 // failure mode this whole task exists to avoid.
                 schedule()
+                // The weigh-in reminder arms single dates ahead (so a day with a weigh-in stays quiet); this
+                // periodic wake keeps that window full while the app stays closed.
+                BodyMeasurementReminder.refresh()
+                JournalReminder.refresh()
+                // The dial's pause may have ended while the app stayed closed: its reminders come back.
+                await VoiceGate.refresh()
+                // A time zone the phone moved into while the app stayed closed: the one jet-lag notification.
+                await JetLagWatch.check(background: true)
                 await operation()
                 guard !Task.isCancelled else { return }
                 completion.finish(success: true)

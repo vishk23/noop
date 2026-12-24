@@ -1,5 +1,7 @@
 package com.noop.ui
 
+import com.noop.analytics.BaselineState
+import com.noop.analytics.BaselineStatus
 import com.noop.analytics.DaytimeBaselines
 import com.noop.analytics.DaytimeStress
 import com.noop.data.WhoopRepository
@@ -22,9 +24,12 @@ import java.time.ZoneId
  * fifteen seconds; the card holds its previous curve meanwhile, by design, so the morning's curve stayed on
  * screen looking current. Warm from the same process, the resume is now immediate.
  *
- * In memory and per process, the same contract [com.noop.analytics.AnalyzeRecentDayCache] keeps: it never
- * persists, never crosses the backup boundary, and a miss is byte-for-byte the full path. Nothing is banked
- * from here, so there is no data-loss surface.
+ * In memory, backed by ONE persisted slot ([disk], the app's SharedPreferences): the periodic widget worker
+ * usually runs in a fresh process after the OS killed the app, and with a memory-only memo every
+ * sync-then-kill cycle paid the full fold on its next wake (review 2026-12-08). The slot holds the last key
+ * and its lens; a different key (another day, a backfill inside the window) ignores it and folds. It never
+ * crosses the backup boundary, and a miss is byte-for-byte the full path. Nothing is banked from here, so
+ * there is no data-loss surface.
  *
  * ONE slot rather than a map, deliberately. Every caller resolves for the same active device and the same
  * local day, so a second slot would only ever hold a key nothing asks for again, and a map would grow for
@@ -35,17 +40,74 @@ import java.time.ZoneId
  * the omission safe; move it and the key has to gain the flag.
  */
 internal object StressLensCache {
+    /** The one persisted slot: the last key and its encoded lens. */
+    interface Disk {
+        fun load(): Pair<String, String>?
+        fun save(key: String, encoded: String)
+    }
+
+    /** Installed by the application; null in tests that do not exercise it. */
+    @Volatile var disk: Disk? = null
+
     private val gate = Mutex()
     private var key: String? = null
     private var mode: DaytimeStress.ScoringMode? = null
 
     @Synchronized
-    private fun cached(candidate: String): DaytimeStress.ScoringMode? = mode.takeIf { key == candidate }
+    private fun cached(candidate: String): DaytimeStress.ScoringMode? {
+        mode?.takeIf { key == candidate }?.let { return it }
+        val (storedKey, encoded) = runCatching { disk?.load() }.getOrNull() ?: return null
+        if (storedKey != candidate) return null
+        val read = decode(encoded) ?: return null
+        key = candidate
+        mode = read
+        return read
+    }
 
     @Synchronized
     private fun store(candidate: String, resolved: DaytimeStress.ScoringMode) {
         key = candidate
         mode = resolved
+        runCatching { disk?.save(candidate, encode(resolved)) }
+    }
+
+    /** The persisted form: `day`, or `base|` and the HR state, then the RMSSD state or `-`. */
+    fun encode(mode: DaytimeStress.ScoringMode): String = when (mode) {
+        DaytimeStress.ScoringMode.DayRelative -> "day"
+        is DaytimeStress.ScoringMode.BaselineRelative ->
+            "base|" + encodeState(mode.hr) + "|" + (mode.rmssd?.let(::encodeState) ?: "-")
+    }
+
+    /** Null for anything that is not exactly what [encode] writes. */
+    fun decode(text: String): DaytimeStress.ScoringMode? {
+        if (text == "day") return DaytimeStress.ScoringMode.DayRelative
+        val parts = text.split("|")
+        if (parts.size != 3 || parts[0] != "base") return null
+        val hr = decodeState(parts[1]) ?: return null
+        val rmssd = if (parts[2] == "-") null else (decodeState(parts[2]) ?: return null)
+        return DaytimeStress.ScoringMode.BaselineRelative(hr, rmssd)
+    }
+
+    private fun encodeState(s: BaselineState): String =
+        listOf(s.baseline, s.spread, s.nValid, s.nightsSinceUpdate, s.status.raw).joinToString(",")
+
+    private fun decodeState(text: String): BaselineState? {
+        val f = text.split(",")
+        if (f.size != 5) return null
+        return BaselineState(
+            baseline = f[0].toDoubleOrNull() ?: return null,
+            spread = f[1].toDoubleOrNull() ?: return null,
+            nValid = f[2].toIntOrNull() ?: return null,
+            nightsSinceUpdate = f[3].toIntOrNull() ?: return null,
+            status = BaselineStatus.values().firstOrNull { it.raw == f[4] } ?: return null,
+        )
+    }
+
+    /** For tests: what a fresh process sees, the persisted slot kept. */
+    @Synchronized
+    fun forgetProcessMemory() {
+        key = null
+        mode = null
     }
 
     /**
@@ -70,22 +132,40 @@ internal object StressLensCache {
         }
     }
 
-    /** For tests, and for any future caller that needs to force the fold. */
+    /** For tests, and for any future caller that needs to force the fold: the persisted slot goes too. */
     @Synchronized
     fun clear() {
         key = null
         mode = null
+        runCatching { disk?.save("", "") }
+    }
+
+    /**
+     * The persisted slot in the app's preferences: one key, one lens, overwritten on each fold. Stamped with the
+     * build, so an update installed during the day folds with its own code instead of serving the old build's lens.
+     */
+    class PrefsDisk(context: android.content.Context, private val build: Int = com.noop.BuildConfig.VERSION_CODE) : Disk {
+        private val prefs = context.applicationContext.getSharedPreferences("stress_lens", android.content.Context.MODE_PRIVATE)
+        override fun load(): Pair<String, String>? {
+            if (prefs.getInt("build", -1) != build) return null
+            val k = prefs.getString("key", null) ?: return null
+            val m = prefs.getString("mode", null) ?: return null
+            return if (k.isEmpty()) null else k to m
+        }
+        override fun save(key: String, encoded: String) {
+            prefs.edit().putInt("build", build).putString("key", key).putString("mode", encoded).apply()
+        }
     }
 }
 
 /**
  * The one foreground-surface resolver for daytime-stress scoring.
  *
- * Both Stress detail and Today's hosted Stress card call this funnel. When the personal lens is off,
- * it returns immediately without touching trailing history. When it is on, today's local day is
- * excluded and the previous 30 days are reduced one at a time into the same personal baseline.
- * Background widgets deliberately do not opt in: paying for 30 days of raw reads on an unprompted
- * periodic tick would make a display preference an always-on workload.
+ * Stress detail, Today's hosted Stress card and the background widget pass call this funnel. When the
+ * personal lens is off, it returns immediately without touching trailing history. When it is on, today's
+ * local day is excluded and the previous 30 days are reduced one at a time into the same personal baseline,
+ * at most once per local day and history: [StressLensCache] keeps the answer across processes, so a widget
+ * tick after the app was killed reads it instead of folding again.
  */
 internal suspend fun selectedDaytimeStressMode(
     repo: WhoopRepository,

@@ -35,6 +35,24 @@ object CoachHandoff {
     @Volatile
     var pendingPrompt: String? = null
 
+    /** A metric handed over by "Ask coach" (title and the card's summary), read once by the chat. */
+    @Volatile
+    var pendingCard: Pair<String, String>? = null
+
+    fun consumeCard(): Pair<String, String>? = pendingCard.also { pendingCard = null }
+
+    /** The follow-ups [pendingCard] brings along instead of the general ones, read once with it. */
+    @Volatile
+    var pendingCardQuestions: List<String>? = null
+
+    fun consumeCardQuestions(): List<String>? = pendingCardQuestions.also { pendingCardQuestions = null }
+
+    /** A sentence for the composer to finish, not to send (the planner's "Tell the coach about you"), read once. */
+    @Volatile
+    var pendingComposer: String? = null
+
+    fun consumeComposer(): String? = pendingComposer.also { pendingComposer = null }
+
     /** Take the pending question and clear it, so a recomposition cannot send it twice. */
     fun consume(): String? {
         val p = pendingPrompt

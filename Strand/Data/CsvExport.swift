@@ -7,6 +7,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WhoopStore
 import StrandImport
+import StrandCore
 
 /// Settings → Backup & restore → "Export CSV…": serialize the merged WHOOP history (imported wins
 /// per day — exactly what the dashboards show; Apple Health rows are deliberately EXCLUDED so a
@@ -91,13 +92,21 @@ enum CsvExport {
                 for w in try await store.workouts(deviceId: id, from: 0, to: hi, limit: 100_000)
                 where seenCompW.insert("\(w.startTs)|\(w.sport)").inserted { compWorkouts.append(w) }
             }
-            // Journal: natural key (day, question), active-first.
+            // Journal: the imported rows by natural key (day, question), active-first, then everything else the
+            // journal holds, named in English so the archive re-imports (`JournalExport`).
             var seenJournal = Set<String>()
-            var journal: [JournalEntry] = []
+            var importedJournal: [JournalEntry] = []
             for id in importedIds {
                 for j in try await store.journalEntries(deviceId: id, from: fromDay, to: toDay)
-                where seenJournal.insert("\(j.day)|\(j.question)").inserted { journal.append(j) }
+                where seenJournal.insert("\(j.day)|\(j.question)").inserted { importedJournal.append(j) }
             }
+            let observations = await JournalObservations.read(reader: repo.storeReader(store), from: "2000-01-01",
+                                                              to: Repository.localDayKey(Date()))
+            let journalSettings = Dictionary(((try? await store.journalBehaviourSettings()) ?? []).map { ($0.id, $0) },
+                                             uniquingKeysWith: { _, b in b })
+            let journal = JournalExport.whoopRows(imported: importedJournal, observations: observations,
+                                                  settings: journalSettings)
+            let journalEventsCSV = JournalExport.eventsCSV(observations, settings: journalSettings)
             // Sidecar: every metricSeries row under EVERY NOOP source id, full fidelity (rows keep
             // their own deviceId, so union entries stay distinguishable on re-import).
             var sidecar: [String: [MetricPoint]] = [:]
@@ -173,6 +182,7 @@ enum CsvExport {
                     ("workouts.csv",
                      Data(WhoopCsvExporter.workoutsCSV(workouts, sourceLabel: { workoutSource($0, computedIds: computedIds) }).utf8)),
                     ("journal_entries.csv", Data(WhoopCsvExporter.journalCSV(journal).utf8)),
+                    ("journal_events.csv", Data(journalEventsCSV.utf8)),
                     ("noop_metric_series.json", WhoopCsvExporter.metricSeriesJSON(sidecar)),
                 ]
                 // Deflate to a temp path off main; the cheap atomic swap into the user's chosen destination
@@ -218,7 +228,7 @@ enum CsvExport {
             return .exported(dest)
             #endif
         } catch {
-            return .failure("CSV export failed: \(error.localizedDescription)")
+            return .failure(BackupProblemText.say(BackupProblemText.code(writing: error), restoring: false))
         }
     }
 

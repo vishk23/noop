@@ -196,4 +196,3 @@ final class ClientHelloOutcomeTests: XCTestCase {
         XCTAssertTrue(line!.contains("UNVERIFIED"), line!)
     }
 }
-

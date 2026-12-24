@@ -77,11 +77,16 @@ public enum MuscleAttribution {
     /// Order matters: the first rule that matches wins, so the more specific phrase has to be tested
     /// before the word it contains. "leg curl" is hamstrings and must be decided before "curl" sends
     /// it to biceps; "front raise" is shoulders and must beat "raise"; "calf raise" likewise.
+    ///
+    /// A rule matches from the start of a word, so a plural ("rows", "triceps") still matches but a
+    /// word hidden inside another does not: "narrow" contains "row" and is not one.
     public static func muscles(for exercise: String) -> [MuscleGroup] {
         let n = normalise(exercise)
         guard !n.isEmpty else { return [] }
-        guard !unattributable.contains(where: { n.contains($0) }) else { return [] }
-        for (needle, groups) in rules where n.contains(needle) {
+        let words = " " + n
+        func has(_ needle: String) -> Bool { words.contains(" " + needle) }
+        guard !unattributable.contains(where: has) else { return [] }
+        for (needle, groups) in rules where has(needle) {
             return groups
         }
         return []
@@ -133,6 +138,8 @@ public enum MuscleAttribution {
         // whole contract here, not a stylistic choice.
         ("rear delt", [.shoulders, .upperBack]),
         ("reverse fly", [.shoulders, .upperBack]),
+        // The pec-deck machine's other name; it used to match through the "fly" inside it.
+        ("butterfly", [.chest]),
         ("fly", [.chest]),
         ("push up", [.chest, .triceps]),
         ("pushup", [.chest, .triceps]),

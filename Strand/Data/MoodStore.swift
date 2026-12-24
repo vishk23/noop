@@ -1,5 +1,6 @@
 import Foundation
 import WhoopStore
+import StrandCore
 
 // MARK: - MoodStore
 //
@@ -14,40 +15,6 @@ import WhoopStore
 // a plain overwrite, so "once a day, editable" needs no extra bookkeeping.
 //
 // Fully offline and opt-in by action: a row exists only when the user taps a face.
-
-enum MoodStore {
-    /// Dedicated source id for native mood rows (mirrors `Repository.journalDeviceId`
-    /// — imports write under their own device ids and can never touch this one).
-    static let moodDeviceId = "noop-mood"
-
-    /// metricSeries key for the daily 1–5 mood scalar.
-    static let moodKey = "mood"
-
-    /// The check-in scale: 1 (lowest) … 5 (highest).
-    static let scale: ClosedRange<Int> = 1...5
-
-    /// Face glyph for a stored 1–5 value (clamps out-of-range defensively).
-    static func face(for value: Int) -> String {
-        switch value {
-        case ...1: return "😞"
-        case 2:    return "😕"
-        case 3:    return "😐"
-        case 4:    return "🙂"
-        default:   return "😄"
-        }
-    }
-
-    /// Neutral, non-clinical word for a stored 1–5 value — never a verdict.
-    static func label(for value: Int) -> String {
-        switch value {
-        case ...1: return String(localized: "Rough")
-        case 2:    return String(localized: "Low")
-        case 3:    return String(localized: "Okay")
-        case 4:    return String(localized: "Good")
-        default:   return String(localized: "Great")
-        }
-    }
-}
 
 // MARK: - Persistence (Repository extension)
 
@@ -69,12 +36,16 @@ extension Repository {
     }
 
     /// Save (or overwrite) the day's mood. One row per local day — the upsert's
-    /// (deviceId, day, key) conflict target makes an edit replace the earlier tap.
-    func saveMood(day: String, value: Int) async {
+    /// (deviceId, day, key) conflict target makes an edit replace the earlier tap. True when the mood
+    /// reached the store; a value off the scale, a store not open yet or a refused write give false.
+    @discardableResult
+    func saveMood(day: String, value: Int) async -> Bool {
         guard MoodStore.scale.contains(value),
-              let store = await storeHandle() else { return }
-        _ = try? await store.upsertMetricSeries(
-            [MetricPoint(day: day, key: MoodStore.moodKey, value: Double(value))],
-            deviceId: MoodStore.moodDeviceId)
+              let store = await storeHandle() else { return false }
+        // The journal's day check is the one place a mood is stored; it keeps the `noop-mood` series in step.
+        guard (try? await JournalBook.answer(store: store, day: day, id: "mood", answer: true, scale: value)) != nil
+        else { return false }
+        JournalReminder.noteLogged(day: day)
+        return true
     }
 }

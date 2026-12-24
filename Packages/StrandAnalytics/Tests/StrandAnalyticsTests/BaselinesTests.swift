@@ -3,6 +3,15 @@ import XCTest
 
 final class BaselinesTests: XCTestCase {
 
+    /// A fold over nightly skin-temperature DEVIATIONS becomes usable with the deviation bounds, and never
+    /// with the absolute ones, which reject every value near zero (the cycle engine sat on "learning").
+    func testSkinTempDeviationFoldBecomesUsable() {
+        let deviations: [Double?] = (0..<30).map { i in i % 2 == 0 ? -0.2 : 0.3 }
+        XCTAssertTrue(Baselines.foldHistory(deviations, cfg: Baselines.skinTempDeviationCfg).usable)
+        XCTAssertFalse(Baselines.foldHistory(deviations, cfg: Baselines.metricCfg["skin_temp"]!).usable)
+    }
+
+
     func testFirstNightSeeds() {
         let s = Baselines.update(nil, value: 50, cfg: Baselines.hrvCfg)
         XCTAssertEqual(s.baseline, 50.0, accuracy: 1e-9)
@@ -349,5 +358,15 @@ final class BaselinesTests: XCTestCase {
         XCTAssertEqual(Baselines.metricCfg["daytime_rmssd"], Baselines.daytimeRMSSDCfg)
         XCTAssertNotEqual(Baselines.daytimeHRCfg, Baselines.restingHRCfg)
         XCTAssertNotEqual(Baselines.daytimeRMSSDCfg, Baselines.hrvCfg)
+    }
+
+    /// The stored skin-temp deviation rounds ties away from zero: −0.125 °C (an exact binary tie at 2 dp)
+    /// stores −0.13. Pinned against the Kotlin twin's `roundedDelta2dpRoundsNegativeTiesAwayFromZero`.
+    func testRoundedDelta2dpRoundsTiesAwayFromZero() throws {
+        let cfg = try XCTUnwrap(Baselines.metricCfg["skin_temp"])
+        let s = Baselines.foldHistory(Array(repeating: 34.0, count: 14), cfg: cfg)
+        XCTAssertEqual(s.baseline, 34.0)
+        XCTAssertEqual(Baselines.roundedDelta2dp(33.875, state: s), -0.13)
+        XCTAssertEqual(Baselines.roundedDelta2dp(34.125, state: s), 0.13)
     }
 }

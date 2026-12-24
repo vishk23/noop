@@ -14,6 +14,7 @@ import com.noop.data.SkinTempRow
 import com.noop.data.SleepStateRow
 import com.noop.data.V18AuxRow
 import com.noop.data.V18AuxSlot
+import com.noop.data.Whoop4AuxRow
 import com.noop.data.Spo2Row
 import com.noop.data.StepRow
 import com.noop.data.StreamBatch
@@ -142,6 +143,9 @@ private fun ByteArray.histU32(off: Int, limit: Int): Long? {
         ((this[off + 3].toLong() and 0xFFL) shl 24)
 }
 
+/** Signed little-endian i32 (two's complement) -> Long. null when out of range. Mirrors Swift `readI32`. */
+private fun ByteArray.histI32(off: Int, limit: Int): Long? = histU32(off, limit)?.toInt()?.toLong()
+
 /**
  * Re-widen a 32-bit value that was narrowed to `Int` back into the UNSIGNED 0..4294967295 domain.
  *
@@ -194,7 +198,7 @@ private val HIST_V24 = HistVersion(
     rrFirstOff = 23,
     spo2RedOff = 68,
     spo2IrOff = 70,
-    skinTempRawOff = 72,
+    skinTempRawOff = 76, // decidegrees; @72 (read here before) is not a temperature
     respRateRawOff = 80,
     gravityXOff = 40,
     gravityYOff = 44,
@@ -216,6 +220,12 @@ private fun histVersionLayout(version: Int): HistVersion? = when (version) {
     else -> null
 }
 
+/** The 23 WHOOP 4.0 v24 @86 status bytes seen on one strap (41.17.6.0); twin of Swift `whoop4SpO2StatusBytes`. */
+private val WHOOP4_SPO2_STATUS_BYTES = setOf(
+    0x01, 0x02, 0x03, 0x04, 0x08, 0x10, 0x14, 0x18, 0x20, 0x24, 0x28, 0x30,
+    0x34, 0x38, 0x80, 0x84, 0x88, 0x90, 0x94, 0x98, 0xa0, 0xa4, 0xa8,
+)
+
 /**
  * Decode a single type-47 HISTORICAL_DATA frame into the same flat parsed-map keys the Swift
  * `postHooks["historical_data"]` produces. Returns null when the frame is not a valid type-47
@@ -223,7 +233,7 @@ private fun histVersionLayout(version: Int): HistVersion? = when (version) {
  * Swift `if !r.ok || r.crcOK == false { continue }` + unmapped-layout guard.
  *
  * Keys emitted (only when present in the frame): `hist_version`, `unix`, `heart_rate`, `rr_count`,
- * `rr_intervals` (List<Int>), `spo2_red`, `spo2_ir`, `skin_temp_raw`, `resp_rate_raw`, `gravity_x`,
+ * `rr_intervals` (List<Int>), `rr_as_read` (List<Int>, a v24 record with a stand-in), `spo2_red`, `spo2_ir`, `skin_temp_raw`, `resp_rate_raw`, `gravity_x`,
  * `gravity_y`, `gravity_z`. These match the keys [extractHistoricalStreams] reads.
  */
 fun decodeHistorical(frame: ByteArray, family: DeviceFamily = DeviceFamily.WHOOP4): Map<String, Any?>? {
@@ -302,12 +312,20 @@ fun decodeHistorical(frame: ByteArray, family: DeviceFamily = DeviceFamily.WHOOP
     out["rr_count"] = rrn
 
     // Up to 4 R-R intervals (u16, ms). Drop 0 ms placeholders, matching PostHooks (`v != 0`).
+    // `rr_intervals` holds beats: a v24 stand-in ([Whoop4RrStandIn]) is left out, and a record that carries one
+    // keeps the whole list as the strap wrote it under `rr_as_read`. Version 24 only, never the fallback.
     val rrVals = ArrayList<Int>()
+    val rrAsRead = ArrayList<Int>()
+    val standInFlag = if (version == 24 && !usingFallback) frame.histU8(Whoop4RrStandIn.FLAG_OFFSET, limit) else null
     for (i in 0 until minOf(rrn, 4)) {
         val v = frame.histU16(layout.rrFirstOff + i * 2, limit)
-        if (v != null && v != 0) rrVals.add(v)
+        if (v != null && v != 0) {
+            rrAsRead.add(v)
+            if (!Whoop4RrStandIn.isStandIn(v, standInFlag)) rrVals.add(v)
+        }
     }
     out["rr_intervals"] = rrVals
+    if (rrAsRead.size != rrVals.size) out["rr_as_read"] = rrAsRead
 
     // Full DSP block (V24/V12 only). Each read is guarded; absent fields are simply not emitted.
     layout.spo2RedOff?.let { off -> frame.histU16(off, limit)?.let { out["spo2_red"] = it } }
@@ -317,6 +335,53 @@ fun decodeHistorical(frame: ByteArray, family: DeviceFamily = DeviceFamily.WHOOP
     layout.gravityXOff?.let { off -> frame.histF32(off, limit)?.let { out["gravity_x"] = it } }
     layout.gravityYOff?.let { off -> frame.histF32(off, limit)?.let { out["gravity_y"] = it } }
     layout.gravityZOff?.let { off -> frame.histF32(off, limit)?.let { out["gravity_z"] = it } }
+
+    // WHOOP 4.0 v24 band sleep_state: bits 4-5 of @84, 0 wake / 1 still / 2 asleep / 3 up (the same codes and
+    // bit position as the 5/MG v18 @81 byte). Version 24 only, never the fallback: v12 has no measured
+    // records. The whole byte rides along; its other bits are not interpreted on a WHOOP 4.0. Twin of
+    // Swift PostHooks "historical_data".
+    if (version == 24 && !usingFallback) {
+        frame.histU8(84, limit)?.let {
+            out["sleep_state"] = (it shr 4) and 3
+            out["sleep_state_byte"] = it
+        }
+        // WHOOP 4.0 v24 @79, the high byte of the @78 slot-control word (#87). Bits 0-3: the optical preset of
+        // the NEXT R11 frame; bit 4 / bit 6: slot-1 lane A / B clipped high (>40 of 50 samples at 2^19 - 1);
+        // bits 5/7 (lane running low, candidate only) ride in the raw byte only. Twin of Swift PostHooks
+        // "historical_data"; the evidence is in its comment.
+        frame.histU8(79, limit)?.let {
+            out["optical_preset_next"] = it and 0x0F
+            out["optical_clip_a"] = (it shr 4) and 1
+            out["optical_clip_b"] = (it shr 6) and 1
+            out["optical_ctl_79"] = it
+        }
+        // WHOOP 4.0 record-tail candidates (#2945), twin of whoop_protocol.json v24 @35/@86/@92. Logged per
+        // offload by [Whoop4TailProbe]; only the in-window SpO2 candidate is banked (as the aux byte).
+        frame.histU8(35, limit)?.let { out["beat_confidence"] = it }
+        frame.histU8(86, limit)?.let { out["spo2_candidate_86"] = it }
+        // #85: whole-degree temperature @19 (u16, tenths) and motion intensity @36 (f32), twin of
+        // whoop_protocol.json v24 `coarse_temp` / `motion_intensity`.
+        frame.histU16(19, limit)?.let { out["coarse_temp"] = it }
+        frame.histF32(36, limit)?.let { out["motion_intensity"] = it }
+        frame.histU32(92, limit)?.let { out["step_counter_92"] = it }
+        // WHOOP 4.0 v24 @86 byte class: when @86 is non-zero, say whether it is a percent-like value (77-100)
+        // or one of the 23 seen status bytes, under drive pairs 11/6-11/11 (@81/@83 low nibbles); anything else
+        // is "unknown". Status bytes repeat as `spo2_status_bits`. Twin of Swift PostHooks "historical_data";
+        // the evidence is in its comment.
+        val b86 = frame.histU8(86, limit)
+        val d81 = frame.histU8(81, limit)
+        val d83 = frame.histU8(83, limit)
+        if (b86 != null && b86 != 0 && d81 != null && d83 != null) {
+            val listedPair = (d81 and 0x0F) == 11 && (d83 and 0x0F) in 6..11
+            val cls = when {
+                listedPair && b86 in 77..100 -> "percent_like"
+                listedPair && b86 in WHOOP4_SPO2_STATUS_BYTES -> "status"
+                else -> "unknown"
+            }
+            out["spo2_byte_class"] = cls
+            if (cls == "status") out["spo2_status_bits"] = b86
+        }
+    }
 
     // Validate the v24-layout guess for an unmapped version: gravity is the DSP-separated orientation
     // vector, so |gravity| ≈ 1 g on a real record regardless of motion, and HR is physiological. If the
@@ -697,11 +762,10 @@ private fun decodeWhoop5HistoricalV26(frame: ByteArray, limit: Int): V26Record? 
     // #2019: the ABSOLUTE optical code the 24 values below are deltas FROM. The window is 25 samples,
     // not 24: sample 0 is this code and delta i produces sample i+1. Reading only the deltas and calling
     // them the waveform stored a derivative as if it were a signal, and threw away the DC level, which
-    // is the half an SpO2 ratio-of-ratios needs. Verified on the captured frame in
-    // `Whoop5PpgWaveformStreamTest`: 378,307 here, a valid 20-bit code, against 24 deltas that are every
-    // one NEGATIVE, which no absolute optical reading can be. Long, not Int: unsigned 32-bit, see
-    // [histU32].
-    val baseCode = frame.histU32(23, limit)
+    // is the half an SpO2 ratio-of-ratios needs. The captured frame in `Whoop5PpgWaveformStreamTest`
+    // reads 378,307. SIGNED: read unsigned, a code just below zero comes out near 4.29 billion. The
+    // evidence is in the Swift twin.
+    val baseCode = frame.histI32(23, limit)
     val samples = ArrayList<Int>(24)
     var off = 27
     while (off < 75) {
@@ -946,6 +1010,8 @@ fun extractHistoricalStreams(
     // stored — the field has been decoded all along with nothing consuming it, so there is no evidence
     // on whether it beats the gravity-delta stillness the stager derives today. Twin of Swift.
     val dynAccel = DynAccelDiag()
+    // #2945 diagnostic: WHOOP 4.0 v24 tail candidates for the strap log. Twin of Swift `Streams.whoop4Tail`.
+    val whoop4Tail = Whoop4TailProbe()
 
     // The plausible-timestamp window for this batch (#547): the absolute floor [MIN_PLAUSIBLE_UNIX,
     // wallNow + FUTURE_MARGIN] PLUS, when the strap's GET_DATA_RANGE markers are known AND well-formed
@@ -1029,6 +1095,7 @@ fun extractHistoricalStreams(
     val ecgWaveform = ArrayList<EcgWaveformRow>()
     // Every remaining v18 per-second field the decoder produces and this funnel used to discard.
     val v18Aux = ArrayList<V18AuxRow>()
+    val whoop4Aux = ArrayList<Whoop4AuxRow>()
 
     for (frame in rawFrames) {
         // Packet type byte: WHOOP 5/MG's longer puffin envelope puts it at frame[8]; WHOOP 4 at frame[4].
@@ -1157,20 +1224,46 @@ fun extractHistoricalStreams(
                     sleepState.add(SleepStateRow(ts, st, rawByte = p.intOrNull("sleep_state_byte")))
                 }
                 p.intOrNull("resp_rate_raw")?.let { raw -> resp.add(RespRow(ts, raw)) }
+                if (p.intOrNull("hist_version") == 24) {
+                    // The 4.0 SpO2 candidate rides the aux byte slot the 5/MG candidate uses; 0 (outside a
+                    // measuring window) banks nothing. Twin of Swift `extractHistoricalStreams`.
+                    val cand = p.intOrNull("spo2_candidate_86")
+                    if (cand != null && cand != 0) v18Aux.add(V18AuxRow(ts = ts, auxByte82 = cand.toLong()))
+                    // #85: @35, @36, @19 and @86 for every second. Twin of Swift `extractHistoricalStreams`.
+                    val aux = Whoop4AuxRow(
+                        ts = ts, beatConfidence = p.intOrNull("beat_confidence"),
+                        motionIntensity = p.doubleOrNull("motion_intensity")?.takeIf { it.isFinite() && it >= 0.0 },
+                        coarseTemp = p.intOrNull("coarse_temp"), byte86 = cand,
+                    )
+                    if (!aux.isEmpty) whoop4Aux.add(aux)
+                    @Suppress("UNCHECKED_CAST")
+                    whoop4Tail.add(
+                        ts = ts, confidence = p.intOrNull("beat_confidence"),
+                        rr = (p["rr_intervals"] as? List<Int>) ?: emptyList(),
+                        spo2Candidate = cand, counter = p.longOrNull("step_counter_92"),
+                        flagByte = p.intOrNull("sleep_state_byte"),
+                    )
+                }
                 // `dynAccel` is the strap's OWN gravity-removed motion magnitude
                 // (`dynamic_acceleration@41`) for this same second, riding the gravity row it belongs
                 // beside. It was decoded and dropped here until now, so every second of it was lost once
                 // the offload was acked. null for a WHOOP 4.0 or a record whose f32 failed the [0, 8] g gate.
+                // All three axes or none: a 4.0 f32 triplet can decode as NaN or infinity (Swift
+                // `GravitySample.finite`).
                 p.doubleOrNull("gravity_x")?.let { gx ->
-                    gravity.add(
-                        GravityRow(
-                            ts,
-                            x = gx,
-                            y = p.doubleOrNull("gravity_y") ?: 0.0,
-                            z = p.doubleOrNull("gravity_z") ?: 0.0,
-                            dynAccel = p.doubleOrNull("dynamic_acceleration"),
-                        ),
-                    )
+                    val gy = p.doubleOrNull("gravity_y") ?: 0.0
+                    val gz = p.doubleOrNull("gravity_z") ?: 0.0
+                    if (gx.isFinite() && gy.isFinite() && gz.isFinite()) {
+                        gravity.add(
+                            GravityRow(
+                                ts,
+                                x = gx,
+                                y = gy,
+                                z = gz,
+                                dynAccel = p.doubleOrNull("dynamic_acceleration")?.takeIf { it.isFinite() },
+                            ),
+                        )
+                    }
                 }
                 // #520: fold the gravity-removed motion magnitude into the diagnostic summary. The
                 // threshold is the stager's own cut, borrowed as a reference point (the stager thresholds a
@@ -1332,6 +1425,7 @@ fun extractHistoricalStreams(
         ppgWaveform = ppgWaveform,
         ecgWaveform = ecgWaveform,
         v18Aux = v18Aux,
+        whoop4Aux = whoop4Aux,
         unhandledPacketTypes = unhandledTypes,   // #891 diag census (not persisted)
         unhandledPacketSamples = unhandledSamples,   // #891 one frame per unmapped type (not persisted)
         droppedImplausibleTs = droppedImplausible,
@@ -1339,6 +1433,7 @@ fun extractHistoricalStreams(
         droppedImplausibleNewestTs = droppedNewest,
         droppedRtcEvents = droppedRtcEvents,
         dynAccel = dynAccel,
+        whoop4Tail = whoop4Tail,
     )
 }
 

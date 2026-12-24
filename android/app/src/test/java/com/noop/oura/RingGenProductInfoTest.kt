@@ -28,15 +28,19 @@ class RingGenProductInfoTest {
         assertNull(OuraRingGen.recognise(null))
     }
 
-    @Test fun fromHardwareIdKnownAndSuffix() {
+    @Test fun fromHardwareIdFamilyPrefix() {
         assertEquals(OuraRingGen.GEN3, OuraRingGen.fromHardwareId("BLB_03"))  // validated on-device
-        assertEquals(OuraRingGen.GEN4, OuraRingGen.fromHardwareId("BLB_04"))
-        assertEquals(OuraRingGen.GEN5, OuraRingGen.fromHardwareId("BLB_05"))
+        assertEquals(OuraRingGen.GEN4, OuraRingGen.fromHardwareId("ORE_06"))  // a Ring 4 (open_oura capture)
+        assertEquals(OuraRingGen.GEN4, OuraRingGen.fromHardwareId("KTH_01"))
+        assertEquals(OuraRingGen.GEN4, OuraRingGen.fromHardwareId("JAD_01"))
+        assertEquals(OuraRingGen.GEN5, OuraRingGen.fromHardwareId("COR_01"))
+        assertEquals(OuraRingGen.GEN3, OuraRingGen.fromHardwareId("BLB_04"))  // a Gen 3 board revision
     }
 
     @Test fun fromHardwareIdUnrecognisedYieldsNull() {
-        assertNull(OuraRingGen.fromHardwareId("2H3B2405003655"))  // a serial, no "_NN" gen marker
-        assertNull(OuraRingGen.fromHardwareId("BLB_09"))          // unknown generation, never a guess
+        assertNull(OuraRingGen.fromHardwareId("2H3B2405003655"))  // a serial, no family prefix
+        assertNull(OuraRingGen.fromHardwareId("GPS_02"))          // Gen 2, not driven by NOOP
+        assertNull(OuraRingGen.fromHardwareId("AMR_01"))          // prototype family
         assertNull(OuraRingGen.fromHardwareId("BLB_"))
         assertNull(OuraRingGen.fromHardwareId(""))
     }

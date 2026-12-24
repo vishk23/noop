@@ -100,7 +100,7 @@ final class RawPhysiologyUnionTests: XCTestCase {
     }
 
     @MainActor
-    func testHrvTimelineRejectsAmbiguousLegacyAfterWhoop5RePairing() async throws {
+    func testHrvTimelineKeepsLegacyBeatsAfterWhoop5RePairing() async throws {
         let store = try await WhoopStore.inMemory()
         let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
         try registry.add(PairedDevice(id: "new-five", brand: "WHOOP", model: "WHOOP 5.0",
@@ -111,8 +111,9 @@ final class RawPhysiologyUnionTests: XCTestCase {
         }), deviceId: "my-whoop")
         let repo = Repository(deviceId: "new-five")
         repo.setStoreForTesting(store)
-        let guarded = await repo.timelineSeries(metric: .hrv, from: base, to: base + 600, targetPoints: 600)
-        XCTAssertTrue(guarded.points.isEmpty)
+        // This fork scores unlabelled legacy beats per beat rather than withholding them (#2117).
+        let kept = await repo.timelineSeries(metric: .hrv, from: base, to: base + 600, targetPoints: 600)
+        XCTAssertFalse(kept.points.isEmpty)
         try registry.setModel("my-whoop", model: "4.0")
         let knownFour = await repo.timelineSeries(metric: .hrv, from: base, to: base + 600, targetPoints: 600)
         XCTAssertFalse(knownFour.points.isEmpty)
@@ -136,7 +137,8 @@ final class RawPhysiologyUnionTests: XCTestCase {
         let repo = Repository(deviceId: "new-five")
         repo.setStoreForTesting(store)
         var rows = await repo.rrIntervals(from: 0, to: 1000)
-        XCTAssertEqual(rows.map(\.rrMs), [810, 900, 700, 900, 800, 850])
+        // The canonical history's legacy beat is kept: nothing labelled covers ts 90.
+        XCTAssertEqual(rows.map(\.rrMs), [1024, 810, 900, 700, 900, 800, 850])
         // A confirmed WHOOP 4 canonical history keeps its original millisecond policy.
         try registry.setModel("my-whoop", model: "4.0")
         rows = await repo.rrIntervals(from: 0, to: 1000)

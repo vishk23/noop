@@ -139,6 +139,10 @@ public struct TrendChart: View {
     public var showsBarValues: Bool
     public var largeSelection: Bool
     @State private var selectedPoint: TrendPoint?
+    /// How much of the plot is drawn, left to right. The new design draws a chart in on its first appearance
+    /// instead of showing it at once; everything else starts fully drawn.
+    @State private var revealed: CGFloat = NoopVisualStyle.skin == .forge ? 0 : 1
+    @Environment(\.accessibilityReduceMotion) private var chartReduceMotion
     @State private var holdingBar = false
 
     /// Optional personal-baseline reference, drawn as a dashed rule UNDER the series.
@@ -147,6 +151,9 @@ public struct TrendChart: View {
     /// (the default) draws nothing, and the rule rides the chart's own y domain, so a value outside the
     /// plotted range simply falls off it rather than being clamped to an edge it does not sit on.
     public var baselineValue: Double?
+    /// The wearer's normal range, drawn as a soft area across the plot. When set it replaces the dashed
+    /// baseline rule: the range already says where normal is, and a line through its middle adds nothing.
+    public var normalBand: ClosedRange<Double>?
     public var height: CGFloat
     /// Whether hovering reveals a crosshair + tooltip for the nearest point.
     public var showsHover: Bool
@@ -167,8 +174,39 @@ public struct TrendChart: View {
     /// curve and the top axis label clear of the plot clip (see #974); done purely in data space
     /// so it needs no macOS14/iOS17 plot-dimension padding API — works on our macOS13/iOS16 floor.
     public var yDomain: ClosedRange<Double>?
+    /// A day the series changes its origin at, drawn as a thin dashed vertical rule. The caller labels it beside the
+    /// chart; nil (the default) draws nothing.
+    public var boundaryDate: Date?
     /// Optional elapsed time window for a workout trace, with workout-relative tick labels.
     public var workoutTimeAxis: ClosedRange<Date>?
+
+    /// A SECOND series drawn over the first as a plain line — a baseline, a smoothed trend, a target.
+    /// Empty (the default) draws nothing, so every existing caller is unchanged.
+    ///
+    /// It shares the primary series' axes and domain on purpose: an overlay on its own scale would
+    /// invite reading two unrelated shapes as one comparison. Excluded from the hover readout, the
+    /// axis domain and the accessibility summary, all of which describe the MEASURED series.
+    public var overlayPoints: [TrendPoint]
+    /// The overlay line's colour. Deliberately a flat colour rather than the value ramp: the ramp
+    /// encodes value, and two ramped lines in one plot encode nothing distinguishable.
+    public var overlayColor: Color
+
+    /// Formats the Y-AXIS tick labels, when the raw number is not the readable form of the value.
+    ///
+    /// nil (the default) keeps Swift Charts' own formatting, so every existing caller is unchanged. It
+    /// exists for series whose stored unit is not the unit anyone reads: a running pace is stored as
+    /// seconds per kilometre, and an axis labelled "300, 400, 500" is a chart nobody can use — where
+    /// "5:00, 6:40, 8:20" is immediately legible.
+    public var yAxisLabel: ((Double) -> String)?
+
+    /// A colour per `TrendPoint.segment`, for charts that draw SEVERAL series at once.
+    ///
+    /// nil (the default) keeps the value gradient for every line, so every existing caller is
+    /// unchanged. It exists because segments already split a chart into separate lines but left them
+    /// all the same colour — fine when the segments are one metric's incompatible methods, useless
+    /// when they are three different measurements, where the reader cannot tell which line is which.
+    /// A segment with no entry here falls back to the gradient.
+    public var segmentColors: [String: Color]?
 
     /// Mean of all point values, computed once in `init` so the area fill's gradient
     /// stop doesn't run an O(n) reduce for every mark on every render.
@@ -184,6 +222,7 @@ public struct TrendChart: View {
         showsArea: Bool = true,
         showsBars: Bool = false,
         baselineValue: Double? = nil,
+        normalBand: ClosedRange<Double>? = nil,
         height: CGFloat = 220,
         showsHover: Bool = true,
         valueFormat: @escaping (Double) -> String = { String(Int($0.rounded())) },
@@ -191,18 +230,28 @@ public struct TrendChart: View {
         accessibilityLabel: String? = nil,
         nowCapColor: Color? = nil,
         yDomain: ClosedRange<Double>? = nil,
+        overlayPoints: [TrendPoint] = [],
+        overlayColor: Color = StrandPalette.textSecondary,
+        yAxisLabel: ((Double) -> String)? = nil,
+        segmentColors: [String: Color]? = nil,
         workoutTimeAxis: ClosedRange<Date>? = nil,
         yAxisStep: Double? = nil,
         showsBarValues: Bool = false,
-        largeSelection: Bool = false
+        largeSelection: Bool = false,
+        boundaryDate: Date? = nil
     ) {
+        self.yAxisLabel = yAxisLabel
+        self.segmentColors = segmentColors
         let sorted = points.sorted { $0.date < $1.date }
+        self.overlayPoints = overlayPoints.sorted { $0.date < $1.date }
+        self.overlayColor = overlayColor
         self.points = sorted
         self.gradient = gradient
         self.valueRange = valueRange
         self.showsArea = showsArea
         self.showsBars = showsBars
         self.baselineValue = baselineValue
+        self.normalBand = normalBand
         self.height = height
         self.showsHover = showsHover
         self.valueFormat = valueFormat
@@ -214,6 +263,7 @@ public struct TrendChart: View {
         self.yAxisStep = yAxisStep
         self.showsBarValues = showsBarValues
         self.largeSelection = largeSelection
+        self.boundaryDate = boundaryDate
         let avg = sorted.isEmpty
             ? valueRange.lowerBound
             : sorted.map(\.value).reduce(0, +) / Double(sorted.count)
@@ -233,6 +283,22 @@ public struct TrendChart: View {
             let lo = vals.min()!, hi = vals.max()!
             self.a11ySummary = String(localized: "\(sorted.count) points, mean \(valueFormat(avg)), range \(valueFormat(lo)) to \(valueFormat(hi))", bundle: .module)
         }
+    }
+
+    /// The series as the audio graph sees it: x is the point's time, so the tones are spaced by the
+    /// real gaps in the data (a missing week sounds like a missing week), and each point speaks the
+    /// same date string the hover tooltip shows.
+    private var audioGraphPlan: AudioGraphPlan {
+        AudioGraphPlan.series(
+            title: accessibilityLabel ?? String(localized: "Trend", bundle: .module),
+            xLabel: String(localized: "Date", bundle: .module),
+            yLabel: accessibilityLabel ?? String(localized: "Value", bundle: .module),
+            points: points.map {
+                AudioGraphPoint(x: $0.date.timeIntervalSince1970,
+                                y: $0.value,
+                                label: "\(dateFormat($0.date)), \(valueFormat($0.value))")
+            }
+        )
     }
 
     /// The x-position the cursor is hovering, in chart-local coordinates.
@@ -267,6 +333,7 @@ public struct TrendChart: View {
         // Map the cursor x (relative to the plot area) back to a Date.
         let relX = x - plot.minX
         guard let date: Date = proxy.value(atX: relX) else { return nil }
+        // Find the TrendPoint whose date is closest.
         return nearestTrendPoint(to: date, in: points)
     }
 
@@ -285,6 +352,13 @@ public struct TrendChart: View {
     }
 
     // A vertical gradient keyed to the value axis so the stroke color tracks value.
+    /// This segment's stroke: its own colour when the caller named one, the value gradient otherwise.
+    /// Returning `AnyShapeStyle` keeps both branches assignable to one `foregroundStyle`.
+    private func color(for segment: String) -> AnyShapeStyle {
+        if let color = segmentColors?[segment] { return AnyShapeStyle(color) }
+        return AnyShapeStyle(valueGradient)
+    }
+
     private var valueGradient: LinearGradient {
         LinearGradient(gradient: gradient, startPoint: .bottom, endPoint: .top)
     }
@@ -294,13 +368,20 @@ public struct TrendChart: View {
     /// Exposed internally so a unit test can pin the resolution without rendering the chart.
     var resolvedYDomain: ClosedRange<Double> { yDomain ?? valueRange }
 
+    /// Headroom above the top grid line when bar values are shown: enough for a 9 pt label over a bar
+    /// that reaches the top line at the steps chart's height.
+    static let barValueHeadroom = 1.12
+
     /// `resolvedYDomain`, floored at (or below) 0 in bar mode so a `BarMark`'s length stays
     /// proportional to its value — see the `.chartYScale` comment in `body` for why. Line mode is
     /// unaffected. Exposed internally alongside `resolvedYDomain` for the same test-without-rendering
     /// reason.
     var plotYDomain: ClosedRange<Double> {
         if let step = yAxisStep, step > 0 {
-            return 0...max(step, ceil((points.map(\.value).max() ?? 0) / step) * step)
+            let top = max(step, ceil((points.map(\.value).max() ?? 0) / step) * step)
+            // Bar values are drawn above their bars, so the tallest one needs room inside the plot.
+            // That room is data-space headroom, not a resized plot area: see `.chartPlotStyle` in `body`.
+            return 0...(showsBarValues ? top * Self.barValueHeadroom : top)
         }
         return showsBars ? min(0, resolvedYDomain.lowerBound)...resolvedYDomain.upperBound : resolvedYDomain
     }
@@ -308,13 +389,6 @@ public struct TrendChart: View {
     public var body: some View {
         // Resolve against current data so the marker and readout never refer to a removed date.
         let currentSelection = selectedPoint.flatMap { selected in points.first { $0.date == selected.date } }
-        // All marks share these styles. Resolve them once per chart update instead of rebuilding
-        // the same gradient for every vertex; segment identities and full-resolution data stay intact.
-        let stops = gradient.toStops()
-        let areaFill = LinearGradient(
-            colors: [StrandPalette.sample(stops: stops, at: unit(averageValue)).opacity(0.28), .clear],
-            startPoint: .top, endPoint: .bottom)
-        let lineStroke = valueGradient
         VStack(alignment: .leading, spacing: 8) {
         if largeSelection {
             let point = currentSelection ?? points.last
@@ -325,22 +399,35 @@ public struct TrendChart: View {
             .foregroundStyle(StrandPalette.textPrimary)
         }
         Chart {
-            if let baselineValue {
+            if let normalBand {
+                RectangleMark(yStart: .value("Normal low", normalBand.lowerBound),
+                              yEnd: .value("Normal high", normalBand.upperBound))
+                    .foregroundStyle(StrandPalette.statusPositive.opacity(0.12))
+            } else if let baselineValue {
                 RuleMark(y: .value("Baseline", baselineValue))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                     .foregroundStyle(.secondary.opacity(0.45))
             }
+            if let boundaryDate {
+                RuleMark(x: .value("Date", boundaryDate))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                    .foregroundStyle(StrandPalette.textSecondary)
+            }
             if showsBars {
-                // Bar mode: one value-ramp-filled BarMark per (down-sampled) sample, from the baseline.
-                // The line, area and point marks are all replaced. The same `displayPoints` feed it, so a
-                // dense window is min/max-bucketed to the vertex budget exactly as the line is; hover, the
-                // axes, the domain and accessibility are unchanged (they read the full `points`).
+                // Bar mode: one BarMark per (down-sampled) sample, from the baseline, coloured by SAMPLING
+                // the ramp at the bar's own value — so the colour ENCODES the value (a low bar reads red, a
+                // high bar green), the same rule the point marks use. A vertical bottom→top gradient per bar
+                // looked identical on every bar and encoded nothing (redesign bug §1). The line, area and
+                // point marks are all replaced. The same `displayPoints` feed it, so a dense window is
+                // min/max-bucketed to the vertex budget exactly as the line is; hover, the axes, the domain
+                // and accessibility are unchanged (they read the full `points`).
                 ForEach(displayPoints) { p in
                     BarMark(
                         x: .value("Date", p.date),
                         y: .value("Value", p.value)
                     )
-                    .foregroundStyle(lineStroke)
+                    // Colour ENCODES the value, sampled at the bar's own height — see the comment above.
+                    .foregroundStyle(StrandPalette.sample(stops: gradient.toStops(), at: unit(p.value)))
                     .cornerRadius(min(2, max(0, CGFloat(p.value / max(1, plotYDomain.upperBound)) * height * 0.2)))
                     .opacity(holdingBar && currentSelection != nil && currentSelection?.date != p.date ? 0.3 : 1)
                     .annotation(position: .top, spacing: 3) {
@@ -364,8 +451,18 @@ public struct TrendChart: View {
                             y: .value("Value", p.value),
                             series: .value("Segment", p.segment)
                         )
-                        .interpolationMethod(.catmullRom)
-                        .foregroundStyle(areaFill)
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [
+                                    (segmentColors?[p.segment]
+                                     ?? StrandPalette.sample(stops: gradient.toStops(),
+                                                             at: unit(averageValue))).opacity(0.28),
+                                    Color.clear
+                                ],
+                                startPoint: .top, endPoint: .bottom
+                            )
+                        )
                     }
                 }
                 ForEach(displayPoints) { p in
@@ -374,9 +471,23 @@ public struct TrendChart: View {
                         y: .value("Value", p.value),
                         series: .value("Segment", p.segment)
                     )
-                    .interpolationMethod(.catmullRom)
+                    .interpolationMethod(.monotone)
                     .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                    .foregroundStyle(lineStroke)
+                    .foregroundStyle(color(for: p.segment))
+                }
+                // The overlay line. `series:` is LOAD-BEARING: Swift Charts groups marks by their
+                // series identity, and without a distinct one it would join the last primary point to
+                // the first overlay point and draw a single zig-zag through both. Dashed and flat-
+                // coloured so it reads as a derived line over the measurements, not a second metric.
+                ForEach(overlayPoints) { p in
+                    LineMark(
+                        x: .value("Date", p.date),
+                        y: .value("Value", p.value),
+                        series: .value("Series", "overlay")
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3]))
+                    .foregroundStyle(overlayColor)
                 }
                 // 18pt dots are invisible on dense series (e.g. a 365-day year) but still cost the
                 // GPU a mark each — hide them past a threshold; the line carries the data there. The gate
@@ -388,7 +499,7 @@ public struct TrendChart: View {
                             y: .value("Value", p.value)
                         )
                         .symbolSize(18)
-                        .foregroundStyle(StrandPalette.sample(stops: stops, at: unit(p.value)))
+                        .foregroundStyle(StrandPalette.sample(stops: gradient.toStops(), at: unit(p.value)))
                     }
                 }
             }
@@ -404,12 +515,29 @@ public struct TrendChart: View {
         // (or below, should a caller ever plot negatives), matching Android's zero-based BarChart. The
         // upper bound (with the caller's headroom) is unchanged, so the line's domain is untouched.
         .chartYScale(domain: plotYDomain)
-        // Clip the plot to its own bounds. catmullRom interpolation overshoots past the data extremes
-        // on sharp turns, and the AreaMark gradient is drawn UNCLIPPED — so on a spiky HR curve the
+        // Clip the plot to its own bounds. The curves are monotone since 2026-11: a catmullRom line rose
+        // above two weigh-ins and fell below the next, drawing a weight nobody had. The clip stays, because
+        // an extreme can still sit on the edge, and it once guarded that overshoot on sharp turns, and the AreaMark gradient is drawn UNCLIPPED — so on a spiky HR curve the
         // rose fill bled down the page behind the cards below the chart. Clipping the plot area bounds
         // every mark (line, area, points, overshoot) to the chart rectangle.
+        //
+        // The plot area is never resized for bar values. Padding it for them sent Swift Charts into an
+        // endless layout pass inside the steps detail's scroll view on iPhone: choosing W, the one range
+        // that shows bar values there, froze the app at full CPU. `plotYDomain` makes the room instead.
         .chartPlotStyle { plotArea in
-            if showsBarValues { plotArea.padding(.top, 18) } else { plotArea.clipped() }
+            plotArea.clipped()
+                // Drawn in from the left on first appearance (new design): the line reads as time passing.
+                .mask(alignment: .leading) {
+                    GeometryReader { geo in
+                        Rectangle().frame(width: geo.size.width * revealed)
+                    }
+                }
+        }
+        .onAppear {
+            guard revealed < 1 else { return }
+            if chartReduceMotion { revealed = 1 } else {
+                withAnimation(.easeOut(duration: 0.75)) { revealed = 1 }
+            }
         }
         // Marks are pinned to WHOLE DAYS, not asked for by count (#2431-style label smear on Trends).
         //
@@ -445,10 +573,18 @@ public struct TrendChart: View {
                     }
                 }
             } else {
-            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
                 AxisGridLine().foregroundStyle(StrandPalette.hairline.opacity(0.4))
-                AxisValueLabel().foregroundStyle(StrandPalette.textTertiary)
+                if let yAxisLabel, let raw = value.as(Double.self) {
+                    AxisValueLabel {
+                        Text(verbatim: yAxisLabel(raw))
+                    }
+                    .foregroundStyle(StrandPalette.textTertiary)
                     .font(StrandFont.footnote)
+                } else {
+                    AxisValueLabel().foregroundStyle(StrandPalette.textTertiary)
+                        .font(StrandFont.footnote)
+                }
             }
             }
         }
@@ -541,6 +677,11 @@ public struct TrendChart: View {
         .accessibilityLabel(accessibilityLabel.map(Text.init) ?? Text("Trend", bundle: .module))
         .accessibilityValue(Text(a11ySummary))
         .accessibilityHidden(!showsHover && accessibilityLabel == nil)
+        // …and, past the one-line summary, the series itself: VoiceOver's rotor gains an Audio Graph
+        // that plays the trend as pitch over time and steps point by point. Built from the full-
+        // resolution `points`, not `displayPoints` — the downsample exists to spare the GPU vertices
+        // it cannot resolve, which is no reason to hide readings from someone listening to them.
+        .audioGraph(audioGraphPlan)
         }
         .onChange(of: points.map(\.date)) { _ in
             selectedPoint = nil
@@ -692,4 +833,28 @@ private func sampleTrend(days: Int, base: Double, swing: Double) -> [TrendPoint]
     .preferredColorScheme(.dark)
 }
 #endif
+
+// MARK: - Draw-in
+
+/// A chart's plot drawn in from the left on its first appearance under the new design, the motion every
+/// trend line there shares. Fully drawn at once in the shipped design and under Reduce Motion.
+public struct ChartDrawIn: ViewModifier {
+    @State private var revealed: CGFloat = NoopVisualStyle.skin == .forge ? 0 : 1
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        content
+            .mask(alignment: .leading) {
+                GeometryReader { geo in Rectangle().frame(width: geo.size.width * revealed) }
+            }
+            .onAppear {
+                guard revealed < 1 else { return }
+                if reduceMotion { revealed = 1 } else {
+                    withAnimation(.easeOut(duration: 0.75)) { revealed = 1 }
+                }
+            }
+    }
+}
 #endif

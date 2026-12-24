@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
 import StrandAnalytics
+import StrandCore
+import WhoopStore
 
 /// The Report action behind every Test Centre Report button (spec section 5.2 flow). It assembles the
 /// redacted, capped bundle for the active profile, presents the MANDATORY review-before-share sheet
@@ -41,20 +43,17 @@ final class TestCentreReport: ObservableObject {
     /// issue. nil on macOS / when there is nothing to copy, so the button stays hidden.
     @Published var copyableReport: String?
 
+    /// Builds the bundle, shows how far it is and ignores a second tap meanwhile.
+    let builder = LogBuilder()
+
     /// Build the redacted bundle for `mode` and stage it for review. Nothing leaves the device yet.
     /// Async under the hood (#1002): the storage probe reads the store actor, so the bundle is staged a
     /// beat after the tap; the sheet presents off `pending` exactly as before. `repo` is the live
     /// Repository for the row-count probe - nil (tests/previews) skips the store read and the meta keeps
     /// the honest zeroed block.
     func start(mode: TestMode, live: LiveState, repo: Repository? = nil) {
-        Task { @MainActor [weak self] in
-            let storage = await TestCentreReport.storageProbe(repo: repo, live: live)
-            // #1002: the connected model. BLEManager persists the DETECTED family to this key on every
-            // connect, so it reflects the strap that actually linked - nil before any strap ever did.
-            // Read, never guessed.
-            let model = UserDefaults.standard.string(forKey: "selectedWhoopModel")
-            let entries = TestBundleAssembler.assemble(profile: mode.domain, live: live,
-                                                       storage: storage, strapModel: model)
+        lastStatus = nil
+        builder.buildReport(profile: mode.domain, live: live, repo: repo) { [weak self] entries in
             self?.pending = Pending(profile: mode.domain, title: mode.title,
                                     gate: ReportReviewGate(entries: entries),
                                     modeInactive: mode.domain != .master && !TestCentre.active(mode.domain))
@@ -69,7 +68,10 @@ final class TestCentreReport: ObservableObject {
     ///   when the frame recorder is on - the full raw-capture footprint (#590).
     /// Returns nil when nothing was readable (store unopenable AND no file), so the caller's zeroed
     /// fallback stays an honest "unreadable", never a fabricated figure.
-    static func storageProbe(repo: Repository?, live: LiveState) async -> TestBundleMeta.Storage? {
+    /// Table by table, `progress` hearing the share done. Each answer may take `seconds`; the first that does not
+    /// come ends the reading there and what was read is kept. `whole` says whether every table answered.
+    static func storageProbe(repo: Repository?, live: LiveState, seconds: Double,
+                             progress: @MainActor (Double) -> Void) async -> (TestBundleMeta.Storage?, whole: Bool) {
         let fm = FileManager.default
         var dbBytes = 0
         if let path = try? StorePaths.defaultDatabasePath() {
@@ -80,30 +82,39 @@ final class TestCentreReport: ObservableObject {
         var rows: [String: Int] = [:]
         var rowBytes: [String: Int] = [:]
         var rawBytes = 0
-        if let store = await repo?.storeHandle() {
-            // #1911: every accumulating table, not the nine this used to name. The old shape read eight
-            // counts out of a test helper and bolted `steps` on beside them, which silently omitted
-            // ppgHr, sleepState, ppgWaveform and v18Aux — the four Android already reports and flags as
-            // "can each be large". A footprint that leaves out a blob table cannot attribute the bytes it
-            // exists to explain, which is exactly what #1911 needs answered. There are two of them since
-            // #2847: `ppgWaveformSample` and `ecgWaveformSample`.
-            if let counts = try? await store.storageRowCounts() { rows = counts }
-            // #1911: bytes beside the counts. Rows alone cannot say which table holds a large store -
-            // ppgWaveformSample's rows carry a BLOB, so it is precisely where a row model misleads, and
-            // precisely the table this question is usually about. Estimated (sampled payload, no index or
-            // page overhead), so it is a lower bound to compare against db_bytes, not a second file size.
-            if let bytes = try? await store.storageByteEstimates(rowCounts: rows) { rowBytes = bytes }
-            // `rawOutboxStats`, not `storageStats`: the latter counts all thirteen decoded tables to
-            // return a total this probe does not use, and those are full scans on exactly the stores
-            // this report is pulled from.
-            rawBytes = (try? await store.rawOutboxStats().bytes) ?? 0
+        var whole = true
+        if let repo {
+            let handle = await withinSeconds(seconds) { await repo.storeHandle() }
+            if let store = handle ?? nil {
+                // #1911: every accumulating table, with its rows and their payload. Estimated from the highest
+                // rowid and a sample: the exact counts are full scans that took over half a minute on 5 GB.
+                let count = WhoopStore.footprintTableCount
+                for index in 0..<count {
+                    guard !Task.isCancelled else { return (nil, false) }
+                    guard let answer = await withinSeconds(seconds, { await store.tableFootprint(at: index) }) else {
+                        whole = false
+                        break
+                    }
+                    if let table = answer {
+                        rows[table.key] = table.rows
+                        if let bytes = table.bytes { rowBytes[table.key] = bytes }
+                    } else {
+                        whole = false
+                    }
+                    progress(Double(index + 1) / Double(count))
+                }
+                // `rawOutboxStats`, not `storageStats`: the latter counts all decoded tables for a total nobody uses.
+                let raw = await withinSeconds(seconds) { try? await store.rawOutboxStats().bytes }
+                if let bytes = raw ?? nil { rawBytes = bytes } else { whole = false }
+            } else {
+                whole = false
+            }
         }
         if let url = live.puffinCaptureURL {
             rawBytes += (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int ?? 0
         }
-        guard dbBytes > 0 || !rows.isEmpty || rawBytes > 0 else { return nil }
-        return TestBundleMeta.Storage(dbBytes: dbBytes, rows: rows, rawCaptureBytes: rawBytes,
-                                      rowBytes: rowBytes)
+        guard dbBytes > 0 || !rows.isEmpty || rawBytes > 0 else { return (nil, whole) }
+        return (TestBundleMeta.Storage(dbBytes: dbBytes, rows: rows, rawCaptureBytes: rawBytes, rowBytes: rowBytes), whole)
     }
 
     /// The user read the report and confirmed: clear the gate and run the shipped share + deep-link flow.

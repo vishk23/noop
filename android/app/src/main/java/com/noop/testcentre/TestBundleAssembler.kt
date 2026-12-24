@@ -69,6 +69,14 @@ object TestBundleAssembler {
 
     // assemble (the entrypoint behind the Report button, the Group D integration seam) ----------------
 
+    private fun wantsScreenshot(profile: TestDomain): Boolean =
+        profile == TestDomain.DISPLAY || TestModeRegistry.mode(profile)?.includesScreenshot == true
+
+    /** The picture of the screen a display report carries. Draws the window, so main thread only. */
+    fun screenshot(context: Context, profile: TestDomain): Pair<String, ByteArray>? {
+        return if (wantsScreenshot(profile)) DisplayScreenshot.capturePNG(context)?.let { DisplayScreenshot.BUNDLE_NAME to it } else null
+    }
+
     /**
      * Gather the report files for [profile], redact EVERY file, cap the bundle, then build and append
      * meta.json (carrying the truncated flag from the cap) and redact-pass it too. Returns the final,
@@ -93,6 +101,8 @@ object TestBundleAssembler {
         logText: String,
         storage: TestBundleMeta.Storage? = null,
         strapModel: String? = null,
+        /** Taken by the caller with [screenshot] on the main thread; null when this profile wants none. */
+        shot: Pair<String, ByteArray>? = null,
     ): List<Pair<String, ByteArray>> {
         val tc = TestCentre.from(context)
         // The set of currently-active domains drives the report-completeness guard. MASTER turns every
@@ -137,13 +147,6 @@ object TestBundleAssembler {
         //     scrubs text identifiers, not pixels). The screenshot is still covered by the mandatory
         //     review-before-share gate, which names the attachment. A capture only happens for the gated
         //     profile, so a non-display report never grabs a shot. Mirrors the Swift assembler.
-        val wantsShot = profile == TestDomain.DISPLAY ||
-            (TestModeRegistry.mode(profile)?.includesScreenshot == true)
-        val shot: Pair<String, ByteArray>? = if (wantsShot) {
-            DisplayScreenshot.capturePNG(context)?.let { png -> DisplayScreenshot.BUNDLE_NAME to png }
-        } else {
-            null
-        }
 
         // 2. Redact every gathered TEXT file, then cap. The screenshot is included in the cap input (NOT the
         //    redact input) so its bytes COUNT against the 20 MB cap: capEntries budgets raw-capture as
@@ -204,7 +207,7 @@ object TestBundleAssembler {
         //    self-reference.
         val robustness = BundleRobustness.verify(
             entries = out,
-            expectScreenshot = wantsShot,
+            expectScreenshot = wantsScreenshot(profile),
             crashWasCaptured = crashWasCaptured,
         )
         val reportIdx = out.indexOfFirst { it.first == "report.txt" }

@@ -62,24 +62,29 @@ class PoseStillCoverageTest {
     /**
      * Frame loops that are DIRECT MANIPULATION, not idle animation, and must keep running in battery saver.
      *
-     * `TodayScreen.kt` drives drag-reorder auto-scroll from `withFrameNanos`, deliberately time-based so a
-     * 120 Hz panel does not scroll twice as fast. It runs only `while (sectionDrag.key != null)` — while the
-     * user's finger is down. Quieting it would not save idle power (there is no idle: the user is dragging);
-     * it would break the interaction by stripping the auto-scroll out from under them.
-     *
-     * `SleepScreen.kt` runs the byte-identical drag-reorder auto-scroll loop (#sleep-layout, the Sleep-tab
-     * twin of Today's), gated the same way on `while (sleepSectionDrag.key != null)` — the same direct-
-     * manipulation case, exempt for the same reason. Its only `withFrameNanos` IS that loop.
+     * `SleepScreen.kt` drives drag-reorder auto-scroll from `withFrameNanos`, deliberately time-based so a
+     * 120 Hz panel does not scroll twice as fast. It runs only `while (sleepSectionDrag.key != null)` — while
+     * the user's finger is down. Quieting it would not save idle power (there is no idle: the user is
+     * dragging); it would break the interaction by stripping the auto-scroll out from under them. Its only
+     * `withFrameNanos` IS that loop. (The classic Today ran the same loop and was removed on 2026-12-08.)
      *
      * The distinction this file draws is idle-vs-driven, not animated-vs-still. Anything added here needs a
      * reason of that shape.
      */
-    private val directManipulation = setOf("TodayScreen.kt", "SleepScreen.kt")
+    private val directManipulation = setOf("SleepScreen.kt")
+
+    /**
+     * Files that wait a counted number of frames and stop: a load spread over frames, not an animation. Quieting it
+     * in battery saver would leave rows out. [aCountedWaitHasNoOpenLoop] keeps such a file from gaining a loop.
+     *
+     * `ForgeLongList.kt` builds the rows of a long card twenty per frame.
+     */
+    private val countedWaits = setOf("ForgeLongList.kt")
 
     private fun animatingFiles(): List<File> =
         uiDir().walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
-            .filterNot { it.name in directManipulation }
+            .filterNot { it.name in directManipulation || it.name in countedWaits }
             .filter { f ->
                 val code = stripComments(f.readText())
                 code.contains("withFrameNanos") || code.contains("rememberInfiniteTransition")
@@ -100,6 +105,20 @@ class PoseStillCoverageTest {
             emptyList<String>(),
             ungated.map { it.name },
         )
+    }
+
+    @Test
+    fun aCountedWaitHasNoOpenLoop() {
+        for (name in countedWaits) {
+            val file = uiDir().walkTopDown().firstOrNull { it.name == name }
+            assertNotNull("$name is gone: take it off the list", file)
+            val code = stripComments(file!!.readText())
+            val waits = Regex("withFrameNanos\\s*\\{").findAll(code).count()
+            val counted = Regex("repeat\\([^)]*\\)\\s*\\{\\s*withFrameNanos\\s*\\{").findAll(code).count()
+            assertTrue("$name waits for no frame any more: take it off the list", waits > 0)
+            assertEquals("$name waits for frames outside a counted repeat", waits, counted)
+            assertTrue("$name has an open loop", !code.contains("while (") && !code.contains("rememberInfiniteTransition"))
+        }
     }
 
     /** The gate combines all three live signals. Losing one is silent, so pin their exact census here. */

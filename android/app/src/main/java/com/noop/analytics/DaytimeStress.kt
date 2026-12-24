@@ -5,9 +5,7 @@ import com.noop.data.HrSample
 import com.noop.data.RrInterval
 import kotlin.math.exp
 import kotlin.math.ln
-import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 /*
  * DaytimeStress.kt — an intraday (hour-by-hour) read of the SAME autonomic stress proxy
@@ -15,20 +13,16 @@ import kotlin.math.sqrt
  *
  * Faithful Kotlin port of StrandAnalytics/DaytimeStress.swift (verified on macOS).
  *
- * The daily Stress score (StressScreen / StressView) maps "resting HR up + HRV down vs a
- * personal baseline" onto a 0–3 logistic. This helper applies that SAME math at the
- * per-hour grain so the Stress screen can show *when* in the day stress ran high — not a
- * new score. For each waking hour it computes:
+ * Android scores today through the shared core (`CoreStress`); this copy runs only while the core
+ * store is not open, and the parity oracle pins it to the Swift answers.
  *
- *   • mean HR over the hour                    (HR up   = stress, like daily RHR)
- *   • RMSSD over the hour's clean R-R          (HRV down = stress, like daily avgHRV)
- *
- * and z-scores each against the day's OWN quiet reference (the calm-hour quartile + the
- * spread across hours), then squashes the z-sum onto 0–3 with the identical logistic
- *   stress = 3 / (1 + e^(−raw)). 0 calm · 1.5 baseline · 3 high — same bands as the daily
- * score. The day is its own baseline: a desk day with one tense afternoon reads that
- * afternoon as elevated *relative to that person's own calm hours*, no cloud, no history
- * needed beyond the day itself.
+ * Each waking hour is read as ADDITIONAL HEART RATE: the hour's mean HR minus a calm daytime floor,
+ * in bpm. The floor is the wearer's personal one ([ScoringMode.BaselineRelative]) or, before that
+ * history exists, the day's own P10 of still waking-hour means ([ScoringMode.DayRelative]). The excess
+ * goes onto the shared 0–3 scale through ONE fixed-bpm logistic ([level]): at the floor ≈ 0.6 (calm),
+ * [calmExcessBpm] above it = 1.0, [baselineRelativeHighMarginBPM] above it = 2.0 (HIGH). Daytime RMSSD
+ * does not enter the day-relative read; it is still reported per hour. See the Swift file for why the
+ * earlier z-score against the day's own spread was replaced (2026-12).
  *
  * "Sustained high stress" is an honest, conservative flag: the most recent
  * [sustainedHours] covered hours must ALL sit in the HIGH band (≥ [highBandFloor]). It
@@ -63,6 +57,13 @@ object DaytimeStress {
     const val timelineStepSeconds: Long = 1_800L
     /** Band floor for "high" on the shared 0–3 scale (matches StressBand.High). */
     const val highBandFloor: Double = 2.0
+    /** Band floor for "medium" on the shared 0–3 scale (matches StressBand.Medium). */
+    const val calmBandCeiling: Double = 1.0
+    /**
+     * Additional heart rate (bpm above the calm daytime floor) at which an hour leaves the calm band.
+     * A calibration choice (2026-12), not a validated figure. Twin of Swift `calmExcessBPM`.
+     */
+    const val calmExcessBpm: Double = 5.0
     /** Consecutive most-recent covered hours that must all be HIGH to flag sustained stress. */
     const val sustainedHours: Int = 3
     /** First/last local hour-of-day treated as "waking" for the timeline (06:00–22:00). */
@@ -111,7 +112,7 @@ object DaytimeStress {
      * [ScoringMode.BaselineRelative] leans on [Baselines]' cross-day rolling EWMA instead of a
      * day-local reference. TUNING SEAM: this is HR-only; HR+HRV (WHOOP-era, RMSSD included) is
      * expected to beat this r≈0.6 ceiling — re-validate this margin once that comparison exists.
-     * See [marginToSigma] for how it's translated onto the shared 0–3 squash curve.
+     * It is the HIGH edge of [level] in every mode.
      */
     const val baselineRelativeHighMarginBPM: Double = 15.0
 
@@ -119,14 +120,14 @@ object DaytimeStress {
      * Gate for whether the personal daytime-RMSSD baseline feeds the live 0–3 score. `false`:
      * [ScoringMode.BaselineRelative] scores HR-only, exactly the channel the r≈0.6 margin above was
      * validated on. The RMSSD half of the pipeline — [DaytimeBaselines.dayDaytimeAggregate],
-     * [DaytimeBaselines.foldDaytimeBaselines], the `daytime_rmssd` config, and [rawScore]'s HRV
+     * [DaytimeBaselines.foldDaytimeBaselines], the `daytime_rmssd` config, and the hourly RMSSD
      * term — is built and unit-tested, but stays OUT of the live score until it has its OWN
      * Oura-reference validation pass.
      *
      * WHY OFF (validated against real WHOOP data, 2026-07): daytime RMSSD off the wrist is
      * artifact-dominated — hourly values swing ~40→430 ms as posture / motion / talking break the
      * R-R stream, an order of magnitude noisier than the overnight recumbent HRV the nightly
-     * baselines use. [rawScore] sums the HRV z EQUAL-WEIGHT with the HR z, so an artifact hour can
+     * baselines use. The RMSSD z-term adds to the HR logit at full weight, so an artifact hour can
      * swing the combined score by ±3 (the full band) on noise alone. Enabling it before it is shown
      * to IMPROVE the correlation risks pushing the combined score BELOW the HR-only r≈0.6 ceiling —
      * the exact regression [baselineRelativeHighMarginBPM]'s comment warns against. Flip to `true`
@@ -154,11 +155,10 @@ object DaytimeStress {
      */
     sealed interface ScoringMode {
         /**
-         * DEFAULT — unchanged from before this mode existed. Each hour is z-scored against
-         * THIS DAY's own calm-hour reference: the lower quartile of the day's own waking-hour
-         * mean HR, the upper quartile of its own waking-hour RMSSD. No personal history needed —
-         * the day is its own baseline. Byte-identical output to the pre-existing single-mode
-         * `analyze` for the same hr/rr/tzOffsetSeconds.
+         * DEFAULT, and the cold-start fallback of the personal lens. Each hour's additional heart
+         * rate is read against THIS DAY's own calm floor: the P10 of the day's still waking-hour
+         * means, the quantity the personal baseline folds per day. No personal history needed, so
+         * it cannot tell a warm day from a cool one; it shows which hours ran above the day's floor.
          */
         object DayRelative : ScoringMode
 
@@ -176,7 +176,7 @@ object DaytimeStress {
          * [rmssd] is null when no personal RMSSD baseline exists yet — e.g. an imported, Oura-era
          * day with no R-R stream. The stressor then honestly falls back to HR-only scoring for the
          * whole read and flags [Result.hrOnlyFallback]; this mirrors the per-hour graceful-null
-         * already in [rawScore], just at the whole-baseline grain. The RMSSD term (when present)
+         * in the scorer, just at the whole-baseline grain. The RMSSD term (when present)
          * DOES still scale by [rmssd]'s spread via [Baselines.sigma] — only the HR term has a
          * validated fixed-margin figure so far.
          */
@@ -244,8 +244,7 @@ object DaytimeStress {
          * ADDITIVE — true when [ScoringMode.BaselineRelative] mode was requested but had no
          * personal RMSSD baseline to score against (e.g. an imported Oura-era day with no R-R
          * history), so the whole read honestly fell back to HR-only scoring. Always false in
-         * [ScoringMode.DayRelative] mode (there, a missing RMSSD is already handled per-hour by
-         * [rawScore], not flagged day-wide) and false for [EMPTY].
+         * [ScoringMode.DayRelative] mode (RMSSD never enters the score there) and false for [EMPTY].
          */
         val hrOnlyFallback: Boolean = false,
         /**
@@ -271,35 +270,10 @@ object DaytimeStress {
         }
     }
 
-    // MARK: - Shared stress math (identical formula to the daily StressModel)
+    // MARK: - Shared stress math (the daily StressModel's squash, an hourly bpm curve)
 
     internal fun mean(xs: List<Double>): Double? =
         if (xs.isEmpty()) null else xs.sum() / xs.size
-
-    /** Population standard deviation; 0 when there's no spread. (Matches StressMath.std.) */
-    private fun std(xs: List<Double>, m: Double?): Double {
-        if (m == null || xs.size <= 1) return 0.0
-        val v = xs.sumOf { (it - m) * (it - m) } / xs.size
-        return sqrt(v)
-    }
-
-    /**
-     * Combined autonomic z-score. HR-up and HRV-down both push it positive — the SAME
-     * directionality as the daily score (RHR up = stress, HRV down = stress).
-     */
-    private fun rawScore(
-        hr: Double?, meanHr: Double?, sdHr: Double,
-        rmssd: Double?, meanRmssd: Double?, sdRmssd: Double,
-    ): Double {
-        var sum = 0.0
-        if (hr != null && meanHr != null && sdHr > 0.0001) {
-            sum += (hr - meanHr) / sdHr            // HR up = stress
-        }
-        if (rmssd != null && meanRmssd != null && sdRmssd > 0.0001) {
-            sum += (meanRmssd - rmssd) / sdRmssd   // HRV (RMSSD) down = stress
-        }
-        return sum
-    }
 
     /**
      * Logistic squash of the raw z-sum onto 0–3 (baseline 0 → 1.5). Identical to
@@ -309,19 +283,18 @@ object DaytimeStress {
         (3.0 / (1.0 + exp(-raw))).coerceIn(0.0, 3.0)
 
     /**
-     * Solve for the z-score spread `sd` such that a raw elevation of exactly [marginBPM] (or any
-     * unit — this is unit-agnostic) squashes to exactly [band] on the shared 0–3 curve:
-     * `band = 3 / (1 + e^(−marginBPM/sd))`. Used to translate [baselineRelativeHighMarginBPM]'s
-     * validated bpm figure into the `sd` the shared [squash] curve expects, so "baseline + margin"
-     * lands exactly on [band] by construction rather than by a second, separate threshold check.
-     * Defensive fallback (never divides by zero/negative-log) if [band] is ever configured at or
-     * outside the curve's open range (0, 3).
+     * The logit an hour's additional heart rate (bpm above the calm floor) feeds [squash]: centred
+     * midway between [calmExcessBpm] and [baselineRelativeHighMarginBPM], scaled so those two land
+     * exactly on [calmBandCeiling] (1.0) and [highBandFloor] (2.0). Twin of Swift `excessLogit`.
      */
-    internal fun marginToSigma(marginBPM: Double, band: Double): Double {
-        val ratio = 3.0 / band - 1.0
-        if (ratio <= 0.0 || marginBPM <= 0.0) return max(marginBPM, 1e-9)
-        return marginBPM / (-ln(ratio))
+    internal fun excessLogit(excessBpm: Double): Double {
+        val mid = (calmExcessBpm + baselineRelativeHighMarginBPM) / 2.0
+        val scale = (baselineRelativeHighMarginBPM - calmExcessBpm) / (2.0 * ln(2.0))
+        return (excessBpm - mid) / scale
     }
+
+    /** The 0–3 level of an hour whose mean HR runs [excessBpm] above the calm floor. Twin of Swift `level(excessBPM:)`. */
+    fun level(excessBpm: Double): Double = squash(excessLogit(excessBpm))
 
     // MARK: - Public API
 
@@ -404,15 +377,19 @@ object DaytimeStress {
         // recomputing it for the second grid would have doubled the most expensive part of the motion
         // gate to answer the same question about the same samples.
         val activity = if (gravity.isEmpty()) emptyList() else WorkoutDetector.activitySeries(gravity)
+        // Thresholded on the SMOOTHED intensity, as WorkoutDetector.detect does: the walk floor is
+        // calibrated on that series, not on single records. Twin of the Swift gate.
+        val smoothed = if (activity.isEmpty()) emptyList()
+            else WorkoutDetector.smoothedIntensity(activity, WorkoutDetector.motionSmoothS)
         fun activeFractions(phase: Long): HashMap<Long, Double> {
             val out = HashMap<Long, Double>()
             if (activity.isEmpty()) return out
             val activeCounts = HashMap<Long, Int>()
             val totalCounts = HashMap<Long, Int>()
-            for (p in activity) {
+            for ((i, p) in activity.withIndex()) {
                 val bucket = bucketOf(p.ts + tzOffsetSeconds, phase)
                 totalCounts[bucket] = (totalCounts[bucket] ?: 0) + 1
-                if (p.intensity > WorkoutDetector.motionThreshold) {
+                if (smoothed[i] > WorkoutDetector.motionThreshold) {
                     activeCounts[bucket] = (activeCounts[bucket] ?: 0) + 1
                 }
             }
@@ -430,17 +407,15 @@ object DaytimeStress {
         //    filter, the squash curve, sustained-high, high-stress-minutes below) is identical
         //    between modes; only the reference differs.
         val refHr: Double?
-        val sdHr: Double
         val refRmssd: Double?
         val sdRmssd: Double
         val hrOnlyFallback: Boolean
         when (mode) {
             is ScoringMode.DayRelative -> {
-                // The day's OWN quiet reference: centre on the CALM end (the lower quartile of
-                // hourly mean HR, the upper quartile of hourly RMSSD), and spread from the
-                // across-hour SD. This makes a flat day read ~baseline and a spiky day surface its
-                // tense hours — without any cross-day history. Falls back to the plain mean when
-                // there are too few scored hours for a quartile.
+                // The day's OWN calm floor: the P10 of its still waking-hour mean HRs, the quantity
+                // DaytimeBaselines.dayDaytimeAggregate folds into the personal baseline. No spread is
+                // read: the excess is scored in bpm ([level]), so a flat day cannot be inflated by
+                // dividing by its own tiny spread. RMSSD does not enter.
                 //
                 // Built from the WAKING hours only — the same hours scored in step 4. Sleep is the
                 // calmest, lowest-HR / highest-HRV stretch of the day, and the analysis window
@@ -453,11 +428,10 @@ object DaytimeStress {
                 // anchor up or inflate the across-hour spread the z-scores divide by.
                 val referenceAggs = aggs.filter { isWakingHour(it.bucket) && !isAmbulatory(it.bucket) }
                 val hrMeans = referenceAggs.mapNotNull { it.meanHr }
-                val rmssdVals = referenceAggs.mapNotNull { it.rmssd }
-                refHr = calmReference(hrMeans, calmIsLow = true)         // calm HR is LOW
-                refRmssd = calmReference(rmssdVals, calmIsLow = false)   // calm HRV is HIGH
-                sdHr = std(hrMeans, mean(hrMeans))
-                sdRmssd = std(rmssdVals, mean(rmssdVals))
+                refHr = if (hrMeans.isEmpty()) null
+                    else quantile(hrMeans.sorted(), DaytimeBaselines.daytimeHRAggregatePercentile)
+                refRmssd = null
+                sdRmssd = 0.0
                 hrOnlyFallback = false
             }
             is ScoringMode.BaselineRelative -> {
@@ -465,14 +439,9 @@ object DaytimeStress {
                 // aggregates via Baselines.update/foldHistory (see the ScoringMode doc).
                 // Ambulatory hours are still masked out of the SCORE in step 4 (the motion gate),
                 // but the reference itself is external, so it needs no ambulatory exclusion here.
+                // The personal calm floor, read through the shared bpm curve [level]: a roughly
+                // FIXED bpm margin over the floor, not one scaled by the person's own spread.
                 refHr = mode.hr.baseline
-                // VALIDATED tuning, not Baselines.sigma(mode.hr): the correlation study behind
-                // baselineRelativeHighMarginBPM found a roughly FIXED bpm margin over the personal
-                // floor — not one scaled by this person's own day-to-day spread — best matched
-                // Oura's stress signal. marginToSigma solves for the sd that makes exactly
-                // refHr + baselineRelativeHighMarginBPM land on highBandFloor on the shared squash
-                // curve, so the validated margin IS the "high" cutoff by construction.
-                sdHr = marginToSigma(baselineRelativeHighMarginBPM, highBandFloor)
                 val rmssdBaseline = mode.rmssd
                 if (rmssdBaseline != null) {
                     refRmssd = rmssdBaseline.baseline
@@ -482,7 +451,7 @@ object DaytimeStress {
                     hrOnlyFallback = false
                 } else {
                     // No personal RMSSD baseline exists (e.g. an Oura-era day with no R-R history to
-                    // fold one from). rawScore already treats a null meanRmssd as "skip this term",
+                    // fold one from). The scorer treats a null RMSSD reference as "skip this term",
                     // so passing null here gracefully degrades to HR-only scoring — flagged honestly
                     // in the output rather than silently.
                     refRmssd = null
@@ -519,8 +488,12 @@ object DaytimeStress {
                 val masked = a.meanHr != null && (ambulatory(a.bucket) || shadow)
                 // Score only when HR cleared the count gate AND the hour was not motion-masked (HR is
                 // the always-available anchor; RMSSD enriches it when beats allow).
-                val level: Double? = if (a.meanHr != null && !masked) {
-                    squash(rawScore(a.meanHr, refHr, sdHr, a.rmssd, refRmssd, sdRmssd))
+                val level: Double? = if (a.meanHr != null && refHr != null && !masked) {
+                    var logit = excessLogit(a.meanHr - refHr)
+                    if (a.rmssd != null && refRmssd != null && sdRmssd > 0.0001) {
+                        logit += (refRmssd - a.rmssd) / sdRmssd   // HRV (RMSSD) down = stress
+                    }
+                    squash(logit)
                 } else {
                     null
                 }
@@ -618,18 +591,6 @@ object DaytimeStress {
      */
     internal fun isWakingHour(bucket: Long): Boolean =
         isWakingHourOfDay((floorDiv(bucket, bucketSeconds) % 24).toInt())
-
-    /**
-     * The day's "calm" reference for a signal: the quartile toward the calm end (lower
-     * quartile when calm is LOW, e.g. HR; upper quartile when calm is HIGH, e.g. RMSSD).
-     * Falls back to the plain mean below 4 values, and to null when empty.
-     */
-    private fun calmReference(xs: List<Double>, calmIsLow: Boolean): Double? {
-        if (xs.isEmpty()) return null
-        if (xs.size < 4) return mean(xs)
-        val s = xs.sorted()
-        return if (calmIsLow) quantile(s, 0.25) else quantile(s, 0.75)
-    }
 
     /** Linear-interpolated quantile of an already-sorted, non-empty list. */
     internal fun quantile(sorted: List<Double>, q: Double): Double {

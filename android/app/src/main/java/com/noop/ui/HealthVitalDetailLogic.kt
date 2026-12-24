@@ -1,5 +1,6 @@
 package com.noop.ui
 
+import com.noop.R
 import com.noop.analytics.Baselines
 import com.noop.analytics.StepsDetailBucket
 import com.noop.analytics.StepsDetailDensity
@@ -7,6 +8,7 @@ import com.noop.analytics.StepsDetailGranularity
 import com.noop.analytics.StepsDetailRange
 import com.noop.analytics.StepsDetailReading
 import com.noop.data.Vo2MaxEstimator
+import com.noop.analytics.SkinTempDisplay
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.ResolverStyle
@@ -225,6 +227,11 @@ internal data class VitalReadingRow(
     val time: String,
     val value: String,
     val source: DisplayText,
+    /** Where this reading sits between the window's smallest and largest, 0 at the low and 1 at the high,
+     *  for the hairline under the row. Carried HERE rather than worked out beside the rows, so the bar and
+     *  the figure next to it come from one reading by construction and cannot end up a row apart. A window
+     *  whose readings are all equal has no position to state and answers 0, which draws the empty track. */
+    val share: Double,
 )
 
 /**
@@ -241,14 +248,42 @@ internal fun vitalReadingRows(
     unit: String,
     strapDeviceId: String,
     format: (Double) -> String,
-): List<VitalReadingRow> =
-    readings.asReversed().map { reading ->
+): List<VitalReadingRow> {
+    val low = readings.minOfOrNull { it.value } ?: 0.0
+    val high = readings.maxOfOrNull { it.value } ?: 0.0
+    return readings.asReversed().map { reading ->
+        // A length of time counted in minutes is written the way the rest of the app writes one once it
+        // passes an hour: nobody reads "526 min" as eight and three quarter hours (reported 2026-11-17).
+        // The Apple twin takes the same decision from the descriptor's unit.
+        val value = metricDurationSpelling(unit, reading.value)
+            ?: "${format(reading.value)} $unit".trim()
         VitalReadingRow(
             time = vitalReadingDateLabel(reading.day),
-            value = "${format(reading.value)} $unit".trim(),
+            value = value,
             source = provenanceDisplayLabel(reading.source, strapDeviceId),
+            share = if (high > low) ((reading.value - low) / (high - low)).coerceIn(0.0, 1.0) else 0.0,
         )
     }
+}
+
+/**
+ * A value written in hours and minutes when it IS a length of time counted in minutes and runs past the
+ * hour, and null for everything else, which is left to the metric's own formatter.
+ *
+ * One decision for a whole metric screen: the headline, the figures, the scrub read-out and the readings
+ * table all state the same night, so they go through this one rule rather than each carrying its own. A
+ * night was "443 min" in the headline above a table that read "7h 23m" (reported 2026-11-17). Below the
+ * hour there is nothing to convert, so a short nap stays in minutes. Twin of Swift's
+ * `metricDurationSpelling`.
+ */
+internal fun metricDurationSpelling(unit: String, value: Double): String? =
+    if (unit == "min" && value >= 60) vitalReadingDurationText(value) else null
+
+/** Minutes as hours and minutes, in the app's own spelling. Only used past the hour. */
+internal fun vitalReadingDurationText(minutes: Double): String {
+    val total = kotlin.math.max(0, kotlin.math.round(minutes).toInt())
+    return "${total / 60}h ${total % 60}m"
+}
 
 /** Include the weekday so a recovery reading can be matched to a training day without counting dates.
  *  Keep Today/Yesterday as context, and format the calendar date in the device's active locale. */
@@ -256,12 +291,15 @@ internal fun vitalReadingDateLabel(
     day: String,
     today: LocalDate = LocalDate.now(),
     locale: Locale = Locale.getDefault(),
+    // The words in the app's language: a Spanish page read "de Today · mié" (2026-12-16). English where no app runs.
+    todayWord: String = localizedOr(R.string.today_hr_window_today, "Today"),
+    yesterdayWord: String = localizedOr(R.string.today_day_yesterday, "Yesterday"),
 ): String {
     val date = runCatching { LocalDate.parse(day) }.getOrNull() ?: return day
     val dated = date.format(DateTimeFormatter.ofPattern("EEE d MMM", locale))
     return when (date) {
-        today -> "Today · ${date.format(DateTimeFormatter.ofPattern("EEE", locale))}"
-        today.minusDays(1) -> "Yesterday · ${date.format(DateTimeFormatter.ofPattern("EEE", locale))}"
+        today -> "$todayWord · ${date.format(DateTimeFormatter.ofPattern("EEE", locale))}"
+        today.minusDays(1) -> "$yesterdayWord · ${date.format(DateTimeFormatter.ofPattern("EEE", locale))}"
         else -> dated
     }
 }
@@ -432,3 +470,60 @@ internal fun filterVitalReadings(
     }
     return filtered.ifEmpty { readings.takeLast(windowDays.toInt()) }
 }
+
+/** The vital pages that read the shared core, as the Today tiles that open them do. */
+internal val CORE_READ_VITAL_KEYS = setOf("hrv", "rhr", "resp", "spo2", "sleep", "skin")
+
+/** One vital's history as the core gives it; [skinKind] names the scale of a skin-temperature series. */
+internal data class CoreVitalReadings(val points: List<Pair<String, Double>>, val skinKind: SkinTempDisplay.Kind? = null)
+
+/**
+ * The readings of [key] from the reads its Today tile makes: `CoreRead.series` for the nightly vitals and sleep,
+ * `CoreTile.history` for skin temperature, which also decides the scale, as the tile's `skinLead` does. Null for a
+ * page that does not read the core this way, or without a core; the page then keeps its own rows.
+ */
+internal fun coreVitalReadings(key: String, skinTempPreferred: SkinTempDisplay.Kind): CoreVitalReadings? {
+    if (key !in CORE_READ_VITAL_KEYS || !com.noop.core.SwiftCore.available) return null
+    if (key == "skin") {
+        val h = com.noop.core.CoreTile.history("skin_temp", skinTempPreferred.raw, from = "1970-01-01")
+        return CoreVitalReadings(h.days.zip(h.values), SkinTempDisplay.Kind.fromRaw(h.skinKind))
+    }
+    val metric = when (key) {
+        "hrv" -> com.noop.core.CoreRead.Metric.Hrv
+        "rhr" -> com.noop.core.CoreRead.Metric.RestingHr
+        "resp" -> com.noop.core.CoreRead.Metric.RespRate
+        "spo2" -> com.noop.core.CoreRead.Metric.Spo2
+        else -> com.noop.core.CoreRead.Metric.SleepMinutes
+    }
+    return CoreVitalReadings(com.noop.core.CoreRead.series(metric, "1970-01-01", logicalDayNow().toString())
+                                 .map { it.day to it.value })
+}
+
+/**
+ * [base] with its readings replaced by the core's, keeping title, unit and format. A day keeps the source its stored
+ * row names; blood oxygen still fills days without a calibrated value from the Lab candidate, as the tile does. A
+ * skin-temperature series is written on the scale the core chose for it.
+ */
+internal fun withCoreReadings(base: VitalDetailModel, core: CoreVitalReadings?, days: List<com.noop.data.DailyMetric>,
+                              strapId: String?, spo2CandidateByDay: Map<String, Double>,
+                              tempUnit: TemperatureUnit): VitalDetailModel {
+    if (core == null || base.key !in CORE_READ_VITAL_KEYS) return base
+    val sourceByDay = days.associate { it.day to it.deviceId }
+    val readings = core.points.map { (day, value) -> VitalReading(day, value, sourceByDay[day] ?: strapId.orEmpty()) }
+    val filled = if (base.key != "spo2") readings else {
+        val have = readings.map { it.day }.toSet()
+        (readings + spo2CandidateByDay.filterKeys { it !in have }
+            .map { (day, value) -> VitalReading(day, value, SPO2_CANDIDATE_ATTRIBUTION_SOURCE) }).sortedBy { it.day }
+    }
+    val kind = core.skinKind
+    if (base.key != "skin" || kind == null) return base.copy(readings = filled)
+    val fahrenheit = tempUnit == TemperatureUnit.FAHRENHEIT
+    return base.copy(readings = filled, unit = SkinTempDisplay.unitSymbol(kind, fahrenheit),
+                     title = uiString(if (kind == SkinTempDisplay.Kind.ABSOLUTE) R.string.l10n_health_screen_skin_temperature_f59127f6
+                                      else R.string.skin_temp_delta_title),
+                     format = { c -> SkinTempDisplay.numberString(c, kind, fahrenheit, decimals = 1) })
+}
+
+/** [id] in the app's language, or [fallback] where no application is running (a JVM unit test). */
+private fun localizedOr(@androidx.annotation.StringRes id: Int, fallback: String): String =
+    runCatching { uiString(id) }.getOrDefault(fallback)

@@ -51,6 +51,105 @@ final class DeviceRegistryStoreTests: XCTestCase {
         XCTAssertEqual(try store.all().filter { $0.status == .active }.count, 1)  // I1
     }
 
+    // MARK: #42, one active device
+
+    private func whoop(_ id: String, address: String?, seen: Int) -> PairedDevice {
+        PairedDevice(id: id, brand: "WHOOP", model: "5.0 MG", peripheralId: address, sourceKind: .liveBLE,
+                     capabilities: [.hr], status: .active, addedAt: 1, lastSeenAt: seen)
+    }
+
+    private func statuses(_ store: DeviceRegistryStore) throws -> [String: DeviceStatus] {
+        Dictionary(uniqueKeysWithValues: try store.all().map { ($0.id, $0.status) })
+    }
+
+    func testARealPairingBesideTheEmptySeedStaysTheOnlyDevice() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-5AG", address: "BB:02", seen: 5))
+        XCTAssertEqual(try dbq.write { try DeviceRegistryStore.keepOneActive($0) }, "whoop-5AG")
+        XCTAssertEqual(try statuses(store), ["whoop-5AG": .active])
+    }
+
+    func testASeededWhoopHoldingDataIsDemotedNotRemoved() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try dbq.write { try $0.execute(sql: "INSERT INTO hrSample (deviceId, ts, bpm) VALUES ('my-whoop', 1, 60)") }
+        try store.add(whoop("whoop-5AG", address: "BB:02", seen: 5))
+        try dbq.write { try DeviceRegistryStore.keepOneActive($0) }
+        XCTAssertEqual(try statuses(store), ["whoop-5AG": .active, "my-whoop": .paired])
+    }
+
+    func testTheStrapPreferredOrSeenLastStaysActive() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-a", address: "AA:01", seen: 9))
+        try store.add(whoop("whoop-b", address: "BB:02", seen: 5))
+        XCTAssertEqual(try dbq.write { try DeviceRegistryStore.keepOneActive($0, preferring: "whoop-b") }, "whoop-b")
+        try dbq.write { try $0.execute(sql: "UPDATE pairedDevice SET status = 'active'") }
+        XCTAssertEqual(try dbq.write { try DeviceRegistryStore.keepOneActive($0) }, "whoop-a")
+        XCTAssertEqual(try store.all().filter { $0.status == .active }.map(\.id), ["whoop-a"])
+    }
+
+    /// #53, finding 3: an upstream backup imported beside a strap this phone had already adopted left two
+    /// active rows, and the unordered read handed back the seeded alias, which owned no days at all - so
+    /// every Today card said "No data" while the strap was syncing happily. The read now answers with the
+    /// row the repair would keep, which is the strap that is actually in use.
+    func testTwoActiveDevicesStillResolveToTheStrapTheRepairWouldKeep() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-5AG", address: "BB:02", seen: 5))
+        // Both active, as the field store was: the seeded alias has no strap behind it, the pairing has.
+        try dbq.write { try $0.execute(sql: "UPDATE pairedDevice SET status = 'active'") }
+        XCTAssertEqual(try store.all().filter { $0.status == .active }.count, 2)
+        XCTAssertEqual(try store.activeDeviceId(), "whoop-5AG")
+    }
+
+    /// The read and the repair must not be able to disagree about which row that is.
+    func testTheReadAgreesWithTheRepair() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-a", address: "AA:01", seen: 9))
+        try store.add(whoop("whoop-b", address: "BB:02", seen: 42))
+        try dbq.write { try $0.execute(sql: "UPDATE pairedDevice SET status = 'active'") }
+        let read = try store.activeDeviceId()
+        XCTAssertEqual(read, "whoop-b", "the strap seen last")
+        XCTAssertEqual(try dbq.write { try DeviceRegistryStore.keepOneActive($0) }, read)
+    }
+
+    /// With one active row the ordering must change nothing at all.
+    func testOneActiveDeviceIsReadAsBefore() throws {
+        let dbq = try makeDB()
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-5AG", address: "BB:02", seen: 5))
+        try store.setActive("whoop-5AG")
+        XCTAssertEqual(try store.activeDeviceId(), "whoop-5AG")
+    }
+
+    func testALoneSeedOnAFreshStoreIsLeftAlone() throws {
+        let dbq = try makeDB()
+        XCTAssertEqual(try dbq.write { try DeviceRegistryStore.keepOneActive($0) }, "my-whoop")
+        XCTAssertEqual(try statuses(DeviceRegistryStore(dbQueue: dbq)), ["my-whoop": .active])
+    }
+
+    /// An install already holding two active devices is repaired once, by the v85 migration.
+    func testTheMigrationRepairsAStoreWithTwoActiveDevices() throws {
+        let dbq = try DatabaseQueue()
+        try WhoopStore.makeMigrator().migrate(dbq, upTo: "v84-android-only-tables")
+        let store = DeviceRegistryStore(dbQueue: dbq)
+        try store.add(whoop("whoop-5AG", address: "BB:02", seen: 5))
+        XCTAssertEqual(try store.all().filter { $0.status == .active }.count, 2)
+        try WhoopStore.makeMigrator().migrate(dbq)
+        XCTAssertEqual(try statuses(store), ["whoop-5AG": .active])
+    }
+
+    /// Activating an id the registry does not hold changes nothing: the active strap stays active rather than
+    /// leaving the registry with no active device at all.
+    func testSetActiveWithAnUnknownIdKeepsTheActiveDevice() throws {
+        let store = DeviceRegistryStore(dbQueue: try makeDB())
+        try store.setActive("whoop-unknown")
+        XCTAssertEqual(try statuses(store)["my-whoop"], .active)
+    }
+
     func testArchiveKeepsRowAndClearsActive() throws {
         let store = DeviceRegistryStore(dbQueue: try makeDB())
         try store.archive("my-whoop")
@@ -308,6 +407,67 @@ final class DeviceRegistryStoreTests: XCTestCase {
         XCTAssertNotNil(try store.all().first { $0.id == other })
         XCTAssertEqual(try hrCount(dbq, serial), 1)
         XCTAssertEqual(Set(try store.all().map(\.id)), ["my-whoop", other, serial])
+    }
+
+    /// A recorded workout's evidence is a child of the workout row, keyed by the same (deviceId, startTs,
+    /// sport). Before v98 the foreign key had no ON UPDATE action, so moving the workout onto another id
+    /// failed the foreign-key check (`UPDATE OR IGNORE` does not catch it) and every merge threw for good.
+    private func insertRecordedWorkout(_ dbq: DatabaseQueue, deviceId: String, startTs: Int = 100) throws {
+        try dbq.write { db in
+            try db.execute(sql: """
+                INSERT INTO workout (deviceId, startTs, endTs, sport, source) VALUES (?, ?, ?, 'Running', 'manual')
+                """, arguments: [deviceId, startTs, startTs + 600])
+            try db.execute(sql: """
+                INSERT INTO workoutRecording (deviceId, startTs, sport, payloadJSON) VALUES (?, ?, 'Running', 'route')
+                """, arguments: [deviceId, startTs])
+        }
+    }
+    private func recordingOwners(_ dbq: DatabaseQueue) throws -> [String] {
+        try dbq.read { try String.fetchAll($0, sql: "SELECT deviceId FROM workoutRecording ORDER BY deviceId") }
+    }
+
+    func testReKeyMovesARecordedWorkoutWithItsRecording() throws {
+        let dbq = try makeDB(); let store = DeviceRegistryStore(dbQueue: dbq)
+        try insertRecordedWorkout(dbq, deviceId: "whoop-A")
+        try insertRecordedWorkout(dbq, deviceId: "whoop-A-noop", startTs: 200)
+
+        try store.reKeyDeviceData(from: "whoop-A", to: "whoop-B")
+
+        XCTAssertEqual(try recordingOwners(dbq), ["whoop-B", "whoop-B-noop"])
+        try dbq.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT deviceId FROM workout ORDER BY deviceId"),
+                           ["whoop-B", "whoop-B-noop"])
+            XCTAssertEqual(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").count, 0)
+        }
+    }
+
+    func testAdoptSerialMovesARecordedWorkoutWithItsRecording() throws {
+        let dbq = try makeDB(); let store = DeviceRegistryStore(dbQueue: dbq)
+        let cbuuid = "whoop-4DD70E24", serial = "whoop-MGB1234567"
+        try addOura(store, cbuuid, peripheralId: "4DD70E24", status: .paired, addedAt: 100)
+        try store.setActive(cbuuid)
+        try insertRecordedWorkout(dbq, deviceId: cbuuid)
+
+        XCTAssertTrue(try store.adoptSerialIdentity(from: cbuuid, to: serial))
+
+        XCTAssertEqual(try recordingOwners(dbq), [serial])
+    }
+
+    /// On a clash the canonical workout wins, as for every other table; the losing workout and its
+    /// recording go together, and the canonical recording stays.
+    func testReKeyClashKeepsTheCanonicalWorkoutAndItsRecording() throws {
+        let dbq = try makeDB(); let store = DeviceRegistryStore(dbQueue: dbq)
+        try insertRecordedWorkout(dbq, deviceId: "whoop-A")
+        try insertRecordedWorkout(dbq, deviceId: "whoop-B")
+        try dbq.write { try $0.execute(sql: "UPDATE workoutRecording SET payloadJSON = 'canonical' WHERE deviceId = 'whoop-B'") }
+
+        try store.reKeyDeviceData(from: "whoop-A", to: "whoop-B")
+
+        try dbq.read { db in
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT deviceId || ':' || payloadJSON FROM workoutRecording"),
+                           ["whoop-B:canonical"])
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT deviceId FROM workout"), ["whoop-B"])
+        }
     }
 
     func testAdoptSerialNoOpWhenSameOrAbsent() throws {

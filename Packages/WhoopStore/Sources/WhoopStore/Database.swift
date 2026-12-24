@@ -542,7 +542,11 @@ extension WhoopStore {
         // makes the hourly upsert idempotent. Additive only — a NEW table, no existing row touched, old
         // readers unaffected.
         migrator.registerMigration("v27-apple-step-hour") { db in
-            try db.create(table: "appleStepHour") { t in
+            // ifNotExists (2026-12-24, Forge rebase): a store that started on upstream or Forge already holds
+            // this table from their "v38-apple-step-hour"/"v41-apple-step-hour", which run with the same
+            // schema; this fork-lineage id must converge on it instead of failing the open. A store that
+            // ran this migration before is unaffected: GRDB never re-runs an applied identifier.
+            try db.create(table: "appleStepHour", options: [.ifNotExists]) { t in
                 t.column("deviceId", .text).notNull()   // "apple-health"
                 t.column("ts", .integer).notNull()      // hour-start unix seconds (local-hour aligned by HK)
                 t.column("steps", .integer).notNull()
@@ -655,8 +659,12 @@ extension WhoopStore {
         // window-matched to a watch's short SDNN rather than the drift-inflated whole-night SD. Additive,
         // nullable; computed by HRVAnalyzer.sdnnIndex during the nightly analysis.
         migrator.registerMigration("v29-daily-avg-sdnn") { db in
-            try db.alter(table: "dailyMetric") { t in
-                t.add(column: "avgSdnn", .double)
+            // Guarded (2026-12-24, Forge rebase): a store that started on Forge already has the column from
+            // Forge's own guarded add; converge on it instead of failing the open.
+            if try !db.columns(in: "dailyMetric").contains(where: { $0.name == "avgSdnn" }) {
+                try db.alter(table: "dailyMetric") { t in
+                    t.add(column: "avgSdnn", .double)
+                }
             }
         }
 
@@ -936,7 +944,83 @@ extension WhoopStore {
                 }
             }
         }
-        // v38-apple-step-hour: hourly Apple Health step counts. The daily `collect(.stepCount, …)` path
+        // The per-day input fingerprint the analyze scan skips on. `analyzeRecent` re-derives every day
+        // in its window from the raw streams on every run — on a real library that is ~950 k rows per day
+        // over 21 days, and the days are almost always unchanged (a 21-day window on an install with 35
+        // scored days re-computes 20 days that nobody touched). This table records WHAT each day was
+        // scored against, so an unchanged day can be skipped.
+        //
+        // Additive: a fresh table, no existing row is read or rewritten. An install upgrading to it has no
+        // rows here, so the first pass scores every day exactly as before and fills the table as it goes —
+        // the safe direction, because a MISSING fingerprint means "scan it", never "skip it".
+        migrator.registerMigration("v38-day-scan-fingerprint") { db in
+            try db.create(table: "dayScanFingerprint") { t in
+                // The COMPUTED namespace the scored row belongs to ("<id>-noop"), so a second source's
+                // scores keep their own fingerprints.
+                t.column("deviceId", .text).notNull()
+                t.column("day", .text).notNull()
+                // The owner the day was READ from (I2: exactly one device owns a day). Part of the
+                // comparison, not just provenance: if the resolved owner changes, the inputs changed even
+                // when that owner's own row counts did not.
+                t.column("ownerId", .text).notNull()
+                // The raw-input fingerprint over the day's READ WINDOW — `hrFingerprint`'s (count, maxTs).
+                // COUNT moves on any insert including a backfilled older night whose maxTs would not; maxTs
+                // separates a fresh append from a re-count. Together they are what "this day's raw HR is
+                // unchanged" means.
+                t.column("hrCount", .integer).notNull()
+                t.column("hrMaxTs", .integer).notNull()
+                // The nightly raw skin-temp mean this day contributed to the skin baseline. Persisted here
+                // because the scored `dailyMetric` row carries only the DEVIATION, so a skipped day could
+                // not otherwise re-seed the baseline identically — and a baseline that changes depending on
+                // which days were skipped would make scores depend on scan history. nil when the night had
+                // no usable skin samples.
+                t.column("nightlySkinC", .double)
+                t.primaryKey(["deviceId", "day"])
+            }
+        }
+        // The LEARNED traits a day was scored against. These are re-derived from the trailing history on
+        // every pass and fed into `analyzeDay`, so they change a day's stored Rest score WITHOUT changing
+        // one byte of its raw input — invisible to the (count, maxTs) fingerprint above. A day reused
+        // across a trait shift would stay frozen on the old values while its neighbours moved, and a
+        // forced full rescore would then no longer reproduce it. Quantised (see `traitSignature`) so
+        // ordinary daily jitter does not invalidate the whole window every night.
+        //
+        // Additive, and NULL on every row written by v38: a row with no recorded traits compares as
+        // "unknown" and therefore as CHANGED, so the first pass after this migration re-derives those days
+        // once and records them. Missing means scan — the same safe direction as v38.
+        migrator.registerMigration("v39-day-scan-traits") { db in
+            try db.alter(table: "dayScanFingerprint") { t in
+                t.add(column: "traitSleepConsistency", .integer)
+                t.add(column: "traitNeedHoursTenths", .integer)
+                t.add(column: "traitMidsleepMin", .integer)
+            }
+        }
+        // v40: exact, O(1)-per-day invalidation for the analysis cache. The v38/v39 fingerprint only
+        // described measured HR. Sleep/recovery also consumes PPG HR, R-R, respiration, motion, steps,
+        // temperature, SpO2, wrist events and band sleep-state, so a change in any of those streams could
+        // otherwise leave a persisted score permanently reusable. Each real raw mutation stamps the UTC
+        // day(s) it touched with the transaction's monotone sensor-write revision. Analysis takes MAX over
+        // the UTC buckets intersecting its local 54 h window; false positives at a UTC boundary are safe,
+        // while a false negative is not.
+        migrator.registerMigration("v40-analysis-input-revision") { db in
+            try db.create(table: "analysisInputRevision") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("utcDay", .integer).notNull()
+                t.column("revision", .integer).notNull()
+                t.primaryKey(["deviceId", "utcDay"])
+            }
+            try db.create(table: "analysisDeviceRevision") { t in
+                t.column("deviceId", .text).primaryKey()
+                t.column("revision", .integer).notNull()
+            }
+            try db.alter(table: "dayScanFingerprint") { t in
+                t.add(column: "inputRevision", .integer)
+                t.add(column: "deviceRevision", .integer)
+                t.add(column: "scoringVersion", .integer)
+                t.add(column: "semanticSignature", .text)
+            }
+        }
+        // v41-apple-step-hour (upstream v38): hourly Apple Health step counts. The daily `collect(.stepCount, …)` path
         // in HealthKitBridge flattens a whole day to one `appleDaily.steps` total, so a dead/absent phone
         // for part of a day (e.g. the phone died mid-hike) is invisible — steps just read low for the
         // WHOLE day instead of showing exactly which hours had no recording. HealthKit retains hourly
@@ -947,7 +1031,12 @@ extension WhoopStore {
         // hour. PK (deviceId, ts) mirrors every other per-sample table (hrSample, stepSample, …) and
         // makes the hourly upsert idempotent. Additive only — a NEW table, no existing row touched, old
         // readers unaffected.
-        migrator.registerMigration("v38-apple-step-hour") { db in
+        migrator.registerMigration("v41-apple-step-hour") { db in
+            // Renumbered from upstream's "v38-apple-step-hour": this fork's v38-v40 (the persisted
+            // analyze-scan skip) already occupy those slots, and `SchemaOracleTests` requires the vN in
+            // an identifier to match its registration order. Free to renumber HERE because this fork has
+            // never shipped the upstream id, so no install has it recorded — and upstream's own
+            // `ifNotExists` below anticipates exactly this case.
             // ifNotExists: forks/sideloads that already carry this table under a different migration
             // identifier converge cleanly instead of failing the migrator.
             try db.create(table: "appleStepHour", options: [.ifNotExists]) { t in
@@ -957,15 +1046,17 @@ extension WhoopStore {
                 t.primaryKey(["deviceId", "ts"])
             }
         }
-        // v39 (#979): keep the v26 per-burst counter beside the waveform it segments. Existing rows stay
+        // Fork v42 (upstream v39, #979): keep the v26 per-burst counter beside the waveform it segments.
+        // v39-v41 are already shipped fork migrations, so the upstream identifier must not be reused.
+        // Existing rows stay
         // nil because the counter was discarded before this migration and cannot be reconstructed.
-        migrator.registerMigration("v39-ppg-burst-index") { db in
+        migrator.registerMigration("v42-ppg-burst-index") { db in
             try db.alter(table: "ppgWaveformSample") { t in
                 t.add(column: "burstIndex", .integer)
             }
         }
 
-        // v34: DURABLE per-sample SpO2 percentages from the 5/MG `@82` candidate byte.
+        // v34 (fork lineage, VK): DURABLE per-sample SpO2 percentages from the 5/MG `@82` candidate byte.
         //
         // THE PROBLEM THIS FIXES. The strap emits its own computed SpO2 % on `@82` of the v18 record. That
         // byte is already banked, raw, in `v18AuxSample.fields` (v31) — but `v18AuxSample` is CAPPED at
@@ -1013,49 +1104,352 @@ extension WhoopStore {
                 t.primaryKey(["deviceId", "ts"])
             }
         }
-        // v40 (#1636): keep the nightly ABSOLUTE skin temperature beside the deviation derived from it.
+        // v43-body-weight: body weight as a real MEASUREMENT SERIES, not a single profile field.
+        //
+        // Weight already reached the app as a daily `metricSeries` cell under `apple-health`
+        // (latest-of-day) plus `ProfileStore.weightKg`, a manually-set profile default. Neither is a
+        // history: there was nowhere to put a weigh-in the user types in NOOP, nothing to edit or
+        // delete by id, and no record of WHERE a value came from. Trend weight, weekly rate, goal
+        // course and (later) maintenance calibration all need individual dated measurements.
+        //
+        // Modelled on `labMarker` (v17), which solved the identical shape: several readings can share
+        // a day, each carries a precise `takenAt` instant and a `source`, `id` is a client-generated
+        // stable identifier so one reading can be edited/deleted and a backup round-trips, and `day`
+        // is the pre-derived yyyy-MM-dd key for the daily projection this store writes alongside
+        // (`metricSeries` key "weight" under the `noop-weight` source id).
+        //
+        // Apple Health weights are deliberately NOT copied in here. HealthKit samples are mutable and
+        // deletable after the fact, so a copy would need permanent reconciliation and would produce
+        // exactly the duplicates it was meant to prevent; `Repository.weightSeries()` unions the two
+        // per day instead — the same "one source wins a day, never a sum" model `sourceCandidates`
+        // already uses for every other metric.
+        //
+        // Additive only: a NEW table, no existing row touched, old readers unaffected.
+        migrator.registerMigration("v43-body-weight") { db in
+            // Compatibility for local/internal builds made from the pre-merge feature snapshot. That
+            // snapshot briefly shipped this exact schema under `v42-body-weight`; upstream then occupied
+            // v42, so the final migration had to move to v43. Such a database has the table but not this
+            // marker, and an unconditional CREATE traps every subsequent store open in the same failure.
+            // Keep the leniency marker-gated: an unrelated database that happens to contain a table with
+            // this name must still fail loudly rather than being mistaken for our schema.
+            let hasPrototypeMigration = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(
+                    SELECT 1 FROM grdb_migrations WHERE identifier = 'v42-body-weight'
+                )
+                """) ?? false
+            try db.create(table: "bodyWeightEntry",
+                          options: hasPrototypeMigration ? [.ifNotExists] : []) { t in
+                t.column("id", .text).primaryKey()
+                t.column("deviceId", .text).notNull()
+                t.column("day", .text).notNull()          // yyyy-MM-dd (projection key)
+                t.column("takenAt", .integer).notNull()   // epoch seconds (precise instant)
+                t.column("weightKg", .double).notNull()
+                t.column("source", .text).notNull()       // manual | appleHealth | imported
+                t.column("note", .text)
+            }
+            // Idempotent re-import / re-log: one measurement per (deviceId, takenAt, source), so a
+            // caller minting a fresh id for the same instant updates rather than duplicates.
+            try db.create(index: "idx_bodyWeightEntry_natural",
+                          on: "bodyWeightEntry",
+                          columns: ["deviceId", "takenAt", "source"],
+                          options: hasPrototypeMigration ? [.unique, .ifNotExists] : [.unique])
+            // History reads scan (deviceId) then walk takenAt in order.
+            try db.create(index: "idx_bodyWeightEntry_device_takenAt",
+                          on: "bodyWeightEntry", columns: ["deviceId", "takenAt"],
+                          options: hasPrototypeMigration ? [.ifNotExists] : [])
+        }
+        // v44-energy-coverage: the on-device day-calorie estimate is a sum over observed HR seconds.
+        // Persist that denominator beside the value so consumers can distinguish a fully-covered day
+        // from a short, intense window without trying to reverse-engineer wear time from calories/BMR.
+        // Nullable keeps every imported and pre-v44 row honestly "unknown" and avoids a costly history
+        // scan during launch migration; normal day re-analysis fills recent/current rows organically.
+        migrator.registerMigration("v44-energy-coverage") { db in
+            // The same pre-merge snapshot called this `v43-energy-coverage`. Only trust an already-present
+            // column when that exact prototype marker exists; otherwise a duplicate remains a real schema
+            // error. GRDB/SQLite has no portable ADD COLUMN IF NOT EXISTS for this deployment range.
+            let hasPrototypeMigration = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(
+                    SELECT 1 FROM grdb_migrations WHERE identifier = 'v43-energy-coverage'
+                )
+                """) ?? false
+            let hasColumn = try db.columns(in: "dailyMetric").contains { $0.name == "energyCoverageSeconds" }
+            if !hasPrototypeMigration || !hasColumn {
+                try db.alter(table: "dailyMetric") { t in
+                    t.add(column: "energyCoverageSeconds", .integer)
+                }
+            }
+        }
+        // v45-health-energy-buckets: a deliberately separate Apple Health reference stream for
+        // personalising WHOOP energy.  These rows are never folded into dailyMetric and therefore
+        // cannot silently replace or add to the strap estimate.  Five-minute buckets retain enough
+        // overlap shape for calibration without storing HealthKit's raw per-second samples.
+        migrator.registerMigration("v45-health-energy-buckets") { db in
+            try db.create(table: "healthEnergyBucket") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("sourceId", .text).notNull()
+                t.column("sourceKind", .text).notNull()
+                t.column("bucketStart", .integer).notNull()
+                t.column("activeKcal", .double)
+                t.column("basalKcal", .double)
+                t.column("averageHr", .double)
+                t.column("steps", .integer)
+                t.column("distanceM", .double)
+                t.column("strideM", .double)
+                t.column("workout", .boolean).notNull().defaults(to: false)
+                t.column("coverageSeconds", .integer).notNull().defaults(to: 0)
+                t.column("sampleCount", .integer).notNull().defaults(to: 0)
+                t.column("quality", .double)
+                t.primaryKey(["deviceId", "sourceId", "bucketStart"])
+            }
+            try db.create(index: "idx_healthEnergyBucket_device_time",
+                          on: "healthEnergyBucket", columns: ["deviceId", "bucketStart"])
+        }
+        // v46-whoop-daily-energy: derived WHOOP output with its evidence mix. Keeping provenance in
+        // a separate row avoids widening the imported dailyMetric contract and makes model-version
+        // invalidation explicit. Apple reference values never enter this table.
+        migrator.registerMigration("v46-whoop-daily-energy") { db in
+            try db.create(table: "whoopDailyEnergy") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("day", .text).notNull()
+                t.column("rawTotalKcal", .double).notNull()
+                t.column("modelVersion", .text).notNull()
+                t.column("observedSeconds", .integer).notNull()
+                t.column("inferredSeconds", .integer).notNull()
+                t.column("modeledSeconds", .integer).notNull()
+                t.column("uncertaintyFraction", .double).notNull()
+                t.column("weightKg", .double).notNull()
+                t.column("weightSource", .text).notNull()
+                t.primaryKey(["deviceId", "day"])
+            }
+            try db.create(index: "idx_whoopDailyEnergy_device_day",
+                          on: "whoopDailyEnergy", columns: ["deviceId", "day"])
+        }
+        // v47-energy-calibration-model: opt-in, per-WHOOP calibration state. Absence means disabled;
+        // the explicit enabled flag lets a user pause without discarding a hard-won fit. Binding the
+        // reference device prevents a replacement watch from inheriting another sensor's scale.
+        migrator.registerMigration("v47-energy-calibration-model") { db in
+            try db.create(table: "energyCalibrationModel") { t in
+                t.column("deviceId", .text).notNull().primaryKey()
+                t.column("referenceDeviceId", .text).notNull()
+                t.column("enabled", .boolean).notNull().defaults(to: false)
+                t.column("factor", .double).notNull()
+                t.column("sampleDays", .integer).notNull()
+                t.column("sampleBuckets", .integer).notNull()
+                t.column("coefficientOfVariation", .double).notNull()
+                t.column("fittedAt", .integer).notNull()
+                t.column("modelVersion", .text).notNull()
+            }
+        }
+        // v48-whoop-energy-hourly: the same bucket pass that writes `whoopDailyEnergy`, kept at hourly
+        // resolution so a personal time-of-day activity profile can be fitted without re-walking the
+        // raw ~1 Hz streams (see `ActivityShapeEngine`). ACTIVE energy only: basal is flat by
+        // construction and would flatten the very shape this exists to measure.
+        //
+        // A separate table rather than a JSON column on `whoopDailyEnergy`, because the fit reads a
+        // 42-day window hour by hour and a packed blob would have to be decoded 42 times to answer it.
+        // Additive: a new table, no existing row touched.
+        migrator.registerMigration("v48-whoop-energy-hourly") { db in
+            try db.create(table: "whoopEnergyHourly") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("day", .text).notNull()          // yyyy-MM-dd, LOCAL day
+                t.column("hour", .integer).notNull()      // 0...23, local hour
+                t.column("activeKcal", .double).notNull()
+                t.primaryKey(["deviceId", "day", "hour"])
+            }
+            try db.create(index: "idx_whoopEnergyHourly_device_day",
+                          on: "whoopEnergyHourly", columns: ["deviceId", "day"])
+        }
+        // v49-whoop-energy-context: v4 distinguishes observed activity from a bounded physiological
+        // estimate. Additive defaults preserve every v3 row until the 120-day recompute replaces it.
+        migrator.registerMigration("v49-whoop-energy-context") { db in
+            try db.alter(table: "whoopDailyEnergy") { t in
+                t.add(column: "representedSeconds", .integer).notNull().defaults(to: 0)
+                t.add(column: "physiologicalSeconds", .integer).notNull().defaults(to: 0)
+                t.add(column: "contextJSON", .text).notNull().defaults(to: "{}")
+            }
+        }
+        // v50-whoop-energy-buckets: auditable five-minute output for the cumulative Today curve.
+        // It is derived data and is replaced atomically with the daily/hourly v5 rows.
+        migrator.registerMigration("v50-whoop-energy-buckets") { db in
+            try db.create(table: "whoopEnergyBucket") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("day", .text).notNull()
+                t.column("bucketStart", .integer).notNull()
+                t.column("durationSeconds", .integer).notNull()
+                t.column("basalKcal", .double).notNull()
+                t.column("activeKcal", .double).notNull()
+                t.column("context", .text).notNull()
+                t.column("evidence", .text).notNull()
+                t.column("uncertaintyFraction", .double).notNull()
+                t.primaryKey(["deviceId", "bucketStart"])
+            }
+            try db.create(index: "idx_whoopEnergyBucket_device_day",
+                          on: "whoopEnergyBucket", columns: ["deviceId", "day"])
+        }
+        // v51 (#1636): keep the nightly ABSOLUTE skin temperature beside the deviation derived from it.
         // The engine computed this mean on every pass and discarded it the moment `skinTempDevC` was
         // taken, so the app could show "+0.5 Δ°C" with no way to learn what it moved from — and a febrile
         // night reads as a small delta where the absolute reads as a fever. Additive and nullable: old
         // rows stay nil, and nothing reads it as a gate. Existing nights refill on the next scoring pass
         // because the value is re-derived from raw `skinTempSample` rows that are still on disk — no
         // separate backfill, and therefore no second implementation that could disagree with the live one.
-        migrator.registerMigration("v40-daily-skin-temp-absolute") { db in
-            try db.alter(table: "dailyMetric") { t in
-                t.add(column: "skinTempC", .double)
+        migrator.registerMigration("v51-daily-skin-temp-absolute") { db in
+            // Same rename-collision guard as v44-energy-coverage above: this migration is carried over
+            // from upstream, which registered it under an earlier identifier before the fork's own
+            // pre-existing v40 forced a renumber to v51. A device that ran an intermediate build of this
+            // branch under the old name already has the column with no `v51-daily-skin-temp-absolute`
+            // row recorded, which would otherwise fail this ALTER on every launch forever.
+            let hasColumn = try db.columns(in: "dailyMetric").contains { $0.name == "skinTempC" }
+            if !hasColumn {
+                try db.alter(table: "dailyMetric") { t in
+                    t.add(column: "skinTempC", .double)
+                }
             }
         }
         // Retire the bounded, write-only legacy cache. Session-owned IMU now lives in the file-backed store.
-        migrator.registerMigration("v41-drop-raw-imu-sample") { db in
+        migrator.registerMigration("v52-drop-raw-imu-sample") { db in
             try db.drop(table: "rawImuSample")
         }
-        // Whether every sleep session that day was staged from heart rate alone (#1801). The Kotlin twin
-        // is `DailyMetric.sleepHrOnly`, added by Room MIGRATION_35_36; the shared schema oracle pins the
-        // two shapes together, so this exists here even while only Android reads it — a column present on
-        // one side and absent on the other is the drift #775 tracks, and stagingSparse set the precedent
-        // for carrying a staging-quality flag on both.
-        migrator.registerMigration("v42-daily-sleep-hr-only") { db in
+        // Whether every sleep session that day was staged from heart rate alone (#1801).
+        //
+        // Renumbered from upstream's `v42-daily-sleep-hr-only` on the way in: this fork's migrator is at
+        // v52, so arriving as "v42" would have run a migration numbered BELOW ten of its predecessors and
+        // read, forever, as if the sequence had gone backwards. GRDB keys by name and applies in
+        // registration order, so nothing breaks either way — but the number is the only thing telling the
+        // next reader when this ran, and a wrong one costs more than the rename. Safe to rename here
+        // because no install in this fork has ever recorded the upstream identifier.
+        //
+        // Upstream's note explains the column exists there for its Kotlin twin (`DailyMetric.sleepHrOnly`,
+        // Room MIGRATION_35_36). That reason does not apply here — the Android tree is gone and the parity
+        // contract retired (see docs/FORK_GUIDE.md) — but the column is kept so a backup written by either
+        // tree still restores into the other.
+        migrator.registerMigration("v53-daily-sleep-hr-only") { db in
             try db.alter(table: "dailyMetric") { t in
                 t.add(column: "sleepHrOnly", .boolean)
             }
         }
-        // PRD-K2: persist the Coach conversation on-device so it survives relaunch. One row per chat
-        // turn; `orderIndex` is a monotonically-increasing counter (not `createdAt`, which two
-        // streamed turns can share to the second) so replay order is exact. `provider` isn't filtered
-        // on for v1 (a conversation is a conversation across a provider switch) but is carried so a
-        // future per-provider view/filter doesn't need another migration. Never added to the
-        // `.noopbak` backup whitelist (a separate, deliberate decision — CLAUDE.md's backup contract).
-        migrator.registerMigration("v43-coach-messages") { db in
-            try db.create(table: "coachMessage", options: [.ifNotExists]) { t in
-                t.column("id", .text).primaryKey()
-                t.column("role", .text).notNull()       // "user" | "assistant"
-                t.column("text", .text).notNull()
-                t.column("provider", .text).notNull()
-                t.column("createdAt", .integer).notNull()
-                t.column("orderIndex", .integer).notNull()
+        // v54-hevy-strength: the Hevy lane's own tables. Purely additive — nothing existing is touched,
+        // so an install that never connects Hevy carries five empty tables and behaves exactly as before.
+        //
+        // Set-level rows are their own tables rather than a JSON blob on `workout` because the whole
+        // point is to query them: sets per muscle group per week, e1RM per exercise over time, RPE at a
+        // given load. A blob would make every one of those a full deserialize-and-scan.
+        //
+        // Hevy's ids are the primary keys throughout. That is what makes a re-sync idempotent (the same
+        // workout upserts in place) and what a `deleted` event can name.
+        migrator.registerMigration("v54-hevy-strength") { db in
+            try db.create(table: "hevyWorkout") { t in
+                t.column("id", .text).primaryKey()        // Hevy's own workout UUID
+                t.column("title", .text).notNull()
+                t.column("routineId", .text)
+                t.column("notes", .text)
+                t.column("startTs", .integer).notNull()
+                t.column("endTs", .integer).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+                t.column("createdAtTs", .integer).notNull()
             }
-            // No index: the table is capped at maxStoredMessages (40 rows), so a full scan + sort on
-            // read is negligible and an index buys nothing worth the extra Room<->GRDB parity surface.
+            // Every read is "the sessions in this window", newest first.
+            try db.create(index: "idx_hevyWorkout_startTs", on: "hevyWorkout", columns: ["startTs"])
+            // The incremental cursor is MAX(updatedAtTs); indexed so resuming a sync is a lookup.
+            try db.create(index: "idx_hevyWorkout_updatedAtTs", on: "hevyWorkout", columns: ["updatedAtTs"])
+
+            // ON DELETE CASCADE on both child tables: a workout deleted in Hevy must take its exercises
+            // and sets with it. Doing that in SQL rather than in Swift means a future delete path cannot
+            // forget one of the two and leave orphan sets that still count toward weekly volume.
+            try db.create(table: "hevyExercise") { t in
+                t.column("workoutId", .text).notNull()
+                    .references("hevyWorkout", onDelete: .cascade)
+                t.column("idx", .integer).notNull()       // order within the workout
+                t.column("title", .text).notNull()
+                t.column("templateId", .text)
+                t.column("supersetId", .integer)
+                t.column("notes", .text)
+                t.primaryKey(["workoutId", "idx"])
+            }
+            try db.create(index: "idx_hevyExercise_template", on: "hevyExercise", columns: ["templateId"])
+
+            try db.create(table: "hevySet") { t in
+                t.column("workoutId", .text).notNull()
+                    .references("hevyWorkout", onDelete: .cascade)
+                t.column("exerciseIdx", .integer).notNull()
+                t.column("idx", .integer).notNull()       // order within the exercise
+                t.column("type", .text).notNull()         // normal | warmup | dropset | failure | other
+                t.column("weightKg", .double)
+                t.column("reps", .integer)
+                t.column("distanceM", .double)
+                t.column("durationS", .double)
+                t.column("rpe", .double)
+                t.column("customMetric", .double)
+                t.primaryKey(["workoutId", "exerciseIdx", "idx"])
+            }
+
+            // The catalogue: mirrored in full, so a coach can name a movement the user has never done.
+            try db.create(table: "hevyExerciseTemplate") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("type", .text).notNull()         // Hevy's own token, e.g. "weight_reps"
+                t.column("primaryMuscleGroup", .text).notNull()
+                t.column("secondaryMuscleGroupsJSON", .text).notNull()   // JSON array of raw values
+                t.column("equipment", .text).notNull()
+                t.column("isCustom", .boolean).notNull()
+            }
+            // Muscle-group and title lookups back the exercise search the coach uses to pick movements.
+            try db.create(index: "idx_hevyExerciseTemplate_muscle",
+                          on: "hevyExerciseTemplate", columns: ["primaryMuscleGroup"])
+
+            // `rawJSON` is the server's own routine document, kept verbatim. `PUT /v1/routines/{id}` is
+            // a FULL REPLACE: a field this build does not model would be dropped on the first edit
+            // unless the original is still around to merge into. See `HevyRoutine`.
+            try db.create(table: "hevyRoutine") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("folderId", .integer)
+                t.column("notes", .text)
+                t.column("updatedAtTs", .integer).notNull()
+                t.column("rawJSON", .text).notNull()
+            }
+        }
+
+        // The wearer's own answers about how a muscle feels. The point of the table is that this is
+        // the ONLY ground truth available about recovery: how fast load fades is not in a training
+        // log, and every app that shows a "94 % recovered" figure got it from a constant it assumed
+        // rather than measured.
+        //
+        // What is stored is the RAW answer and nothing else. The fatigue the model predicted at that
+        // moment is deliberately absent: it depends on the very time constant the answers are used to
+        // fit, so recording it would bake today's model into tomorrow's evidence and quietly make the
+        // fit agree with itself. The prediction is recomputed from the training log for whichever
+        // constant is under test.
+        migrator.registerMigration("v55-muscle-recovery-feedback") { db in
+            try db.create(table: "muscleRecoveryFeedback") { t in
+                t.column("muscleGroup", .text).notNull()   // HevyMuscleGroup raw value
+                t.column("ts", .integer).notNull()         // when the answer was given
+                t.column("feeling", .integer).notNull()    // 0 fresh … 3 still wrecked
+                // One answer per muscle per moment; answering again at the same second replaces it
+                // rather than double-counting a double tap.
+                t.primaryKey(["muscleGroup", "ts"])
+            }
+            // Every read is "this muscle's answers, oldest first", which is what the fit walks.
+            try db.create(index: "idx_muscleRecoveryFeedback_group",
+                          on: "muscleRecoveryFeedback", columns: ["muscleGroup", "ts"])
+        }
+
+        // Detailed strength sessions can also originate from offline file imports. Provenance keeps
+        // disconnecting Hevy from deleting local history, while the mapping table lets an unknown CSV
+        // exercise be assigned once without pretending its muscle group can be inferred from its name.
+        migrator.registerMigration("v56-strength-sources") { db in
+            try db.alter(table: "hevyWorkout") { t in
+                t.add(column: "source", .text).notNull().defaults(to: "hevy_api")
+            }
+            try db.create(index: "idx_hevyWorkout_source_startTs", on: "hevyWorkout",
+                          columns: ["source", "startTs"])
+            try db.create(table: "strengthExerciseMapping") { t in
+                t.column("normalizedTitle", .text).primaryKey()
+                t.column("displayTitle", .text).notNull()
+                t.column("primaryMuscleGroup", .text).notNull()
+                t.column("secondaryMuscleGroupsJSON", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+            }
         }
         // #2019: carry the v26 optical window's ABSOLUTE base code beside its deltas.
         //
@@ -1064,17 +1458,395 @@ extension WhoopStore {
         // additive: an existing row keeps its deltas and gets a null base, which is the true statement
         // about it. A delta series cannot be inverted without the base, so those windows have no
         // recoverable absolute level and no backfill can invent one. Twin of Room's MIGRATION_37_38.
-        migrator.registerMigration("v44-ppg-waveform-base-code") { db in
+        migrator.registerMigration("v57-ppg-waveform-base-code") { db in
             try db.alter(table: "ppgWaveformSample") { t in
                 t.add(column: "baseCode", .integer)
             }
         }
-        // Source promotions change scoring without adding rows. Cover their cache witnesses so
+        // v58: identify the transport that delivered each R-R beat. WHOOP exposes the same heartbeat
+        // through historical/proprietary packets and standard 0x2A37 notifications; without provenance
+        // both copies were scored together when their coarse timestamps differed. Nullable and additive:
+        // legacy rows remain readable and can be labelled by an idempotent re-decode, while no raw sample
+        // or user correction is deleted.
+        migrator.registerMigration("v58-rr-transport") { db in
+            try db.alter(table: "rrInterval") { t in
+                t.add(column: "transport", .integer)
+            }
+        }
+        // v59 (#1881 follow-up): re-file strap samples a live link wrote under an ARCHIVED registry row.
+        //
+        // `SourceIdentity.resolve` used to match the connected peripheral against every registry row,
+        // archived ones included, and take the first by `addedAt`. A strap that is removed and re-added
+        // keeps its peripheral address, so the archived legacy row and the new active row carried the same
+        // `peripheralId`, the older archived row won, and every reconnect re-pointed the Collector and
+        // Backfiller at it until the next launch. The analyze scan never reads archived devices, so those
+        // nights scored as empty.
+        //
+        // Narrowest provable interval: only rows NEWER than the archived row's `lastSeenAt`, because
+        // `DeviceRegistryStore.touch` never advances an archived row — nothing after that instant was
+        // recorded under that identity on purpose. Only an ACTIVE WHOOP with the same address receives rows.
+        // `UPDATE OR IGNORE` moves and never deletes: a sample whose key already exists under the active id
+        // stays where it is. The moved UTC days are marked for both ids so the day-scan fingerprints
+        // re-derive exactly those days and nothing else.
+        migrator.registerMigration("v59-reattribute-archived-strap-samples") { db in
+            let twins = try Row.fetchAll(db, sql: """
+                SELECT a.id AS archivedId, b.id AS activeId, a.lastSeenAt AS boundary
+                FROM pairedDevice a
+                JOIN pairedDevice b
+                  ON UPPER(a.peripheralId) = UPPER(b.peripheralId) AND a.id <> b.id
+                WHERE a.status = 'archived' AND b.status = 'active'
+                  AND TRIM(COALESCE(a.peripheralId, '')) <> ''
+                  AND (a.id = 'my-whoop' OR UPPER(a.brand) = 'WHOOP')
+                  AND (b.id = 'my-whoop' OR UPPER(b.brand) = 'WHOOP')
+                """)
+            // Frozen here rather than shared with `deviceScopedTables`: a migration must keep doing what it
+            // did the day it shipped. These are the per-sample streams the Collector and Backfiller write, plus
+            // `dynamicAccelSample`, which only installs that once ran the CosinorAge prototype's
+            // `v28-dynamic-accel` carry. This migrator never creates that one, so a missing table is skipped.
+            let sampleTables = ["hrSample", "rrInterval", "gravitySample", "dynamicAccelSample",
+                                "stepSample", "skinTempSample", "spo2Sample", "respSample",
+                                "sleepStateSample", "ppgHrSample", "ppgWaveformSample", "v18AuxSample",
+                                "event", "battery"]
+            for twin in twins {
+                let archivedId: String = twin["archivedId"]
+                let activeId: String = twin["activeId"]
+                let boundary: Int = twin["boundary"]
+                var movedUtcDays = Set<Int>()
+                for table in sampleTables {
+                    guard try db.tableExists(table) else { continue }
+                    let days = try Int.fetchAll(db, sql: """
+                        SELECT DISTINCT ts / 86400 FROM \(table) WHERE deviceId = ? AND ts > ?
+                        """, arguments: [archivedId, boundary])
+                    guard !days.isEmpty else { continue }
+                    try db.execute(sql: """
+                        UPDATE OR IGNORE \(table) SET deviceId = ? WHERE deviceId = ? AND ts > ?
+                        """, arguments: [activeId, archivedId, boundary])
+                    if db.changesCount > 0 { movedUtcDays.formUnion(days) }
+                }
+                // Captured raw frames are not an analysis input, but they are the same strap's bytes.
+                try db.execute(sql: """
+                    UPDATE rawBatch SET deviceId = ? WHERE deviceId = ? AND startTs > ?
+                    """, arguments: [activeId, archivedId, boundary])
+                let dayStarts = movedUtcDays.map { $0 * 86_400 }
+                try WhoopStore.markAnalysisInputsChanged(db, deviceId: activeId, timestamps: dayStarts)
+                try WhoopStore.markAnalysisInputsChanged(db, deviceId: archivedId, timestamps: dayStarts)
+            }
+        }
+        // v60: provenance and durable fusion for one physical training session arriving through several
+        // sources (for example Hevy set detail plus the generic workout Hevy writes to Apple Health).
+        // Raw workout and strength rows remain untouched; these additive sidecars identify components,
+        // preserve user decisions and retain workout-associated HealthKit HR without polluting strap HR.
+        migrator.registerMigration("v60-training-session-fusion") { db in
+            try db.create(table: "workoutSourceMetadata") { t in
+                t.column("componentKey", .text).primaryKey()
+                t.column("source", .text).notNull()
+                t.column("startTs", .integer).notNull()
+                t.column("sport", .text).notNull()
+                t.column("externalId", .text)
+                t.column("sourceBundleId", .text)
+                t.column("rawActivityType", .integer)
+                t.column("activitiesJSON", .text)
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_workoutSourceMetadata_window",
+                          on: "workoutSourceMetadata", columns: ["startTs", "source"])
+
+            try db.create(table: "workoutHeartRateBucket") { t in
+                t.column("componentKey", .text).notNull()
+                    .references("workoutSourceMetadata", onDelete: .cascade)
+                t.column("bucketStart", .integer).notNull()
+                t.column("bpm", .double).notNull()
+                t.column("sourceBundleId", .text)
+                t.primaryKey(["componentKey", "bucketStart"])
+            }
+
+            try db.create(table: "trainingSessionLink") { t in
+                t.column("componentKey", .text).primaryKey()
+                t.column("sessionId", .text).notNull()
+                t.column("origin", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_trainingSessionLink_session",
+                          on: "trainingSessionLink", columns: ["sessionId"])
+
+            try db.create(table: "trainingSessionPairDecision") { t in
+                t.column("leftKey", .text).notNull()
+                t.column("rightKey", .text).notNull()
+                t.column("decision", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+                t.primaryKey(["leftKey", "rightKey"])
+            }
+
+            try db.create(table: "trainingSessionPreference") { t in
+                t.column("sessionId", .text).primaryKey()
+                t.column("activityKind", .text)
+                t.column("primaryComponentKey", .text)
+                t.column("updatedAtTs", .integer).notNull()
+            }
+        }
+        // v61: source-neutral native training storage. Detailed workouts are normalized down to sets so
+        // long histories remain queryable without repeating exercise metadata or storing one JSON document
+        // per session. The single draft is the only JSON blob: it is transient, rewritten atomically and
+        // deliberately excluded from analytics until completion.
+        migrator.registerMigration("v61-native-training") { db in
+            try db.create(table: "trainingExerciseDefinition") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("mode", .text).notNull()
+                t.column("primaryMuscleId", .text)
+                t.column("secondaryMuscleIdsJSON", .text).notNull()
+                t.column("equipmentIdsJSON", .text).notNull()
+                t.column("instructionsJSON", .text).notNull()
+                t.column("isUnilateral", .boolean).notNull()
+                t.column("source", .text).notNull()
+                t.column("sourceId", .text)
+                t.column("mediaId", .text)
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_trainingExerciseDefinition_source",
+                          on: "trainingExerciseDefinition", columns: ["source", "sourceId"])
+
+            try db.create(table: "trainingRoutineNative") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("notes", .text)
+                t.column("defaultProgressionJSON", .text).notNull()
+                t.column("excludeFromProgression", .boolean).notNull()
+                t.column("createdAtTs", .integer).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_trainingRoutineNative_updated",
+                          on: "trainingRoutineNative", columns: ["updatedAtTs"])
+
+            try db.create(table: "trainingRoutineExercise") { t in
+                t.column("id", .text).primaryKey()
+                t.column("routineId", .text).notNull()
+                    .references("trainingRoutineNative", onDelete: .cascade)
+                t.column("idx", .integer).notNull()
+                t.column("exerciseId", .text).notNull()
+                t.column("restSeconds", .integer).notNull()
+                t.column("supersetId", .text)
+                t.column("progressionJSON", .text)
+                t.column("barWeightKg", .double)
+                t.column("note", .text)
+            }
+            try db.create(index: "idx_trainingRoutineExercise_routine",
+                          on: "trainingRoutineExercise", columns: ["routineId", "idx"])
+
+            try db.create(table: "trainingRoutineSetPlan") { t in
+                t.column("id", .text).primaryKey()
+                t.column("routineExerciseId", .text).notNull()
+                    .references("trainingRoutineExercise", onDelete: .cascade)
+                t.column("idx", .integer).notNull()
+                t.column("phase", .text).notNull()
+                t.column("intensifier", .text).notNull()
+                t.column("targetWeightKg", .double)
+                t.column("repsMin", .integer)
+                t.column("repsMax", .integer)
+                t.column("targetDurationS", .integer)
+                t.column("targetDistanceM", .double)
+            }
+            try db.create(index: "idx_trainingRoutineSetPlan_exercise",
+                          on: "trainingRoutineSetPlan", columns: ["routineExerciseId", "idx"])
+
+            try db.create(table: "trainingWorkoutNative") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("startedAtTs", .integer).notNull()
+                t.column("endedAtTs", .integer).notNull()
+                t.column("plannedDay", .text).notNull()
+                t.column("routineIdsJSON", .text).notNull()
+                t.column("trackerJSON", .text)
+                t.column("sessionRPE", .double)
+                t.column("note", .text)
+                t.column("source", .text).notNull()
+            }
+            try db.create(index: "idx_trainingWorkoutNative_started",
+                          on: "trainingWorkoutNative", columns: ["startedAtTs"])
+            try db.create(index: "idx_trainingWorkoutNative_source_started",
+                          on: "trainingWorkoutNative", columns: ["source", "startedAtTs"])
+
+            try db.create(table: "trainingWorkoutExercise") { t in
+                t.column("id", .text).primaryKey()
+                t.column("workoutId", .text).notNull()
+                    .references("trainingWorkoutNative", onDelete: .cascade)
+                t.column("idx", .integer).notNull()
+                t.column("exerciseId", .text).notNull()
+                t.column("routineId", .text)
+                t.column("restSeconds", .integer).notNull()
+                t.column("supersetId", .text)
+                t.column("excludeFromProgression", .boolean).notNull()
+                t.column("note", .text)
+            }
+            try db.create(index: "idx_trainingWorkoutExercise_workout",
+                          on: "trainingWorkoutExercise", columns: ["workoutId", "idx"])
+            try db.create(index: "idx_trainingWorkoutExercise_exercise",
+                          on: "trainingWorkoutExercise", columns: ["exerciseId", "workoutId"])
+
+            try db.create(table: "trainingWorkoutSet") { t in
+                t.column("id", .text).primaryKey()
+                t.column("workoutExerciseId", .text).notNull()
+                    .references("trainingWorkoutExercise", onDelete: .cascade)
+                t.column("idx", .integer).notNull()
+                t.column("phase", .text).notNull()
+                t.column("intensifier", .text).notNull()
+                t.column("weightKg", .double)
+                t.column("reps", .integer)
+                t.column("leftReps", .integer)
+                t.column("rightReps", .integer)
+                t.column("durationS", .integer)
+                t.column("distanceM", .double)
+                t.column("effortScale", .text)
+                t.column("effortValue", .double)
+                t.column("isCompleted", .boolean).notNull()
+            }
+            try db.create(index: "idx_trainingWorkoutSet_exercise",
+                          on: "trainingWorkoutSet", columns: ["workoutExerciseId", "idx"])
+
+            try db.create(table: "trainingWorkoutDraft") { t in
+                t.column("id", .text).primaryKey()
+                t.column("updatedAtTs", .integer).notNull()
+                t.column("payload", .blob).notNull()
+            }
+            try db.create(index: "idx_trainingWorkoutDraft_updated",
+                          on: "trainingWorkoutDraft", columns: ["updatedAtTs"])
+
+            try db.create(table: "trainingSchedule") { t in
+                t.column("weekday", .integer).notNull()
+                t.column("idx", .integer).notNull()
+                t.column("routineId", .text).notNull()
+                    .references("trainingRoutineNative", onDelete: .cascade)
+                t.primaryKey(["weekday", "idx"])
+            }
+            try db.create(table: "trainingDayOverride") { t in
+                t.column("day", .text).notNull()
+                t.column("idx", .integer).notNull()
+                t.column("routineId", .text)
+                t.column("isRest", .boolean).notNull()
+                t.primaryKey(["day", "idx"])
+            }
+            try db.create(index: "idx_trainingDayOverride_day",
+                          on: "trainingDayOverride", columns: ["day"])
+        }
+        // v62: whole-session RPE with separate workout and answer timestamps. Existing ratings lived in
+        // the Lab Book sidecar with `takenAt` occupied by the workout start, so their true answer time is
+        // unknown and remains NULL rather than being guessed during migration.
+        migrator.registerMigration("v62-training-session-rating") { db in
+            try db.create(table: "trainingSessionRating") { t in
+                t.column("id", .text).primaryKey()
+                t.column("sessionId", .text)
+                t.column("workoutStartTs", .integer).notNull()
+                t.column("ratedAtTs", .integer)
+                t.column("rpe", .double).notNull()
+                t.column("sport", .text)
+                t.column("source", .text).notNull()
+            }
+            try db.create(index: "idx_trainingSessionRating_start",
+                          on: "trainingSessionRating", columns: ["workoutStartTs"])
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO trainingSessionRating
+                  (id, sessionId, workoutStartTs, ratedAtTs, rpe, sport, source)
+                SELECT id, valueText, takenAt, NULL, value, note, source
+                FROM labMarker
+                WHERE deviceId = 'training-load' AND category = 'trainingLoad'
+                  AND markerKey = 'session_rpe' AND value BETWEEN 1 AND 10
+                """)
+        }
+        // v63: detailed exercise anatomy overrides and provider identities. The reviewed catalogue
+        // remains code-owned; this compact table stores only a user's correction or a provider mapping,
+        // so years of sets do not repeat muscle metadata on every workout row.
+        migrator.registerMigration("v63-training-exercise-anatomy-alias") { db in
+            try db.create(table: "trainingExerciseAnatomyAlias") { t in
+                t.column("key", .text).primaryKey()
+                t.column("source", .text).notNull()
+                t.column("sourceExerciseId", .text)
+                t.column("normalizedTitle", .text).notNull()
+                t.column("equipmentKey", .text)
+                t.column("canonicalExerciseId", .text).notNull()
+                t.column("primaryMuscleIdsJSON", .text).notNull()
+                t.column("secondaryMuscleIdsJSON", .text).notNull()
+                t.column("stabilizerMuscleIdsJSON", .text).notNull()
+                t.column("origin", .text).notNull()
+                t.column("confidence", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_trainingExerciseAnatomyAlias_provider",
+                          on: "trainingExerciseAnatomyAlias", columns: ["source", "sourceExerciseId"])
+            try db.create(index: "idx_trainingExerciseAnatomyAlias_title",
+                          on: "trainingExerciseAnatomyAlias", columns: ["normalizedTitle"])
+        }
+        // v64: additive workout-domain semantics for warm-ups, intensifier segments, timed sets,
+        // equipment snapshots, and session-RPE provenance. Historical analysis is unchanged; the
+        // added facts let later consumers distinguish rows without rewriting old workout values.
+        migrator.registerMigration("v64-complete-strength-workout-domain") { db in
+            try db.alter(table: "trainingRoutineExercise") { t in
+                t.add(column: "warmupRestSeconds", .integer)
+                t.add(column: "loadSemanticsJSON", .text)
+            }
+            try db.alter(table: "trainingRoutineSetPlan") { t in
+                t.add(column: "intensifierConfigJSON", .text)
+            }
+            try db.alter(table: "trainingWorkoutNative") { t in
+                t.add(column: "sessionRPEOrigin", .text)
+            }
+            try db.alter(table: "trainingWorkoutExercise") { t in
+                t.add(column: "warmupRestSeconds", .integer)
+                t.add(column: "equipmentSnapshotJSON", .text)
+            }
+            try db.alter(table: "trainingWorkoutSet") { t in
+                t.add(column: "targetDurationS", .integer)
+                t.add(column: "clusterId", .text)
+                t.add(column: "parentSetId", .text)
+                t.add(column: "segmentIndex", .integer)
+            }
+            try db.execute(sql: """
+                UPDATE trainingWorkoutNative
+                SET sessionRPEOrigin = 'legacy_unknown'
+                WHERE sessionRPE IS NOT NULL AND sessionRPEOrigin IS NULL
+                """)
+        }
+        // v65: links a native set log to its single physiological recording. Heart-rate samples remain
+        // in the existing source-aware workout storage; this table only keeps provenance and coverage.
+        migrator.registerMigration("v65-strength-physiology-lifecycle") { db in
+            try db.alter(table: "trainingWorkoutNative") { t in
+                t.add(column: "trainingSessionId", .text)
+                t.add(column: "physiologyProvider", .text)
+                t.add(column: "physiologyComponentKey", .text)
+                t.add(column: "hrCoverage", .double)
+                t.add(column: "lifecycleVersion", .integer)
+            }
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX idx_trainingWorkoutNative_session
+                ON trainingWorkoutNative(trainingSessionId)
+                WHERE trainingSessionId IS NOT NULL
+                """)
+        }
+        // v66: completed sessions retain their recorded pause intervals. This is additive lifecycle
+        // metadata used only to show active duration beside elapsed duration in a session summary.
+        migrator.registerMigration("v66-strength-workout-summary-pauses") { db in
+            try db.alter(table: "trainingWorkoutNative") { t in
+                t.add(column: "pauseIntervalsJSON", .text)
+            }
+        }
+        // v67: canonical exercise identity. Additive columns only; an exercise without them behaves
+        // exactly as before, and no workout, routine or analysis value changes.
+        migrator.registerMigration("v67-training-exercise-canonical-identity") { db in
+            try db.alter(table: "trainingExerciseDefinition") { t in
+                t.add(column: "canonicalId", .text)
+                t.add(column: "aliasesJSON", .text)
+                t.add(column: "contentVersion", .integer)
+                t.add(column: "attribution", .text)
+                t.add(column: "loadSemantics", .text)
+            }
+            try db.create(index: "idx_trainingExerciseDefinition_canonical",
+                          on: "trainingExerciseDefinition", columns: ["canonicalId"])
+        }
+        // v68 (upstream v45). Source promotions change scoring without adding rows. Cover their cache witnesses so
         // legacy/non-WHOOP installs do not scan the entire R-R table on every analysis tick.
-        migrator.registerMigration("v45-rr-source-index") { db in
+        migrator.registerMigration("v68-rr-source-index") { db in
             try db.create(index: "rrInterval_source_suspect", on: "rrInterval", columns: ["srcChannel", "tsSuspect"])
         }
-        // v46-lift-log: the in-app strength log — saved programs and the sessions run from them.
+        // v69-lift-log (upstream v46): the in-app strength log — saved programs and the sessions run from them.
         //
         // NOOP can already IMPORT a lifting history (Hevy CSV / Liftosaur JSON via LiftingImporter), but
         // that path collapses each workout to a session summary — volume load, set count, top set —
@@ -1108,7 +1880,7 @@ extension WhoopStore {
         //
         // Pinned in schema_oracle.json as `ios_only` with a stated reason: the Room twin is a follow-up,
         // not part of this change.
-        migrator.registerMigration("v46-lift-log") { db in
+        migrator.registerMigration("v69-lift-log") { db in
             // The user's own exercise vocabulary. NOOP ships NO exercise catalogue: an exercise is
             // whatever the user typed, and it is remembered here the first time they use it so it can
             // be offered back later with the muscle group they gave it. That consistency is what makes
@@ -1229,19 +2001,151 @@ extension WhoopStore {
             try db.create(index: "idx_liftSet_session_ord", on: "liftSet",
                           columns: ["sessionId", "ord"], options: [.ifNotExists])
         }
-        // v47 (#2371): mark the WHOOP 5 500 ms fill beats already stored, with the rule `insert` applies to
-        // every new batch (`WhoopStore.whoop5RrFillFlagSQL`). Data only, no schema change, and a MARK in
-        // the v35 form, never a delete: the rows stay on disk. Twin of Room
-        // MIGRATION_40_41.
-        migrator.registerMigration("v47-rr-whoop5-fill") { db in
+        // v70: the cardio load of each canonical training session, computed once from its heart rate and
+        // kept. Pricing reads raw HR per session, so a multi-year history cost thousands of range reads on
+        // every open (a per-pass budget of 300 hid the rest), and a load that exists only as a computation
+        // over raw samples disappears the day those samples are pruned. Each row records the method that
+        // produced it, the HR maximum it used and the inputs it was computed from, so it can be recomputed
+        // deliberately rather than drifting when a profile setting changes. `trimp` is NULL for a session
+        // whose heart rate could not price it — a known answer, not a missing row. Purely additive.
+        migrator.registerMigration("v70-training-session-load") { db in
+            try db.create(table: "trainingSessionLoad") { t in
+                t.column("sessionId", .text).notNull()
+                t.column("method", .text).notNull()
+                t.column("methodVersion", .integer).notNull()
+                t.column("startTs", .integer).notNull()
+                t.column("endTs", .integer).notNull()
+                t.column("trimp", .double)
+                t.column("effort", .double)
+                t.column("hrSource", .text).notNull()
+                t.column("coveredMinutes", .integer).notNull()
+                t.column("possibleMinutes", .integer).notNull()
+                t.column("hrmaxUsed", .double).notNull()
+                t.column("restingHrUsed", .double)
+                t.column("inputFingerprint", .text).notNull()
+                t.column("computedAtTs", .integer).notNull()
+                t.primaryKey(["sessionId", "method", "methodVersion"])
+            }
+            try db.create(index: "idx_trainingSessionLoad_start", on: "trainingSessionLoad",
+                          columns: ["startTs"])
+        }
+        // v71-whoop-energy-fitness: model v8 scales confirmed workouts to a ceiling resolved per day
+        // (an entered VO₂max, a fresh Apple Watch reading, else Jurca 2005 from resting HR and the
+        // activity category). The day keeps what fed that category and which ceiling it used, so the
+        // next day's category reads stored evidence and a session tile prices on the same ceiling.
+        // Additive with neutral defaults; every row is replaced by the next 120-day recompute.
+        migrator.registerMigration("v71-whoop-energy-fitness") { db in
+            try db.alter(table: "whoopDailyEnergy") { t in
+                t.add(column: "aerobicSeconds", .integer).notNull().defaults(to: 0)
+                t.add(column: "hadLightActivity", .integer).notNull().defaults(to: 0)
+                t.add(column: "peakMET", .double)
+                t.add(column: "peakMETSource", .text)
+                t.add(column: "peakMETSourceDay", .text)
+                t.add(column: "measuredVO2max", .double)
+                t.add(column: "measuredWeightKg", .double)
+                t.add(column: "activityLevel", .integer)
+            }
+        }
+        // v72-workout-energy-source: whether a workout's stored energy was computed by NOOP or entered
+        // by the wearer. Manual rows hold both in one column with nothing to tell them apart, which is
+        // what made the one-time Keytel correction guess by reproduction; from here on it is recorded.
+        // Keyed like `workout` itself; a row without an entry is unknown and is never recomputed.
+        migrator.registerMigration("v72-workout-energy-source") { db in
+            try db.create(table: "workoutEnergySource") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("startTs", .integer).notNull()
+                t.column("sport", .text).notNull()
+                t.column("kind", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+                t.primaryKey(["deviceId", "startTs", "sport"])
+            }
+        }
+        // v73-workout-heart-rate-fill: the heart rate NOOP adds to a workout its source brought without one
+        // (Apple Health: no average, peak or Effort). Kept beside the row rather than in its columns,
+        // which belong to the source and are rewritten on every sync; laid over the row when it is read,
+        // after twins are resolved, so a filled value never decides which twin represents a session.
+        // `steps` joins the per-workout source metadata: a raw Health figure for the workout's window.
+        migrator.registerMigration("v73-workout-heart-rate-fill") { db in
+            try db.create(table: "workoutHeartRateFill") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("startTs", .integer).notNull()
+                t.column("sport", .text).notNull()
+                t.column("avgHr", .integer).notNull()
+                t.column("maxHr", .integer).notNull()
+                t.column("strain", .double)
+                t.column("hrSource", .text).notNull()
+                t.column("restingHrUsed", .double)
+                t.column("coveredMinutes", .integer).notNull()
+                t.column("possibleMinutes", .integer).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+                t.primaryKey(["deviceId", "startTs", "sport"])
+            }
+            try db.alter(table: "workoutSourceMetadata") { t in
+                t.add(column: "steps", .integer)
+            }
+        }
+        // v74-rr-whoop5-fill (upstream v47, #2371): mark the WHOOP 5 500 ms fill beats already stored, with
+        // the rule `insert` applies to every new batch (`WhoopStore.whoop5RrFillFlagSQL`). Data only, no
+        // schema change, and a MARK in the v35 form, never a delete: the rows stay on disk.
+        migrator.registerMigration("v74-rr-whoop5-fill") { db in
             try db.execute(sql: WhoopStore.whoop5RrFillMigrationSQL)
         }
-
-        // v48 (#2847): the flash-banked MG ECG record gets somewhere to live. `TOGGLE_LABRADOR_RAW_SAVE`
-        // banks an ECG generation to the strap's flash as type-47 / revision-16 records, which arrive in
+        // Prospective capture evidence. No score or historical analysis is rewritten.
+        migrator.registerMigration("v75-workout-recording") { db in
+            try db.execute(sql: """
+                CREATE TABLE workoutRecording (
+                    deviceId TEXT NOT NULL,
+                    startTs INTEGER NOT NULL,
+                    sport TEXT NOT NULL,
+                    payloadJSON TEXT NOT NULL,
+                    PRIMARY KEY (deviceId, startTs, sport),
+                    FOREIGN KEY (deviceId, startTs, sport)
+                        REFERENCES workout(deviceId, startTs, sport) ON DELETE CASCADE
+                )
+                """)
+        }
+        migrator.registerMigration("v76-health-sync-state") { db in
+            try WhoopStore.createHealthSyncTables(db)
+        }
+        // Saved WHOOP MG ECG readings (the OpenStrap port): the strap's own result plus the accepted
+        // filtered-ECG window. Nothing existing is rewritten, so no score goes stale.
+        migrator.registerMigration("v77-ecg-reading") { db in
+            try WhoopStore.createEcgReadingTables(db)
+        }
+        // v78-workout-elevation: the height a workout climbed and descended, counted by NOOP's barometer
+        // (OpenTracks' method) or brought by its source (Apple Health, an activity file). Kept beside the row
+        // like v73's heart rate fill, because the row's columns belong to its source and are rewritten on
+        // every sync. Additive; nothing existing is rewritten, so no score goes stale.
+        migrator.registerMigration("v78-workout-elevation") { db in
+            try db.create(table: "workoutElevation") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("startTs", .integer).notNull()
+                t.column("sport", .text).notNull()
+                t.column("ascentM", .double).notNull()
+                t.column("descentM", .double)
+                t.column("source", .text).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+                t.primaryKey(["deviceId", "startTs", "sport"])
+            }
+        }
+        // The shared Android goal stores keep one property-list image. A single row makes a reviewed
+        // multi-store change atomic, including preserved fields from newer builds.
+        migrator.registerMigration("v79-goal-preference-state") { db in
+            try db.create(table: "goalPreferenceState") { t in
+                t.column("id", .integer).primaryKey().check { $0 == 1 }
+                t.column("payload", .blob).notNull()
+            }
+        }
+        migrator.registerMigration("v80-host-input-ownership") { db in
+            try db.create(table: "hostInputOwnership") { t in
+                t.column("key", .text).notNull().primaryKey()
+            }
+        }
+        // v81 (upstream v48, #2847): the flash-banked MG ECG record gets somewhere to live.
+        // `TOGGLE_LABRADOR_RAW_SAVE` banks an ECG generation to the strap's flash as type-47 / revision-16 records, which arrive in
         // the ordinary history offload; #2839 landed the decoder for them and this is the table that decode
-        // was missing. Twin of the Android `ecgWaveformSample` (MIGRATION_41_42); same column order and the
-        // same primary key, so a `.noopbak` round-trips byte-for-byte.
+        // was missing. Upstream twin: the Android `ecgWaveformSample` (MIGRATION_41_42), same column order
+        // and the same primary key. The fork numbers it after its own v80.
         //
         // `record` is the record's INNER bytes verbatim, all `Whoop5Ecg.r16InnerLength` of them, and the
         // reasoning for storing the wire form rather than a decoded field set is on `EcgWaveformSample`:
@@ -1277,7 +2181,7 @@ extension WhoopStore {
         // wording. The rows are the point, so that a later analysis, or a waveform viewer, can run over
         // the ORIGINAL samples instead of over whatever summary we would otherwise have had to invent at
         // ingest time. Do not "clean up" this table or its reader as dead code.
-        migrator.registerMigration("v48-ecg-waveform") { db in
+        migrator.registerMigration("v81-ecg-waveform") { db in
             try db.create(table: "ecgWaveformSample") { t in
                 t.column("deviceId", .text).notNull()
                 t.column("ts", .integer).notNull()
@@ -1286,6 +2190,829 @@ extension WhoopStore {
                 t.primaryKey(["deviceId", "ts", "sequence"])
             }
         }
+        // The wearer's answers to activity-detection suggestions (fork decision 2026-10-31). Wearer input,
+        // not a derivation: it cannot be recomputed, so it travels in the `.noopbak` copy of the database.
+        // One answer per suggestion; Undo deletes the row. Additive, so no score goes stale.
+        migrator.registerMigration("v82-activity-suggestion-answer") { db in
+            try WhoopStore.createActivitySuggestionAnswerTable(db)
+        }
+        // The daily pass's activity-detection suggestions, a rolling window the pass rewrites (decision
+        // 2026-10-31). Read by screens and notifications, never scored. Additive, so no score goes stale.
+        migrator.registerMigration("v83-activity-candidate") { db in
+            try WhoopStore.createActivityCandidateTable(db)
+        }
+        // Fork (DX23876), Android without Room: the three tables only Android's Room store had, in Room's own
+        // shape, so the Android app keeps them in the core's store (CORE-ONLY-PLAN). Apple keeps the two
+        // tombstone lists in UserDefaults and has no Kotlin coach history; the tables stay empty there.
+        // Additive, so no score goes stale.
+        migrator.registerMigration("v84-android-only-tables") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS dismissedWorkout (deviceId TEXT NOT NULL, startTs INTEGER NOT NULL,
+                    endTs INTEGER NOT NULL, PRIMARY KEY (deviceId, startTs));
+                CREATE TABLE IF NOT EXISTS dismissedSleep (deviceId TEXT NOT NULL, startTs INTEGER NOT NULL,
+                    endTs INTEGER NOT NULL, managementVisible INTEGER NOT NULL, PRIMARY KEY (deviceId, startTs));
+                CREATE TABLE IF NOT EXISTS coachMessage (id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+                    provider TEXT NOT NULL, createdAt INTEGER NOT NULL, orderIndex INTEGER NOT NULL, PRIMARY KEY (id));
+                """)
+        }
+        // Fork (DX23876), #42: a store holding two active devices (an Android backup converted on top of the seeded
+        // `my-whoop`) keeps one. A registry repair, no derived value changes, so the recipe stays.
+        migrator.registerMigration("v85-single-active-device") { db in
+            try DeviceRegistryStore.keepOneActive(db)
+        }
+        // Fork (DX23876), decision 2026-11-08: the food log, the wearer's own foods, recipes and favourites.
+        // Wearer input, so it travels in the `.noopbak` copy. Additive; the day totals it banks are a new
+        // source the energy plan reads at read time, so no stored score goes stale.
+        migrator.registerMigration("v86-food-log") { db in
+            try WhoopStore.createFoodLogTables(db)
+        }
+        // A meal photographed for the coach keeps its photo (decision 2026-11-08): the file lives in the app's
+        // own folder, outside the database and outside backups; the entry only names it.
+        migrator.registerMigration("v87-food-photo") { db in
+            try db.alter(table: "foodLogEntry") { t in t.add(column: "photoId", .text) }
+        }
+        // Days the wearer marked as completely logged (owner, 2026-11-10): only those count when Forge works out the
+        // real burn from food and weight, since a day with forgotten snacks would make the burn look too low.
+        // Wearer input, additive, and nothing derived is stored.
+        migrator.registerMigration("v88-food-day-complete") { db in
+            try WhoopStore.createFoodDayCompleteTable(db)
+        }
+        // Android's GPS route on its workout row (2026-11-11). Since Android dropped Room (5b5c4aa56) this store is its only
+        // store, and every workout write named a `routePolyline` column only Room had, so saving any workout on
+        // Android failed ("table workout has no column named routePolyline"), a Health Connect import included.
+        // Apple keeps its routes in `RouteStore` files and leaves the column null. Additive and nullable; no stored
+        // score reads it. Analysis migration required: no.
+        migrator.registerMigration("v89-workout-route") { db in
+            try db.alter(table: "workout") { t in t.add(column: "routePolyline", .text) }
+        }
+        // v90: training plans become objects a wearer can keep several of. Until now every routine and
+        // every scheduled day belonged to one implicit plan, so there was nothing to activate, nothing to
+        // leave resting, and no way to hold a second plan for a second goal.
+        //
+        // Every routine that exists now, and the week as it stands, move into ONE plan, active and of the
+        // strength kind, so nothing changes for anyone who had routines before this ran. A fresh install
+        // gets that same plan, empty: the app always has somewhere to put a first routine, and the one
+        // resolver for "what do I train today" always has an active plan to answer from.
+        //
+        // `trainingSchedule` is rebuilt rather than altered because its primary key gains the plan: a
+        // weekday can now hold the same slot in two plans. It is a leaf table (its only reference points
+        // out, to the routine) so the copy is safe. Day exceptions stay as they are, since an exception
+        // belongs to a date and names its routines directly.
+        //
+        // Analysis migration required: no. Prescriptions are not derived values, no stored score reads
+        // any of this, and `trainingBlockRun` holds only when a block ran, never a figure computed from it.
+        migrator.registerMigration("v90-training-program") { db in
+            try db.create(table: "trainingProgram") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text).notNull()
+                t.column("kind", .text).notNull()
+                t.column("notes", .text)
+                t.column("targetsJSON", .text).notNull()
+                t.column("blockJSON", .text)
+                t.column("isActive", .boolean).notNull()
+                t.column("originJSON", .text).notNull()
+                t.column("createdAtTs", .integer).notNull()
+                t.column("updatedAtTs", .integer).notNull()
+            }
+            try db.create(index: "idx_trainingProgram_active",
+                          on: "trainingProgram", columns: ["kind", "isActive"])
+
+            try db.create(table: "trainingBlockRun") { t in
+                t.column("id", .text).primaryKey()
+                t.column("programId", .text).notNull()
+                    .references("trainingProgram", onDelete: .cascade)
+                t.column("startedOn", .text).notNull()
+                t.column("endedOn", .text)
+                t.column("weeks", .integer).notNull()
+                t.column("deloadInFinalWeek", .boolean).notNull()
+                t.column("deloadEveryWeeks", .integer)
+                t.column("deloadFactor", .double).notNull()
+                t.column("progression", .text).notNull()
+                t.column("outcome", .text).notNull()
+            }
+            try db.create(index: "idx_trainingBlockRun_program",
+                          on: "trainingBlockRun", columns: ["programId", "startedOn"])
+
+            try db.alter(table: "trainingRoutineNative") { t in t.add(column: "programId", .text) }
+
+            let programId = UUID().uuidString
+            let now = Int(Date().timeIntervalSince1970)
+            // No name. A migration runs in no language, and a title written here cannot be translated
+            // afterwards the way a catalogue key can, so every wearer would carry an English "My plan"
+            // for good. An unnamed plan is shown under the app's own default name, in the reader's
+            // language, until they call it something.
+            try db.execute(sql: """
+                INSERT INTO trainingProgram
+                  (id, title, kind, notes, targetsJSON, blockJSON, isActive, originJSON,
+                   createdAtTs, updatedAtTs)
+                VALUES (?, '', 'strength', NULL, '{}', NULL, 1, '{"kind":"own"}', ?, ?)
+                """, arguments: [programId, now, now])
+            try db.execute(sql: "UPDATE trainingRoutineNative SET programId = ?", arguments: [programId])
+
+            try db.create(table: "trainingSchedule_new") { t in
+                t.column("programId", .text).notNull()
+                t.column("weekday", .integer).notNull()
+                t.column("idx", .integer).notNull()
+                t.column("routineId", .text).notNull()
+                    .references("trainingRoutineNative", onDelete: .cascade)
+                t.primaryKey(["programId", "weekday", "idx"])
+            }
+            try db.execute(sql: """
+                INSERT INTO trainingSchedule_new (programId, weekday, idx, routineId)
+                SELECT ?, weekday, idx, routineId FROM trainingSchedule
+                """, arguments: [programId])
+            try db.execute(sql: "DROP TABLE trainingSchedule")
+            try db.execute(sql: "ALTER TABLE trainingSchedule_new RENAME TO trainingSchedule")
+        }
+        // Whole meals kept as favourites (owner, 2026-11-21), logged again as separate entries in one tap. Wearer
+        // input, two new tables, nothing existing touched. Analysis migration required: no.
+        migrator.registerMigration("v91-food-saved-meal") { db in
+            try WhoopStore.createFoodSavedMealTables(db)
+        }
+        // A food's package and whether it is a drink (owner, 2026-11-25), so the amount sheet can offer "1 can",
+        // "the whole pack" and millilitres for a food the wearer kept. Wearer data, additive: every food saved
+        // before reads as grams with no package, as it did.
+        migrator.registerMigration("v92-food-package") { db in
+            try db.alter(table: "foodCustom") { t in
+                t.add(column: "liquid", .integer).notNull().defaults(to: 0)
+                t.add(column: "packageAmount", .double)
+                t.add(column: "packageCount", .integer)
+            }
+        }
+        // The everyday allowance of the energy model (owner, 2026-11-27, `whoop-bucket-v10`): awake still time
+        // costs more than lying, so each bucket keeps that share apart from basal and active energy, a day keeps
+        // the awake still seconds it applies to (priced at the basal rate the day is shown with) and the usual
+        // sleep window it was resolved against. Derived and additive: every row
+        // before reads zero and no window until the model's 120-day recompute rewrites it. Analysis migration
+        // required: no (an energy model version, recomputed by its own history pass).
+        migrator.registerMigration("v93-energy-everyday") { db in
+            try db.alter(table: "whoopEnergyBucket") { t in
+                t.add(column: "everydayKcal", .double).notNull().defaults(to: 0)
+            }
+            try db.alter(table: "whoopDailyEnergy") { t in
+                t.add(column: "everydaySeconds", .integer).notNull().defaults(to: 0)
+                t.add(column: "sleepWindowStartMinute", .integer)
+                t.add(column: "sleepWindowEndMinute", .integer)
+            }
+        }
+        // A water mark on a weigh-in (owner, 2026-11-27, Q23): creatine, a period, salty food or a party, a new
+        // medicine. The wearer's own input, additive: every weigh-in before carries none. Analysis migration
+        // required: no.
+        migrator.registerMigration("v94-weight-water-mark") { db in
+            try db.alter(table: "bodyWeightEntry") { t in
+                t.add(column: "waterMark", .text)
+            }
+        }
+        // What a food is made of, as the coach or the wearer worked it out (owner, 2026-11-22; written as v92 on its
+        // branch, which never shipped, and numbered after the steps main took meanwhile): the groups its
+        // weight falls into, how much of it is whole grain, and how much of its sugar is free sugar. The
+        // nutrition score counts food by these, since Open Food Facts leaves four of ten of this wearer's own
+        // products without any category at all. Additive and nullable, held as JSON the store does not read;
+        // `FoodClassification` in StrandCore owns its shape. The score is worked out at view time and nothing
+        // derived from it is stored, so nothing goes stale. Analysis migration required: no.
+        migrator.registerMigration("v95-food-classification") { db in
+            try db.alter(table: "foodCustom") { t in t.add(column: "classification", .text) }
+        }
+        // One plan (Training Load plan §9.7, Q76): the dated entries of every planner in one table, so the week strip,
+        // Today, the diet plan and the coach read one plan instead of two that do not know each other. The coach's
+        // day proposals move here from `coach-plans.json` (imported by id, idempotently, on upgrade and after a
+        // restore that brings the file back); the run and the walk plan write here too. A routine of the active
+        // NOOP plan is not stored: `PlannedWeek` places it from the plan's weekdays and overrides. Wearer input,
+        // one new table, nothing existing touched. Analysis migration required: no.
+        migrator.registerMigration("v96-planned-day") { db in
+            try db.execute(sql: """
+                CREATE TABLE plannedDay (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  day TEXT NOT NULL,
+                  source TEXT NOT NULL,
+                  intent TEXT NOT NULL,
+                  family TEXT,
+                  title TEXT NOT NULL DEFAULT '',
+                  routineId TEXT,
+                  durationMin INTEGER,
+                  zone INTEGER,
+                  status TEXT NOT NULL,
+                  movedFrom TEXT,
+                  completionEvidence TEXT,
+                  skipReason TEXT,
+                  detail TEXT,
+                  createdAt INTEGER NOT NULL,
+                  updatedAt INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: "CREATE INDEX plannedDay_day ON plannedDay(day)")
+        }
+        // Imported workouts the wearer removed (DX23876/noop#73): source and exact start, nothing else. The trigger
+        // turns away every later import of one, whichever importer and platform writes it, so no import path can
+        // forget to ask. Wearer input, one new table, nothing existing touched. Analysis migration required: no.
+        migrator.registerMigration("v97-removed-import") { db in
+            try db.execute(sql: """
+                CREATE TABLE removedImport (
+                  deviceId TEXT NOT NULL,
+                  startTs INTEGER NOT NULL,
+                  PRIMARY KEY (deviceId, startTs)
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER removedImport_staysRemoved BEFORE INSERT ON workout
+                WHEN EXISTS (SELECT 1 FROM removedImport r WHERE r.deviceId = NEW.deviceId AND r.startTs = NEW.startTs)
+                BEGIN SELECT RAISE(IGNORE); END
+                """)
+        }
+        // The journal as entries (journal plan 2026-12-07): a behaviour id from StrandCore's catalogue instead of
+        // the question text, with amount, time, duration or a feeling scale, several per day, from the wearer, an
+        // import or a measured source. `journalBehaviour` holds the wearer's settings per behaviour (asked or not,
+        // section, own behaviours), `journalWording` which behaviour a question wording stands for (replacing the
+        // aliases kept in preferences), `journalStack` one-tap groups ("Morning": creatine, magnesium). The old
+        // `journal` table stays as it is and is folded at read time. Wearer input, four new tables, nothing
+        // existing touched. `behaviourEffect` is DERIVED: the daily analysis pass writes what each behaviour does to each
+        // outcome (`JournalEffectEngine`), screens and the coach only read it. Analysis migration required: yes, carried by
+        // AI-40, whose rebuild fills it (`AnalysisRecipe.RebuildStep.journalEffects`).
+        migrator.registerMigration("v98-journal-events") { db in
+            try db.execute(sql: """
+                CREATE TABLE journalEvent (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  behaviourId TEXT NOT NULL,
+                  day TEXT NOT NULL,
+                  ts INTEGER,
+                  endTs INTEGER,
+                  amount REAL,
+                  unit TEXT,
+                  scale INTEGER,
+                  answer INTEGER NOT NULL,
+                  source TEXT NOT NULL,
+                  externalId TEXT,
+                  prefillOrigin TEXT,
+                  note TEXT,
+                  createdTs INTEGER NOT NULL,
+                  updatedTs INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: "CREATE UNIQUE INDEX journalEvent_external ON journalEvent(source, externalId)")
+            try db.execute(sql: "CREATE INDEX journalEvent_behaviourDay ON journalEvent(behaviourId, day)")
+            try db.execute(sql: "CREATE INDEX journalEvent_day ON journalEvent(day)")
+            try db.execute(sql: """
+                CREATE TABLE journalBehaviour (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  custom INTEGER NOT NULL DEFAULT 0,
+                  nameOverride TEXT,
+                  category TEXT,
+                  capturesJSON TEXT,
+                  unit TEXT,
+                  presetsJSON TEXT,
+                  askWhen TEXT,
+                  active INTEGER NOT NULL DEFAULT 1,
+                  section TEXT,
+                  sortIndex INTEGER,
+                  archived INTEGER NOT NULL DEFAULT 0,
+                  coachPrivate INTEGER,
+                  autoMissingIsNo INTEGER NOT NULL DEFAULT 0,
+                  updatedTs INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE journalWording (
+                  wordingNorm TEXT NOT NULL PRIMARY KEY,
+                  wording TEXT NOT NULL,
+                  behaviourId TEXT,
+                  qualifier TEXT,
+                  origin TEXT NOT NULL,
+                  decidedTs INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE journalStack (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  name TEXT NOT NULL,
+                  itemsJSON TEXT NOT NULL,
+                  sortIndex INTEGER NOT NULL DEFAULT 0,
+                  updatedTs INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE behaviourEffect (
+                  behaviourId TEXT NOT NULL,
+                  outcome TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  window TEXT NOT NULL,
+                  lag INTEGER NOT NULL,
+                  nWith INTEGER NOT NULL,
+                  nWithout INTEGER NOT NULL,
+                  meanWith REAL,
+                  meanWithout REAL,
+                  delta REAL,
+                  adjustedDelta REAL,
+                  cohensD REAL,
+                  p REAL,
+                  q REAL,
+                  stage TEXT NOT NULL,
+                  shown INTEGER NOT NULL DEFAULT 0,
+                  weekdayShare REAL,
+                  carriedShare REAL,
+                  daysToNextStage INTEGER,
+                  needsSide TEXT,
+                  unchanged30 INTEGER NOT NULL DEFAULT 0,
+                  computedDay TEXT NOT NULL,
+                  PRIMARY KEY (behaviourId, outcome, kind, window)
+                )
+                """)
+        }
+        // A recorded workout's evidence follows its workout when the workout's key changes. v75 gave the foreign
+        // key ON DELETE CASCADE but no ON UPDATE action, so moving a recorded workout onto another strap id (the
+        // registry merge, the serial adoption, the one-WHOOP fold) failed the foreign-key check, which
+        // `UPDATE OR IGNORE` does not catch, and every later attempt threw again. The fold moves one table per
+        // transaction, so only a cascade on the key itself can keep parent and child together everywhere.
+        // `workoutRecording` is a leaf table (nothing references it), so it is rebuilt and copied as v90 did with
+        // `trainingSchedule`. Every row survives. Analysis migration required: no.
+        migrator.registerMigration("v99-workout-recording-follows-key") { db in
+            try db.execute(sql: """
+                CREATE TABLE workoutRecording_new (
+                    deviceId TEXT NOT NULL,
+                    startTs INTEGER NOT NULL,
+                    sport TEXT NOT NULL,
+                    payloadJSON TEXT NOT NULL,
+                    PRIMARY KEY (deviceId, startTs, sport),
+                    FOREIGN KEY (deviceId, startTs, sport)
+                        REFERENCES workout(deviceId, startTs, sport) ON DELETE CASCADE ON UPDATE CASCADE
+                )
+                """)
+            try db.execute(sql: """
+                INSERT INTO workoutRecording_new (deviceId, startTs, sport, payloadJSON)
+                SELECT deviceId, startTs, sport, payloadJSON FROM workoutRecording
+                """)
+            try db.execute(sql: "DROP TABLE workoutRecording")
+            try db.execute(sql: "ALTER TABLE workoutRecording_new RENAME TO workoutRecording")
+        }
+        // The per-second streams no reader addresses by rowid become WITHOUT ROWID tables, so their
+        // (deviceId, ts) key is stored once instead of twice (the table and its autoindex). One migration
+        // per table, smallest first: each commits on its own, so an app killed half-way keeps the tables
+        // already done, and the pages one frees are reused by the next instead of growing the file. Same
+        // columns, same key, same rows, same dedupe; `rawStreamCounter` takes over the rowid frontier the
+        // fingerprint read. A table the volume has no room to copy keeps its old layout (counter installed)
+        // and is converted on a later open (`CompactSampleLayout.compactRemaining`), so a full phone never
+        // fails the store open over it. See `CompactSampleLayout`. Storage layout only.
+        // Analysis migration required: no.
+        migrator.registerMigration("v100-compact-ppgHrSample") { db in
+            try CompactSampleLayout.migrate(db, table: "ppgHrSample", freeBytes: CompactSampleLayout.freeBytes(db))
+        }
+        migrator.registerMigration("v101-compact-v18AuxSample") { db in
+            try CompactSampleLayout.migrate(db, table: "v18AuxSample", freeBytes: CompactSampleLayout.freeBytes(db))
+        }
+        migrator.registerMigration("v102-compact-sleepStateSample") { db in
+            try CompactSampleLayout.migrate(db, table: "sleepStateSample", freeBytes: CompactSampleLayout.freeBytes(db))
+        }
+        migrator.registerMigration("v103-compact-stepSample") { db in
+            try CompactSampleLayout.migrate(db, table: "stepSample", freeBytes: CompactSampleLayout.freeBytes(db))
+        }
+
+        // The journal branch's two migrations were built as v100 and v101 while the compact layout took v100 to
+        // v103 on the release branch; merged, they follow it as v104 and v105. A store that ran them under the old
+        // names runs them once more under the new ones, which both bodies meet safely (column and table checks).
+        // Journal round two (decisions 2026-12-07): one behaviour merged into another keeps its rows and points at
+        // the survivor, so "Separate" undoes the merge without rewriting anything. Wearer input, one nullable
+        // column, nothing existing touched. Analysis migration required: no of its own; the merge changes what
+        // the next daily effects pass reads, which rides on AI-40.
+        migrator.registerMigration("v104-journal-merge") { db in
+            // Built as v99 on the journal branch before main took v99: a store that ran it already has the column.
+            guard try !db.columns(in: "journalBehaviour").contains(where: { $0.name == "mergedInto" }) else { return }
+            try db.execute(sql: "ALTER TABLE journalBehaviour ADD COLUMN mergedInto TEXT")
+        }
+
+        // The phone's unlocks and locks (fork, 2026-12-07): a wearer using the phone is awake, which the strap
+        // cannot tell from lying still. Phone-side input of no strap, one new table, nothing existing touched.
+        // Analysis migration required: yes, carried by AI-40 (the sleep detector reads it as wake).
+        migrator.registerMigration("v105-phone-use-event") { db in
+            // Built as v100 on its own branch while the journal branch took v100: a store that ran it already has
+            // the table.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS phoneUseEvent (
+                  ts INTEGER NOT NULL,
+                  unlocked INTEGER NOT NULL,
+                  PRIMARY KEY (ts, unlocked)
+                )
+                """)
+        }
+
+        // Part two: the eight streams the self-hosted push used to page by rowid. The push now pages them
+        // through `RawPushCursor` over the bucket log each of these migrations seeds from the rowids it is
+        // about to drop (`CompactSampleLayout.seedBuckets`), so a cursor saved by the rowid version carries
+        // over. Same room rule and deferral as v100 to v103; smallest first, `rrInterval` (the largest on
+        // a WHOOP MG store, key plus `rrMs, seq`) last. Storage layout only.
+        // Analysis migration required: no.
+        // Built as v106 to v113; they follow the journal's v104 and v105 since the merge.
+        for (version, table) in [("v106", "spo2Sample"), ("v107", "respSample"), ("v108", "battery"),
+                                 ("v109", "event"), ("v110", "hrSample"), ("v111", "skinTempSample"),
+                                 ("v112", "gravitySample"), ("v113", "rrInterval")] {
+            migrator.registerMigration("\(version)-compact-\(table)") { db in
+                try CompactSampleLayout.migrate(db, table: table, freeBytes: CompactSampleLayout.freeBytes(db))
+            }
+        }
+
+        // v114 (#85): four WHOOP 4.0 v24 per-second fields that used to be lost at the history ACK: beat confidence
+        // @35, motion intensity @36, whole-degree temperature @19 and the @86 byte. One narrow row per strap-second,
+        // raw values, each nullable (absent stays absent). New table only; nothing scores from it. 5/MG offloads
+        // never write here. Android runs this migration through the shared core.
+        migrator.registerMigration("v114-whoop4-aux-sample") { db in
+            try db.create(table: "whoop4AuxSample") { t in
+                t.column("deviceId", .text).notNull()
+                t.column("ts", .integer).notNull()
+                t.column("beatConfidence", .integer)
+                t.column("motionIntensity", .double)
+                t.column("coarseTemp", .integer)
+                t.column("byte86", .integer)
+                t.primaryKey(["deviceId", "ts"])
+            }
+            // A row a second on a WHOOP 4.0: built in the compact layout from the start (v100 to v113), so no rowid
+            // and autoindex double it, with its insert counter. The new table is empty, so this copies nothing.
+            try CompactSampleLayout.migrate(db, table: "whoop4AuxSample", freeBytes: nil)
+        }
+
+        // Training Studio (fork, 2026-12-10): one row per Studio plan, the whole `StudioPlan` as versioned JSON, with
+        // its status (draft, active, resting, archived) beside it so the active plan is found without decoding every
+        // plan. Its dated sessions reach the one plan as `plannedDay` rows of source `studio`. Wearer input, one new
+        // table, nothing existing touched; Android runs it through the shared core. Analysis migration required: no.
+        migrator.registerMigration("v115-training-plan") { db in
+            try db.execute(sql: """
+                CREATE TABLE trainingPlan (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  json TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  createdAt INTEGER NOT NULL,
+                  updatedAt INTEGER NOT NULL
+                )
+                """)
+        }
+
+        // Training Studio (fork, 2026-12-10): a Studio session prescribes tempo and repetitions in reserve per set; the
+        // routines it materialises for the logger keep both. Two nullable columns, nothing existing changes meaning.
+        // Analysis migration required: no.
+        migrator.registerMigration("v116-routine-set-tempo-rir") { db in
+            try db.alter(table: "trainingRoutineSetPlan") { t in
+                t.add(column: "tempo", .text)
+                t.add(column: "targetRIR", .double)
+            }
+        }
+
+        // Training Studio (fork, 2026-12-10): the personal athlete model, one row per day the daily analysis pass
+        // computed it, the whole `AthleteProfile` as JSON (`AthleteModelPass`). Derived, one new table, nothing
+        // existing touched; Android runs it through the shared core. Analysis migration required: yes, rides on
+        // AI-40 (`AnalysisRecipe.RebuildStep.athleteModel`).
+        migrator.registerMigration("v117-athlete-profile") { db in
+            try db.execute(sql: """
+                CREATE TABLE athleteProfile (
+                  day TEXT NOT NULL PRIMARY KEY,
+                  json TEXT NOT NULL,
+                  computedAt INTEGER NOT NULL
+                )
+                """)
+        }
+
+        // Training Studio (fork, 2026-12-11): what the wearer says about the plan (how a session felt, a week, an
+        // exercise, a session's length). Effort stays in trainingSessionRating. Input, not derived.
+        // Analysis migration required: no.
+        migrator.registerMigration("v118-studio-feedback") { db in
+            try db.execute(sql: """
+                CREATE TABLE studioFeedback (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  planId TEXT NOT NULL,
+                  day TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  sessionId TEXT,
+                  family TEXT,
+                  exerciseId TEXT,
+                  value INTEGER NOT NULL,
+                  createdAt INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: "CREATE INDEX studioFeedback_plan_day ON studioFeedback(planId, day)")
+        }
+
+        // Memory coach (fork, 2026-12-12, package 5): hidden patterns, what the weekly search over the wearer's own
+        // history found and how the days after each find judged it (`HiddenPatternsPass`). Derived, replaced whole on
+        // every run, nothing existing touched; Android runs it through the shared core. Analysis migration required:
+        // yes, rides on AI-40 (`AnalysisRecipe.RebuildStep.hiddenPatterns`).
+        migrator.registerMigration("v119-hidden-pattern") { db in
+            try db.execute(sql: """
+                CREATE TABLE hiddenPattern (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  feature TEXT NOT NULL,
+                  outcome TEXT NOT NULL,
+                  lag INTEGER NOT NULL,
+                  condition TEXT,
+                  effect REAL NOT NULL,
+                  standardized REAL NOT NULL,
+                  pairs INTEGER NOT NULL,
+                  p REAL NOT NULL,
+                  foundDay TEXT NOT NULL,
+                  forward TEXT NOT NULL,
+                  state TEXT NOT NULL,
+                  suggestable INTEGER NOT NULL,
+                  computedDay TEXT NOT NULL
+                )
+                """)
+        }
+        // The wearer's answers to suggestions grown from hidden patterns and the experiments they ran (memory coach
+        // plan, package 8). The wearer's own decisions, never derived: the analysis rebuild leaves it alone.
+        migrator.registerMigration("v120-pattern-experiment") { db in
+            try db.execute(sql: """
+                CREATE TABLE patternExperiment (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  feature TEXT NOT NULL,
+                  outcome TEXT NOT NULL,
+                  lag INTEGER NOT NULL,
+                  condition TEXT,
+                  intended INTEGER NOT NULL,
+                  state TEXT NOT NULL,
+                  offeredDay TEXT NOT NULL,
+                  decidedDay TEXT,
+                  startDay TEXT,
+                  endDay TEXT,
+                  reason TEXT,
+                  verdict TEXT,
+                  difference REAL,
+                  keptDays INTEGER,
+                  knownDays INTEGER
+                )
+                """)
+        }
+
+        // Intervals in every workout (fork, 2026-12-13): the wearer's own interval templates, each the whole
+        // `IntervalTemplate` as JSON, and the laps a guided workout ran (one row per phase: what it was, how long it
+        // took, the metres it covered, whether it was skipped), so Android keeps them as the iPhone's recording does.
+        // Wearer input and a record of the session, two new tables, nothing existing touched.
+        // Analysis migration required: no.
+        migrator.registerMigration("v121-interval-templates-and-laps") { db in
+            try db.execute(sql: """
+                CREATE TABLE intervalTemplate (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  json TEXT NOT NULL,
+                  updatedAt INTEGER NOT NULL
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE workoutLap (
+                  deviceId TEXT NOT NULL,
+                  startTs INTEGER NOT NULL,
+                  sport TEXT NOT NULL,
+                  idx INTEGER NOT NULL,
+                  kind TEXT NOT NULL,
+                  seconds REAL NOT NULL,
+                  meters REAL NOT NULL,
+                  skipped INTEGER NOT NULL,
+                  targetZone INTEGER,
+                  PRIMARY KEY (deviceId, startTs, sport, idx)
+                )
+                """)
+        }
+
+        // Pots (fork, 2026-12-16, plan "Topf aus Zutaten"): a recipe keeps how many of its portions are left, so a
+        // meal-prep pot counts down as its portions are logged, and every ingredient entry of one logged portion
+        // carries that portion's id, so two portions of one pot stay apart and a portion is removed as a whole.
+        // Wearer input, two nullable columns; recipes and entries saved before read nil (a full pot, no portion).
+        // Analysis migration required: no.
+        migrator.registerMigration("v122-food-pot-portions") { db in
+            try db.execute(sql: "ALTER TABLE foodRecipe ADD COLUMN servingsLeft REAL")
+            try db.execute(sql: "ALTER TABLE foodLogEntry ADD COLUMN portionId TEXT")
+            try db.create(index: "idx_foodLogEntry_portionId", on: "foodLogEntry", columns: ["portionId"])
+            try db.create(index: "idx_foodLogEntry_recipeId", on: "foodLogEntry", columns: ["recipeId"])
+        }
+        // Wearer settings both platforms read and write through the core, keyed by their canonical names: one place,
+        // carried by the database in every backup. First the fixed calorie goal ("food.goal.kcal", owner decision
+        // 2026-12-16, D2), which day completeness falls back on. Analysis migration required: no.
+        migrator.registerMigration("v123-core-settings") { db in
+            try db.create(table: "coreSetting") { t in
+                t.column("key", .text).primaryKey()
+                t.column("value", .double).notNull()
+            }
+        }
+        // A single plate from a food block is kept as a recipe the lists leave out (owner decision 2026-12-16): one
+        // named dish in the diary and in Health, until the wearer keeps it. Wearer input. Analysis migration
+        // required: no.
+        migrator.registerMigration("v124-food-recipe-hidden") { db in
+            try db.execute(sql: "ALTER TABLE foodRecipe ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
+        }
+        // The conversation ledger (fork, 2026-12-17, plan "lebendig"): what the app said or asked on its own and how
+        // the wearer reacted, and the wearer's standing choices about the voices. A record of the app's own
+        // utterances and the wearer's settings, no words kept; nothing derived. Analysis migration required: no.
+        migrator.registerMigration("v125-conversation") { db in
+            try db.execute(sql: """
+                CREATE TABLE conversationEntry (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  kind TEXT NOT NULL,
+                  topic TEXT NOT NULL,
+                  moment TEXT NOT NULL,
+                  channel TEXT NOT NULL,
+                  day TEXT NOT NULL,
+                  factKey TEXT,
+                  saidAt INTEGER NOT NULL,
+                  seenAt INTEGER,
+                  answeredAt INTEGER,
+                  answer TEXT,
+                  actedAt INTEGER,
+                  dismissedAt INTEGER
+                )
+                """)
+            try db.create(index: "idx_conversationEntry_day", on: "conversationEntry", columns: ["day"])
+            try db.execute(sql: """
+                CREATE TABLE conversationPreference (
+                  key TEXT NOT NULL PRIMARY KEY,
+                  value TEXT NOT NULL
+                )
+                """)
+        }
+        // The fasting timer (fork, Forge wave 2, 2026-12-18): one row per fast the wearer started, `endTs` NULL while it
+        // runs. `mealAt` is the first meal logged during the fast while its question is unanswered, `endAsked` that the
+        // question was asked. The wearer's own input; nothing derived. Analysis migration required: no.
+        migrator.registerMigration("v126-fasting-window") { db in
+            try db.execute(sql: """
+                CREATE TABLE fastingWindow (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  startTs INTEGER NOT NULL,
+                  endTs INTEGER,
+                  targetMinutes INTEGER,
+                  mealAt INTEGER,
+                  endAsked INTEGER NOT NULL DEFAULT 0,
+                  createdTs INTEGER NOT NULL
+                )
+                """)
+            try db.create(index: "idx_fastingWindow_startTs", on: "fastingWindow", columns: ["startTs"])
+        }
+        // The intervals.icu ledger (fork, 2026-12-18, docs/fork/intervals-icu/PLAN.md): what Forge sent to or took from
+        // the wearer's own intervals.icu account, one row per (kind, local_key), so an unchanged day is not sent again,
+        // an own upload is never pulled back and the settings page can say what went. A ledger, not health data:
+        // downloaded activities live in the workout tables. Analysis migration required: no.
+        migrator.registerMigration("v127-intervals-icu-link") { db in
+            try db.execute(sql: """
+                CREATE TABLE intervals_icu_link (
+                  kind TEXT NOT NULL,
+                  local_key TEXT NOT NULL,
+                  remote_id TEXT NOT NULL,
+                  day TEXT,
+                  payload_hash TEXT,
+                  updated_at INTEGER NOT NULL,
+                  PRIMARY KEY (kind, local_key)
+                )
+                """)
+            try db.create(index: "idx_intervals_icu_link_kind_day", on: "intervals_icu_link", columns: ["kind", "day"])
+        }
+        // NOOP without a strap (fork, 2026-12-09): the Apple Watch device moves off "apple-health", which stays
+        // the namespace of Health's daily totals, workouts and steps, onto its own "apple-watch", under which
+        // its heart rate, nights and wrist temperature are now stored as streams and scored like a strap's.
+        // Renames only a registry row that IS the watch, and the day ownerships pinned to it, so removing the
+        // watch device can no longer reach the Health imports through `deleteAllData(deviceId:)`.
+        // Analysis migration required: yes, carried by AI-41. Written as v122 on the strapless branch before main
+        // took v122 to v127, and renumbered when the branches met, because the migration names stay sequential. A
+        // store that already ran it under the old name runs it once more, which changes nothing: it renames only a
+        // row that still carries the watch's old id.
+        migrator.registerMigration("v128-apple-watch-device-id") { db in
+            try AppleWatchDeviceIdMigration.migrate(db)
+        }
+        // The second strength round (fork, 2026-12-22): circuits of a routine and of a session, a routine's own
+        // warm-up steps, repetitions held at their hard point, why a session's targets were what they were, what the
+        // wearer said about a muscle after a session, and the changes that can be taken back.
+        //
+        // Analysis migration required: no. Every column is optional input; nothing stored is derived.
+        migrator.registerMigration("v129-strength-round-two") { db in
+            try db.alter(table: "trainingRoutineNative") { $0.add(column: "circuitsJSON", .text) }
+            try db.alter(table: "trainingRoutineExercise") { $0.add(column: "warmupStepsJSON", .text) }
+            try db.alter(table: "trainingRoutineSetPlan") { $0.add(column: "holdPerRepS", .integer) }
+            try db.alter(table: "trainingWorkoutNative") { $0.add(column: "circuitsJSON", .text) }
+            try db.alter(table: "trainingWorkoutExercise") { $0.add(column: "progressionReason", .text) }
+            try db.alter(table: "trainingWorkoutSet") { $0.add(column: "holdPerRepS", .integer) }
+            try db.execute(sql: """
+                CREATE TABLE trainingMuscleFeedback (
+                  workoutId TEXT NOT NULL REFERENCES trainingWorkoutNative(id) ON DELETE CASCADE,
+                  muscleId TEXT NOT NULL,
+                  day TEXT NOT NULL,
+                  performance TEXT,
+                  jointPain TEXT,
+                  load TEXT,
+                  pump INTEGER,
+                  soreness INTEGER,
+                  PRIMARY KEY (workoutId, muscleId)
+                )
+                """)
+            try db.create(index: "idx_trainingMuscleFeedback_day", on: "trainingMuscleFeedback", columns: ["day"])
+            try db.execute(sql: """
+                CREATE TABLE trainingChange (
+                  id TEXT NOT NULL PRIMARY KEY,
+                  atTs INTEGER NOT NULL,
+                  source TEXT NOT NULL,
+                  json TEXT NOT NULL
+                )
+                """)
+        }
+        // What sensors measured during a session (fork, training overhaul stage 3, 2026-12-22): power, cadence, speed,
+        // altitude and running form as one blob per kind and source (`SessionSeries.packed`, two bytes a second, so an
+        // hour of 1 Hz power is 7,200 bytes), and the counted lengths of a pool swim. Both hang on their workout row and
+        // go and move with it. `thresholdDecision` keeps what the wearer answered to a learned threshold; no learned
+        // value is stored without an answer. New measurements and the wearer's own input, nothing derived.
+        // Analysis migration required: no.
+        // v129 is taken by the strength branch of the same release; the names only have to be unique and in order.
+        migrator.registerMigration("v130-session-measures") { db in
+            try db.execute(sql: """
+                CREATE TABLE sessionSeries (
+                  deviceId TEXT NOT NULL,
+                  startTs INTEGER NOT NULL,
+                  sport TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  source TEXT NOT NULL,
+                  firstTs INTEGER NOT NULL,
+                  measuredSeconds INTEGER NOT NULL,
+                  updatedAtTs INTEGER NOT NULL,
+                  samples BLOB NOT NULL,
+                  PRIMARY KEY (deviceId, startTs, sport, kind, source),
+                  FOREIGN KEY (deviceId, startTs, sport)
+                    REFERENCES workout(deviceId, startTs, sport) ON DELETE CASCADE ON UPDATE CASCADE
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE sessionPoolLength (
+                  deviceId TEXT NOT NULL,
+                  startTs INTEGER NOT NULL,
+                  sport TEXT NOT NULL,
+                  source TEXT NOT NULL,
+                  idx INTEGER NOT NULL,
+                  lengthStartTs REAL NOT NULL,
+                  seconds REAL NOT NULL,
+                  meters REAL NOT NULL,
+                  strokes INTEGER,
+                  style TEXT,
+                  PRIMARY KEY (deviceId, startTs, sport, source, idx),
+                  FOREIGN KEY (deviceId, startTs, sport)
+                    REFERENCES workout(deviceId, startTs, sport) ON DELETE CASCADE ON UPDATE CASCADE
+                )
+                """)
+            try db.execute(sql: """
+                CREATE TABLE thresholdDecision (
+                  kind TEXT NOT NULL,
+                  decidedAt INTEGER NOT NULL,
+                  answer TEXT NOT NULL,
+                  value REAL NOT NULL,
+                  low REAL NOT NULL,
+                  high REAL NOT NULL,
+                  method TEXT NOT NULL,
+                  PRIMARY KEY (kind, decidedAt)
+                )
+                """)
+        }
+
+        // Races (2026-12-22): what belongs to a race but not into a training plan, which travels as JSON with every
+        // edit: the points of a course, shoes and which run was in which pair, sweat tests and the last weather
+        // answers. One small document table for all of it, see `RaceRecordStore`.
+        // Analysis migration required: no. The wearer's input and a cache; nothing derived is stored.
+        migrator.registerMigration("v131-race-records") { db in
+            try db.execute(sql: """
+                CREATE TABLE raceRecord (
+                  kind TEXT NOT NULL,
+                  id TEXT NOT NULL,
+                  json TEXT NOT NULL,
+                  updatedAt INTEGER NOT NULL,
+                  PRIMARY KEY (kind, id)
+                )
+                """)
+        }
+
+        // A WHOOP that was worn before it was paired here (2026-12-23): when each strap was paired, and the records on
+        // it from before that, set aside until the wearer decides. See `StrapPairingStore`. A strap paired before this
+        // migration has no row, and nothing changes for it.
+        // Analysis migration required: no. The records are outside every table the analysis reads.
+        migrator.registerMigration("v132-older-strap-records") { db in
+            try StrapPairingSchema.create(db)
+        }
         return migrator
+    }
+}
+
+/// The move of the Apple Watch registry row from "apple-health" to "apple-watch": once as a migration, and again
+/// whenever the registry is loaded (`DeviceRegistryStore.foldOldWatchRow`). A build from before the move that ran
+/// once more on the same store wrote the old row back, and the migration never runs twice, so the wearer saw two
+/// Apple Watches from then on.
+public enum AppleWatchDeviceIdMigration {
+    public static let oldId = "apple-health"
+    public static let newId = HealthPlatformDevice.appleWatch
+
+    static func migrate(_ db: Database) throws {
+        let isWatch = try Bool.fetchOne(db, sql: """
+            SELECT 1 FROM pairedDevice WHERE id = ? AND sourceKind = 'liveAppleWatch'
+            """, arguments: [oldId]) ?? false
+        guard isWatch else { return }
+        let taken = try Bool.fetchOne(db, sql: "SELECT 1 FROM pairedDevice WHERE id = ?", arguments: [newId]) ?? false
+        if taken {
+            // A store that holds both keeps the newer row and drops the old registry entry only. When the old one
+            // was the device in use, the new one takes that over, so the registry never loses its active device.
+            let wasActive = try Bool.fetchOne(db, sql: """
+                SELECT 1 FROM pairedDevice WHERE id = ? AND status = 'active'
+                """, arguments: [oldId]) ?? false
+            try db.execute(sql: "DELETE FROM pairedDevice WHERE id = ?", arguments: [oldId])
+            if wasActive {
+                try db.execute(sql: "UPDATE pairedDevice SET status = 'active' WHERE id = ?", arguments: [newId])
+            }
+        } else {
+            try db.execute(sql: "UPDATE pairedDevice SET id = ? WHERE id = ?", arguments: [newId, oldId])
+        }
+        if try db.tableExists("dayOwnership") {
+            try db.execute(sql: "UPDATE dayOwnership SET deviceId = ? WHERE deviceId = ?", arguments: [newId, oldId])
+        }
     }
 }

@@ -2,33 +2,19 @@ import SwiftUI
 import Foundation
 import StrandDesign
 import StrandAnalytics
+import StrandCore
 import WhoopStore
 
 // MARK: - Insights Hub (v5)
 //
-// The headline n-of-1 "what actually moves YOUR recovery" surface. Two halves, both
-// pure association on the user's own logged days — never advice, diagnosis, or cause:
+// The n-of-1 "what goes with YOUR numbers" surface, pure association on the wearer's own days, never advice,
+// diagnosis or cause. Since the journal plan (2026-12-07) it reads only what the daily analysis stored in
+// `behaviourEffect` (`JournalEffectsPass`): nothing is computed when the screen opens.
 //
-//  1. WHAT MOVES YOUR CHARGE — the unified, LAG-AWARE EffectRanker feed. For each
-//     journal behaviour × the selected outcome it keeps the strongest honest lag
-//     ({0,+1,+2} days), so each row reads "shows up the next morning" rather than
-//     pretending everything is same-day. Each card carries the sign-aware sentence,
-//     with/without means, a lead/lag chip, the effect-size word, and a Solid /
-//     Building / Calibrating confidence pill — NOT a bare "significant" stamp.
-//
-//  2. ALCOHOL / CAFFEINE DOSE-RESPONSE — the personal DoseResponseEngine curve. A
-//     per-user slope that SHRINKS toward a documented population prior until enough
-//     nights accrue. The card plots the shrunk curve, states "each extra drink ≈ −N
-//     for you" (honest when still prior-dominated, or when YOUR data contradicts the
-//     prior), and an evening "damage forecast" preview — "a 2nd drink tonight ≈ −X
-//     Charge tomorrow" — composed from the curve's per-unit Δ on the latest Charge.
-//
-// SELF-CONTAINED: this screen owns its own load/derive (InsightsHubViewModel) and takes
-// the Repository via @EnvironmentObject — it does NOT edit AppModel / the central nav.
-// Wave 3 surfaces it as the head of the Insights hub (see 'wiringNeeded').
-//
-// All maths lives in StrandAnalytics (EffectRanker / DoseResponseEngine / DoseResponsePriors);
-// this view loads the series, shapes the engine inputs, and presents honestly.
+//  1. WHAT MOVES YOUR CHARGE: per behaviour and the selected outcome, the stored comparison at its best lag,
+//     adjusted for the day's strain, sleep and weekend, with a Collecting / Tendency / Clear stage.
+//  2. ALCOHOL / CAFFEINE PER UNIT: the stored per-drink and per-100-mg change, pulled towards a population prior
+//     while the wearer's days are few, with the evening what-if on the latest value.
 
 struct InsightsHubView: View {
     @EnvironmentObject private var repo: Repository
@@ -38,14 +24,14 @@ struct InsightsHubView: View {
     @State private var outcome: InsightsHubViewModel.Outcome = .recovery
 
     var body: some View {
-        ScreenScaffold(title: "Insights",
+        ScreenScaffold(title: "What works",
                        subtitle: "Patterns in your own data: association, not cause.",
                        // PERF (scroll): lazy column — byte-identical layout (LazyVStack == eager VStack
                        // alignment/spacing/header). The content is one inner eager VStack, so the staggered
                        // mover reveal is unchanged; this only defers building that stack until it scrolls in.
                        lazy: true) {
             if !model.loaded {
-                ComingSoon(what: "Reading your journal and outcomes…")
+                ComingSoon.loading("Reading your journal and outcomes…", title: "Reading your journal")
             } else {
                 VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
                     moversSection
@@ -54,6 +40,7 @@ struct InsightsHubView: View {
                 }
             }
         }
+        .pagePicture("lightbulb.fill", accent: "sparkles", tint: .yellow)
         .task(id: repo.refreshSeq) { await model.load(repo: repo) }
         .onChangeCompat(of: outcome) { model.rankFor($0) }
     }
@@ -64,7 +51,7 @@ struct InsightsHubView: View {
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             // Header and the 4-segment outcome control each get their own row — one HStack
             // crushed the pill control on narrow widths and truncated the segment labels.
-            SectionHeader("What moves your \(outcome.outcomeName.lowercased())",
+            SectionHeader("What moves your \(outcome.outcomeName)",
                           overline: "Ranked · your data")
             SegmentedPillControl(InsightsHubViewModel.Outcome.allCases, selection: $outcome) { $0.label }
                 .accessibilityLabel("Outcome metric")
@@ -72,11 +59,18 @@ struct InsightsHubView: View {
 
             if model.ranked.isEmpty {
                 NoopCard {
-                    Text(String(localized: "Not enough overlap between your journal answers and \(outcome.outcomeName.lowercased()) yet. Keep logging. Each behaviour needs days both with and without it before NOOP can read its effect."))
+                    Text(String(localized: "Not enough overlap between your journal answers and \(outcome.outcomeName) yet. Keep logging. Each behaviour needs days both with and without it before NOOP can read its effect."))
                         .font(StrandFont.subhead)
                         .foregroundStyle(StrandPalette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if NoopVisualStyle.skin == .forge {
+                // One coach card per behaviour: its picture, what it did, and what to make of it.
+                VStack(spacing: 12) {
+                    ForEach(model.ranked.indices, id: \.self) { i in
+                        forgeMoverCard(model.ranked[i])
+                    }
                 }
             } else {
                 ForEach(model.ranked.indices, id: \.self) { i in
@@ -87,21 +81,82 @@ struct InsightsHubView: View {
         }
     }
 
+    /// New design: a ranked effect as a coach card, its picture and colour taken from what the question
+    /// is about, the effect large on a badge and the reading written out under it.
+    private func forgeMoverCard(_ r: InsightsHubViewModel.Mover) -> some View {
+        let e = r
+        let good = e.delta == 0 ? nil : (e.delta > 0) == outcome.higherIsBetter
+        let verdict = good == nil ? StrandPalette.textSecondary
+            : good == true ? StrandPalette.chargeColor : StrandPalette.effortColor
+        let look = r.look
+        let amount = e.pctChange.map { UnitFormatter.percent(abs($0)) }
+            ?? UnitFormatter.localizedMark(String(format: "%.1f", abs(e.delta)))
+        let advice: String? = good == nil ? nil
+            : good == true ? String(localized: "Something worth keeping.")
+                           : String(localized: "Worth trying a few days without it.")
+        return NoopCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    TrendsChangeSummary.categoryMark(look.symbol, tint: look.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: r.name).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: "\(ForgeEffectWording.lag(r.lag)) · \(EffectDayCounts.phrase(with: e.nWith, without: e.nWithout))")
+                            .font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                if e.delta != 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: e.delta > 0 ? "arrow.up" : "arrow.down").font(.system(size: 20, weight: .bold))
+                            Text(verbatim: amount).font(StrandFont.rounded(26, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(StrandPalette.textPrimary)
+                        Text(verbatim: outcome.outcomeName)
+                            .font(StrandFont.subhead.weight(.semibold))
+                            .foregroundStyle(verdict)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Capsule().fill(verdict.opacity(0.12)))
+                            .fixedSize()
+                        Spacer(minLength: 0)
+                    }
+                }
+                Text(verbatim: [ForgeEffectWording.line(delta: e.delta, percent: e.pctChange), advice].compactMap { $0 }.joined(separator: " "))
+                    .font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().overlay(StrandPalette.hairline)
+                HStack(spacing: 8) {
+                    Text("With \(outcome.format(e.meanWith))")
+                    Text(verbatim: "·")
+                    Text("Without \(outcome.format(e.meanWithout))")
+                    Spacer(minLength: 8)
+                    ScoreStatePill(Self.scoreState(r.confidence))
+                }
+                .font(StrandFont.footnote.monospacedDigit())
+                .foregroundStyle(StrandPalette.textTertiary)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     /// One ranked, lag-aware mover row: behaviour → effect on the outcome, with the
     /// best lead/lag, with/without means, effect-size word, and a confidence pill.
-    private func moverCard(_ r: RankedEffect) -> some View {
-        let e = r.effect
+    private func moverCard(_ r: InsightsHubViewModel.Mover) -> some View {
+        let e = r
         // Sign-aware tint: did this behaviour move the outcome the GOOD way?
         let movedGood: Bool? = e.delta == 0 ? nil : ((e.delta > 0) == outcome.higherIsBetter)
         let tint: StrandTone = {
             guard let good = movedGood else { return .neutral }
-            if e.significant { return good ? .positive : .critical }
+            if r.clear { return good ? .positive : .critical }
             return good ? .positive : .warning
         }()
         let tintColor = toneColor(tint)
         let deltaText: String = {
             let arrow = e.delta > 0 ? "↑" : (e.delta < 0 ? "↓" : "→")
-            if let pct = e.pctChange { return "\(arrow) \(Int(abs(pct).rounded()))%" }
+            if let pct = e.pctChange { return "\(arrow) \(UnitFormatter.percent(abs(pct)))" }
             return "\(arrow) \(String(format: "%.1f", abs(e.delta)))"
         }()
 
@@ -111,18 +166,18 @@ struct InsightsHubView: View {
                 HStack(alignment: .firstTextBaseline) {
                     HStack(spacing: 8) {
                         Circle().fill(tintColor).frame(width: 8, height: 8)
-                        Text(r.behavior)
+                        Text(verbatim: r.name)
                             .font(StrandFont.headline)
                             .foregroundStyle(StrandPalette.textPrimary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    StatePill(LocalizedStringKey(r.leadLagText), tone: .accent, showsDot: false)
+                    StatePill(LocalizedStringKey(ForgeEffectWording.lag(r.lag)), tone: .accent, showsDot: false)
                     ScoreStatePill(Self.scoreState(r.confidence))
                 }
 
                 // The engine's sign-aware sentence (includes the lead/lag clause).
-                Text(r.sentence())
+                Text(verbatim: r.sentence)
                     .font(StrandFont.body)
                     .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -132,13 +187,13 @@ struct InsightsHubView: View {
                           alignment: .leading, spacing: NoopMetrics.gap) {
                     StatTile(label: "With",
                              value: outcome.format(e.meanWith),
-                             caption: "n = \(e.nWith)",
+                             caption: EffectDayCounts.days(e.nWith),
                              accent: tintColor,
                              delta: deltaText,
                              deltaColor: tintColor)
                     StatTile(label: "Without",
                              value: outcome.format(e.meanWithout),
-                             caption: "n = \(e.nWithout)",
+                             caption: EffectDayCounts.days(e.nWithout),
                              accent: StrandPalette.textPrimary)
                 }
 
@@ -149,7 +204,7 @@ struct InsightsHubView: View {
                     Text("Effect size").strandOverline()
                     Spacer()
                     HStack(spacing: 6) {
-                        Text(String(format: "d = %.2f", e.cohensD))
+                        Text(verbatim: UnitFormatter.effectSize(e.cohensD))
                             .font(StrandFont.captionNumber)
                             .foregroundStyle(tintColor)
                         Text(Self.effectMagnitudeWord(e.cohensD))
@@ -161,7 +216,7 @@ struct InsightsHubView: View {
         }
         .accessibilityElement(children: .combine)
         // One whole-string key; the args are complete sentences, never concatenated tails.
-        .accessibilityLabel(String(localized: "\(r.sentence()) Cohen's d \(String(format: "%.2f", e.cohensD)). \(Self.scoreState(r.confidence).accessibilityWord)"))
+        .accessibilityLabel(String(localized: "\(r.sentence) Cohen's d \(String(format: "%.2f", e.cohensD)). \(Self.scoreState(r.confidence).accessibilityWord)"))
     }
 
     // MARK: - Alcohol / caffeine dose-response
@@ -171,7 +226,7 @@ struct InsightsHubView: View {
             SectionHeader("Dose-response", overline: "Personal curve · prior-shrunk")
             if model.doseCards.isEmpty {
                 NoopCard {
-                    Text(String(localized: "Log alcohol or late caffeine with an amount and NOOP fits a personal dose curve: how much each extra unit tends to move your numbers. Until then it shows typical patterns, clearly labelled as not yet yours."))
+                    Text(String(localized: "Log alcohol or caffeine with an amount on at least eight days and NOOP reads how much each extra drink or 100 mg tends to move your numbers. Until it is mostly yours, the card says so."))
                         .font(StrandFont.subhead)
                         .foregroundStyle(StrandPalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -268,7 +323,7 @@ private struct DoseResponseCardView: View {
                 header(r)
 
                 // The engine's honest read sentence (prior / yours / contradicts-prior).
-                Text(r.sentence())
+                Text(NoopVisualStyle.skin == .forge ? ForgeEffectWording.dose(r, outcome: card.outcomeName) : r.sentence())
                     .font(StrandFont.body)
                     .foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -284,13 +339,6 @@ private struct DoseResponseCardView: View {
                         tone: .neutral)
                 } else if r.contradictsPrior {
                     honestyBanner(String(localized: "In your data so far, this doesn\u{2019}t move your \(card.outcomeName) the way it typically does."), tone: .positive)
-                }
-
-                if card.timingProxy {
-                    Text("\u{201C}Dose\u{201D} here is timing (later in the day = stronger), not milligrams.")
-                        .font(StrandFont.footnote)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider().overlay(StrandPalette.hairline)
@@ -343,36 +391,47 @@ private struct DoseResponseCardView: View {
                 .foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: NoopMetrics.gap)],
-                      alignment: .leading, spacing: NoopMetrics.gap) {
-                StatTile(label: "Per extra \(card.unitNoun)",
-                         value: signed(r.perUnit, suffix: card.outcomeSuffix),
-                         caption: r.priorDominated ? String(localized: "typical") : String(localized: "your data"),
-                         accent: r.perUnit < 0 ? StrandPalette.statusCritical : StrandPalette.statusPositive)
-                StatTile(label: "Tomorrow\u{2019}s \(card.outcomeName)",
-                         value: projected.map { "\(Int($0.rounded()))\(card.outcomeSuffix)" } ?? "—",
-                         caption: projected != nil ? String(localized: "projected · \(stepLabel)") : String(localized: "needs a recent day"),
-                         accent: domain.color)
+            // Side by side only where both captions fit on their one line; else each tile takes the full width.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: NoopMetrics.gap) { doseTiles(r, projected: projected, stepLabel: stepLabel) }
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: NoopMetrics.gap) { doseTiles(r, projected: projected, stepLabel: stepLabel) }
             }
         }
+    }
+
+    @ViewBuilder private func doseTiles(_ r: DoseResponse, projected: Double?, stepLabel: String) -> some View {
+        StatTile(label: "Per extra \(card.unitNoun)",
+                 value: signed(r.perUnit, suffix: card.outcomeSuffix),
+                 caption: r.priorDominated ? String(localized: "typical") : String(localized: "your data"),
+                 accent: r.perUnit < 0 ? StrandPalette.statusCritical : StrandPalette.statusPositive)
+        StatTile(label: "Tomorrow\u{2019}s \(card.outcomeName)",
+                 value: projected.map { "\(Int($0.rounded()))\(card.outcomeSuffix)" } ?? "—",
+                 caption: projected != nil ? String(localized: "projected · \(stepLabel)") : String(localized: "needs a recent day"),
+                 accent: domain.color)
+    }
+
+    /// The substance inside a sentence: lower case, except in German, where a noun keeps its capital.
+    private var substanceInSentence: String {
+        AppLanguage.activeLocale.language.languageCode?.identifier == "de" ? card.unitLabel : card.unitLabel.lowercased()
     }
 
     /// Whole-phrase variants per direction and basis, so translators never see stitched
     /// lower/higher or basis fragments.
     private func forecastSentence(delta: Double, projected: Double?, stepLabel: String) -> String {
         if previewDose <= 1 {
-            return String(localized: "No extra tonight. Your \(card.outcomeName.lowercased()) forecast stays where it is.")
+            return String(localized: "No extra tonight. Your \(card.outcomeName) forecast stays where it is.")
         }
         let magText = "\(Int(abs(delta).rounded()))\(card.outcomeSuffix)"
         let lower = delta <= 0
         if card.response.priorDominated {
             return lower
-                ? String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) lower on tomorrow\u{2019}s \(card.outcomeName.lowercased()) for you, based on typical patterns.")
-                : String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) higher on tomorrow\u{2019}s \(card.outcomeName.lowercased()) for you, based on typical patterns.")
+                ? String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) lower on tomorrow\u{2019}s \(card.outcomeName) for you, based on typical patterns.")
+                : String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) higher on tomorrow\u{2019}s \(card.outcomeName) for you, based on typical patterns.")
         }
         return lower
-            ? String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) lower on tomorrow\u{2019}s \(card.outcomeName.lowercased()) for you, based on \(card.response.nUser) of your \(card.unitLabel.lowercased()) days.")
-            : String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) higher on tomorrow\u{2019}s \(card.outcomeName.lowercased()) for you, based on \(card.response.nUser) of your \(card.unitLabel.lowercased()) days.")
+            ? String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) lower on tomorrow\u{2019}s \(card.outcomeName) for you, based on \(card.response.nUser) of your \(substanceInSentence) days.")
+            : String(localized: "A \(stepLabel) tonight tends to line up with about \(magText) higher on tomorrow\u{2019}s \(card.outcomeName) for you, based on \(card.response.nUser) of your \(substanceInSentence) days.")
     }
 
     // MARK: Bits
@@ -397,7 +456,7 @@ private struct DoseResponseCardView: View {
         let rounded = (mag * 10).rounded() / 10
         let sign = v < 0 ? "−" : (v > 0 ? "+" : "")
         // Show whole numbers without a trailing .0 for the small Charge magnitudes.
-        let body = rounded == rounded.rounded() ? "\(Int(rounded))" : String(format: "%.1f", rounded)
+        let body = rounded == rounded.rounded() ? "\(Int(rounded))" : UnitFormatter.localizedMark(String(format: "%.1f", rounded))
         return "\(sign)\(body)\(suffix)"
     }
 
@@ -481,10 +540,8 @@ private struct DoseCurveChart: View {
 
 // MARK: - View-model
 //
-// Self-contained: loads the journal (behaviour → days), dose rows (under the dedicated
-// noop-journal-dose source), and the outcome series (imported metricSeries ∪ DailyMetric
-// fallback, exactly as InsightsView), then runs EffectRanker for the ranked feed and
-// DoseResponseEngine for each dosed behaviour the user has data for. No edits to AppModel.
+// Reads the stored effect rows (90 days, or all days when the last 90 hold nothing to show), names each behaviour
+// in the app's language and shapes the cards. No statistics here.
 
 @MainActor
 final class InsightsHubViewModel: ObservableObject {
@@ -502,7 +559,7 @@ final class InsightsHubViewModel: ObservableObject {
             case .rhr:      return "RHR"
             }
         }
-        /// metricSeries key.
+        /// The outcome key of the stored rows.
         var key: String {
             switch self {
             case .recovery: return "recovery"
@@ -511,7 +568,6 @@ final class InsightsHubViewModel: ObservableObject {
             case .rhr:      return "rhr"
             }
         }
-        /// The engine's outcome label (carried onto each RankedEffect).
         var outcomeName: String {
             switch self {
             case .recovery: return String(localized: "Charge")
@@ -530,124 +586,88 @@ final class InsightsHubViewModel: ObservableObject {
         }
         func format(_ v: Double) -> String {
             switch self {
-            case .recovery, .sleep: return "\(Int(v.rounded()))%"
+            case .recovery, .sleep: return UnitFormatter.percent(v)
             case .hrv:              return "\(Int(v.rounded())) ms"
             case .rhr:              return "\(Int(v.rounded())) bpm"
             }
         }
     }
 
+    /// One stored comparison as a card: the behaviour's name and look, and the figures the cards print.
+    struct Mover: Identifiable {
+        let row: BehaviourEffectRow
+        let name: String
+        let look: BehaviourLook.Look
+
+        var id: String { row.behaviourId + "|" + row.outcome + "|" + row.kind }
+        var lag: Int { row.lag }
+        var delta: Double { JournalInsights.shownDelta(row) ?? 0 }
+        /// The cards print the plain difference in the outcome's own unit.
+        var pctChange: Double? { nil }
+        var meanWith: Double { row.meanWith ?? 0 }
+        var meanWithout: Double { row.meanWithout ?? 0 }
+        var nWith: Int { row.nWith }
+        var nWithout: Int { row.nWithout }
+        var cohensD: Double { row.cohensD ?? 0 }
+        var clear: Bool { row.stage == "clear" }
+        var confidence: ScoreConfidence { clear ? .solid : row.stage == "tendency" ? .building : .calibrating }
+        var sentence: String { ForgeEffectWording.line(delta: delta, percent: nil) }
+    }
+
     // MARK: Published state
 
     @Published private(set) var loaded = false
-    @Published private(set) var ranked: [RankedEffect] = []
+    @Published private(set) var ranked: [Mover] = []
     @Published private(set) var doseCards: [DoseCard] = []
 
-    // MARK: Loaded inputs (kept so the outcome segmented control can re-rank cheaply)
-
-    private var behaviours: [String: Set<String>] = [:]
-    /// Per behaviour, the days it was logged NO — the only legitimate control group.
-    private var controls: [String: Set<String>] = [:]
-    private var outcomeByKey: [String: [String: Double]] = [:]
+    private var movers: [Mover] = []
     private var currentOutcome: Outcome = .recovery
-
-    /// The source id dose rows are parked under (mirrors MoodStore's noop-mood isolation).
-    static let doseSource = "noop-journal-dose"
-
-    private let outcomeKeys = ["recovery", "hrv", "sleep_performance", "rhr"]
 
     // MARK: Load
 
     func load(repo: Repository) async {
-        // Journal → behaviour → days (only "yes" answers count as the behaviour occurring).
-        let entries = await repo.journalEntries()
-        // Yes days and NO days, kept apart. A day with no journal row for the question lands in
-        // neither, so an unanswered day is never counted as a No (BehaviorInsights.effect).
-        var byBehaviour: [String: Set<String>] = [:]
-        var controlsByBehaviour: [String: Set<String>] = [:]
-        for e in entries {
-            if e.answeredYes { byBehaviour[e.question, default: []].insert(e.day) }
-            else { controlsByBehaviour[e.question, default: []].insert(e.day) }
+        guard let store = await repo.storeHandle() else { loaded = true; return }
+        var rows = (try? await store.behaviourEffects(window: "90")) ?? []
+        if !rows.contains(where: \.shown) { rows = (try? await store.behaviourEffects(window: "all")) ?? [] }
+        let settings = Dictionary(((try? await store.journalBehaviourSettings()) ?? []).map { ($0.id, $0) },
+                                  uniquingKeysWith: { _, b in b })
+        let symbols = Dictionary((await repo.journalBookEntries()).map { ($0.id, $0.symbol) }, uniquingKeysWith: { a, _ in a })
+        let language = Repository.journalLanguageTag
+
+        func look(_ key: String) -> BehaviourLook.Look {
+            let base = BehaviourLook.of(JournalAnswers.displayName(key, languageTag: "en", settings: settings))
+            let symbol = symbols[key.split(separator: ".").first.map(String.init) ?? key]
+            return BehaviourLook.Look(symbol: symbol ?? base.symbol, accent: base.accent, tint: base.tint)
+        }
+        movers = rows.filter { $0.shown && $0.kind == "occurrence" }.map {
+            Mover(row: $0, name: JournalAnswers.displayName($0.behaviourId, languageTag: language, settings: settings),
+                  look: look($0.behaviourId))
         }
 
-        // Outcome series: imported metricSeries ∪ the DailyMetric column fallback so an
-        // account-free (strap-only) user still gets effects — the exact contract InsightsView uses.
-        let mergedDays = repo.days
-        var byKey: [String: [String: Double]] = [:]
-        for key in outcomeKeys {
-            let s = await repo.series(key: key, source: "my-whoop")
-            var dict: [String: Double] = [:]
-            for row in s { dict[row.day] = row.value }
-            for d in mergedDays where dict[d.day] == nil {
-                if let v = Self.dailyOutcome(key: key, day: d) { dict[d.day] = v }
-            }
-            byKey[key] = dict
-        }
-
-        // Dose rows per dosed behaviour, under the dedicated dose source, keyed by the
-        // behaviour's storage key. A logged "yes" with no dose row reads as dose = 1
-        // (back-compatible), so we union the behaviour's logged days at dose 1 with any
-        // explicit dose rows (explicit wins).
-        var doseByBehaviour: [DosedBehavior: [String: Int]] = [:]
-        for behavior in DosedBehavior.allCases {
-            let key = Self.doseKey(for: behavior)
-            let rows = await repo.series(key: key, source: Self.doseSource)
-            var doses: [String: Int] = [:]
-            // Back-compat: any logged "yes" day for a matching journal question starts at dose 1.
-            for (question, days) in byBehaviour where Self.matches(behavior, question: question) {
-                for day in days { doses[day] = max(doses[day] ?? 0, 1) }
-            }
-            // Explicit dose rows override.
-            for row in rows { doses[row.day] = Int(row.value.rounded()) }
-            if !doses.isEmpty { doseByBehaviour[behavior] = doses }
-        }
-
-        // Build the dose cards from the engine (alcohol first, then caffeine).
+        // The per-unit cards, alcohol first, each on its usual outcome.
+        let latest = repo.days.max { $0.day < $1.day }
         var cards: [DoseCard] = []
         for behavior in DosedBehavior.allCases {
-            guard let doses = doseByBehaviour[behavior] else { continue }
             let outcomeName = DoseResponsePriors.defaultOutcome(for: behavior)
-            let outcomeKey = Self.outcomeKey(forEngineName: outcomeName)
-            let outcomeDays = byKey[outcomeKey] ?? [:]
-            guard let response = DoseResponseEngine.estimate(behavior: behavior,
-                                                             doseByDay: doses,
-                                                             outcomeByDay: outcomeDays) else { continue }
-            let latest = outcomeDays.keys.max().flatMap { outcomeDays[$0] }
-            cards.append(DoseCard(behavior: behavior, response: response, latestOutcome: latest))
+            let key = Self.outcomeKey(forEngineName: outcomeName)
+            guard let row = rows.first(where: { $0.behaviourId == behavior.rawValue && $0.outcome == key && $0.kind == "amount" }),
+                  let response = JournalInsights.doseResponse(row, outcomeName: outcomeName) else { continue }
+            let latestValue = key == "hrv" ? latest?.avgHrv : latest?.recovery
+            cards.append(DoseCard(behavior: behavior, response: response, latestOutcome: latestValue))
         }
-
-        self.behaviours = byBehaviour
-        self.controls = controlsByBehaviour
-        self.outcomeByKey = byKey
-        self.doseCards = cards
-        self.loaded = true
+        doseCards = cards
+        loaded = true
         rankFor(currentOutcome)
     }
 
-    /// Re-rank the mover feed for a (possibly new) outcome selection — cheap, no DB.
+    /// The movers for an outcome, clear ones first, then by size.
     func rankFor(_ outcome: Outcome) {
         currentOutcome = outcome
-        let outcomeDays = outcomeByKey[outcome.key] ?? [:]
-        ranked = EffectRanker.rank(behaviors: behaviours,
-                                   controls: controls,
-                                   outcomeByDay: outcomeDays,
-                                   outcome: outcome.outcomeName)
+        ranked = movers.filter { $0.row.outcome == outcome.key }
+            .sorted { ($0.clear ? 1 : 0, abs($0.cohensD)) > ($1.clear ? 1 : 0, abs($1.cohensD)) }
     }
 
-    // MARK: Static shaping helpers
-
-    /// The merged DailyMetric column backing an outcome key (strap-only fallback). sleep_performance
-    /// has no daily column, so it stays import-only — never seeded here (matches InsightsView).
-    private static func dailyOutcome(key: String, day d: DailyMetric) -> Double? {
-        switch key {
-        case "recovery": return d.recovery
-        case "hrv":      return d.avgHrv
-        case "rhr":      return d.restingHr.map(Double.init)
-        default:         return nil
-        }
-    }
-
-    /// The metricSeries key a DoseResponsePriors outcome NAME maps to ("Charge"→recovery, "HRV"→hrv).
+    /// The outcome key for a prior's outcome name ("Charge" is recovery, "HRV" is hrv).
     static func outcomeKey(forEngineName name: String) -> String {
         switch name {
         case "Charge": return "recovery"
@@ -658,24 +678,12 @@ final class InsightsHubViewModel: ObservableObject {
         }
     }
 
-    /// The dose storage key for a behaviour (its raw enum value — the stable, cross-platform key).
-    static func doseKey(for behavior: DosedBehavior) -> String { "dose_\(behavior.rawValue)" }
-
-    /// Whether a journal question is the dosed behaviour (so its yes-days back-fill dose = 1).
-    static func matches(_ behavior: DosedBehavior, question: String) -> Bool {
-        let q = question.lowercased()
-        switch behavior {
-        case .alcohol:  return q.contains("alcohol") || q.contains("drink")
-        case .caffeine: return q.contains("caffeine") || q.contains("coffee")
-        }
-    }
-
     // MARK: Dose card view-data
 
     struct DoseCard: Identifiable {
         let behavior: DosedBehavior
         let response: DoseResponse
-        /// The user's most recent outcome value (for the evening damage forecast anchor).
+        /// The wearer's most recent outcome value (for the evening what-if anchor).
         let latestOutcome: Double?
 
         var id: String { behavior.rawValue }
@@ -693,58 +701,50 @@ final class InsightsHubViewModel: ObservableObject {
             case .caffeine: return "cup.and.saucer.fill"
             }
         }
-        /// The unit shown in copy ("drink" / "later step").
+        /// One unit in copy: a drink, or 100 mg of caffeine.
         var unitNoun: String {
             switch behavior {
             case .alcohol:  return String(localized: "drink")
-            case .caffeine: return String(localized: "later step")
+            case .caffeine: return String(localized: "100 mg")
             }
         }
-        /// The plural-ish label used in "N of your X days".
+        /// The label used in "N of your X days".
         var unitLabel: String {
             switch behavior {
             case .alcohol:  return String(localized: "drink")
-            case .caffeine: return String(localized: "late-caffeine")
+            case .caffeine: return String(localized: "caffeine")
             }
         }
-        var timingProxy: Bool { behavior == .caffeine }
 
         /// Outcome units suffix for the forecast tiles.
-        var outcomeSuffix: String { outcomeName == "HRV" ? " ms" : "%" }
-        /// Clamp ceiling for the projected outcome (Charge/Rest are 0–100; HRV uncapped-ish).
+        var outcomeSuffix: String { outcomeName == "HRV" ? " ms" : UnitFormatter.percentSuffix }
+        /// Clamp ceiling for the projected outcome (Charge/Rest are 0 to 100; HRV is open).
         var outcomeCeiling: Double { outcomeName == "HRV" ? 400 : 100 }
 
         var forecastOverline: String {
             switch behavior {
             case .alcohol:  return String(localized: "Tonight\u{2019}s forecast")
-            case .caffeine: return String(localized: "Timing forecast")
+            case .caffeine: return String(localized: "Caffeine forecast")
             }
         }
 
-        /// The dose choices the evening stepper offers (0/1/2/3 → 0…maxCurveDose).
+        /// The steps the evening stepper offers (0 to maxCurveDose drinks or hundreds of mg).
         var doseChoices: [Int] { Array(0...DoseResponseEngine.maxCurveDose) }
         func doseChoiceLabel(_ d: Int) -> String {
+            let top = d >= DoseResponseEngine.maxCurveDose
             switch behavior {
-            case .alcohol:  return d >= DoseResponseEngine.maxCurveDose ? "\(d)+" : "\(d)"
-            case .caffeine:
-                // Timing buckets, not counts.
-                switch d {
-                case 0: return String(localized: "AM")
-                case 1: return String(localized: "Noon")
-                case 2: return String(localized: "2pm+")
-                default: return String(localized: "Eve")
-                }
+            case .alcohol:  return top ? "\(d)+" : "\(d)"
+            case .caffeine: return top ? "\(d * 100)+" : "\(d * 100)"
             }
         }
-        /// The whole dose phrase for forecast copy (alcohol counts; caffeine keeps the bare bucket
-        /// number). Whole-string keys per variant, never a stitched "+ drinks" suffix.
+        /// The whole step phrase for forecast copy, one key per variant.
         func stepLabel(_ d: Int) -> String {
+            let top = d >= DoseResponseEngine.maxCurveDose
             switch behavior {
             case .alcohol:
-                return d >= DoseResponseEngine.maxCurveDose ? String(localized: "\(d)+ drinks")
-                                                            : String(localized: "\(d) drinks")
+                return top ? String(localized: "\(d)+ drinks") : String(localized: "\(d) drinks")
             case .caffeine:
-                return "\(d)"
+                return top ? String(localized: "\(d * 100)+ mg caffeine") : String(localized: "\(d * 100) mg caffeine")
             }
         }
     }
@@ -767,3 +767,43 @@ private func hubPreviewRepo() -> Repository {
         .preferredColorScheme(.dark)
 }
 #endif
+
+/// What a journal question is about, read from its words, so its coach card gets a fitting picture and
+/// colour. Unknown questions get a neutral journal look rather than a guess.
+enum BehaviourLook {
+    struct Look { let symbol: String; let accent: String; let tint: Color }
+
+    static func of(_ question: String) -> Look {
+        let q = question.lowercased()
+        func has(_ words: String...) -> Bool { words.contains { q.contains($0) } }
+        if has("caffeine", "coffee", "koffein", "kaffee") { return Look(symbol: "cup.and.saucer.fill", accent: "moon.fill", tint: StrandPalette.metricAmber) }
+        if has("alcohol", "alkohol", "wine", "beer", "drink") { return Look(symbol: "wineglass.fill", accent: "moon.zzz.fill", tint: StrandPalette.metricRose) }
+        if has("stress") { return Look(symbol: "cloud.bolt.fill", accent: "wind", tint: StrandPalette.metricCyan) }
+        if has("screen", "phone", "bildschirm") { return Look(symbol: "iphone", accent: "moon.fill", tint: .indigo) }
+        if has("sauna", "hot") { return Look(symbol: "flame.fill", accent: "drop.fill", tint: StrandPalette.effortColor) }
+        if has("meal", "eat", "food", "essen", "dinner") { return Look(symbol: "fork.knife", accent: "clock.fill", tint: .orange) }
+        if has("exercise", "workout", "train", "sport", "run") { return Look(symbol: "figure.run", accent: "bolt.fill", tint: StrandPalette.chargeColor) }
+        if has("sick", "ill", "krank", "unwell") { return Look(symbol: "cross.case.fill", accent: "thermometer.medium", tint: .red) }
+        if has("travel", "reise", "flight") { return Look(symbol: "airplane", accent: "globe.europe.africa.fill", tint: .blue) }
+        if has("meditat", "breath", "atem", "relax") { return Look(symbol: "wind", accent: "leaf.fill", tint: .teal) }
+        if has("sun", "outside", "outdoor", "daylight") { return Look(symbol: "sun.max.fill", accent: "leaf.fill", tint: .yellow) }
+        if has("water", "hydrat", "wasser") { return Look(symbol: "drop.fill", accent: "sparkle", tint: .cyan) }
+        if has("sleep", "nap", "bed", "schlaf") { return Look(symbol: "moon.zzz.fill", accent: "star.fill", tint: StrandPalette.restColor) }
+        return Look(symbol: "book.closed.fill", accent: "pencil", tint: StrandPalette.metricPurple)
+    }
+}
+
+/// How many days stand behind a with/without comparison, in words rather than a statistician's "n = 5": the
+/// days with the habit and the days without it. Shared by every What works card so they say it one way.
+enum EffectDayCounts {
+    /// "5 days with, 37 without".
+    static func phrase(with: Int, without: Int) -> String {
+        with == 1 ? String(localized: "1 day with, \(without) without")
+            : String(localized: "\(with) days with, \(without) without")
+    }
+
+    /// "5 days" for a tile caption that already says with or without.
+    static func days(_ n: Int) -> String {
+        n == 1 ? String(localized: "1 day") : String(localized: "\(n) days")
+    }
+}

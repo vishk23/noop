@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import StrandDesign
 
 // MARK: - Reorderable Today sections (#today-layout)
 //
@@ -23,19 +24,31 @@ import SwiftUI
 /// One reorderable Today section. The rawValue is the stable persisted identifier — keep it byte-identical
 /// to the Android `TodaySection` enum so a backup/restore reads the same layout on either OS.
 enum TodaySection: String, CaseIterable, Identifiable {
+    case coach
     case hero
     case liveSession
     case synthesis
+    /// Goals: where each one stands, and what there is to tick off today — ONE card. It was briefly
+    /// split into `goals` + `goalActions`, which put two cards about the same subject on top of each
+    /// other; the actions live back inside this section.
+    case goals
     case keyMetrics
+    /// Strength and cardio load against the wearer's usual, one quiet scale per lane. Sits under Key
+    /// Metrics in the default order, so an existing saved order gains it there (`decodeOrder`).
+    case trainingLoad
+    /// Today's energy: basal, active, total burn and where the day is heading — one card rather
+    /// than the six tiles the individual figures would otherwise need.
+    case energy
     case workouts
     case heartRate
     case recoveryVitals
     case yourCards
     case menstrualCycle
     case journal
+    case dataSources
     /// Cards hosted from the Trends / Sleep tabs (#today-hosted-cards). Renders the `HostedCardPrefs`
     /// selection in order; empty (and effectively invisible) until the user adds a card in Customise.
-    /// Appended LAST so `decodeOrder`'s back-fill lands it predictably for existing saved orders.
+    /// Appended last so `decodeOrder`'s back-fill lands it predictably for existing saved orders.
     case addedCards
 
     var id: String { rawValue }
@@ -43,26 +56,54 @@ enum TodaySection: String, CaseIterable, Identifiable {
     /// The section's display label in the Arrange sheet — matches the Android `TodaySection.title`.
     var title: String {
         switch self {
+        case .coach:          return String(localized: "Coach")
         case .hero:           return String(localized: "Charge / Effort / Rest")
         case .liveSession:    return String(localized: "Start session")
-        case .synthesis:      return String(localized: "Synthesis")
+        // The rawValue `synthesis` is the PERSISTED key in `today.sectionOrder`, and unknown tokens are
+        // dropped on load — renaming the case would silently reset the saved layout of every user who
+        // ever reordered Today. Only the LABEL follows the card's new name.
+        case .synthesis:      return String(localized: "Momentum")
+        case .goals:          return String(localized: "Goals")
         case .keyMetrics:     return String(localized: "Key Metrics")
+        case .trainingLoad:   return String(localized: "Training Load")
+        case .energy:         return String(localized: "Energy")
         case .workouts:       return String(localized: "Workouts")
         case .heartRate:      return String(localized: "Heart Rate")
         case .recoveryVitals: return String(localized: "Recovery Vitals")
         case .yourCards:      return String(localized: "Your Cards")
         case .menstrualCycle: return String(localized: "Menstrual Cycle")
         case .journal:        return String(localized: "Journal")
+        case .dataSources:    return String(localized: "Data Sources")
         case .addedCards:     return String(localized: "Added Cards")
         }
     }
 
     /// The original, hard-coded section order — the default when the layout isn't customised. The journal
-    /// widget (#656) is last by default, where it was first added, above the data-sources card.
+    /// widget (#656) sits above the data-sources card, which is last. Coach leads the list — the same spot
+    /// its full-width banner has always held on classic Today, before the hero scores.
     static let defaultOrder: [TodaySection] = [
-        .hero, .liveSession, .synthesis, .keyMetrics, .workouts, .heartRate, .recoveryVitals, .yourCards,
-        .menstrualCycle, .journal, .addedCards,
+        .coach, .hero, .liveSession, .synthesis, .goals, .keyMetrics, .trainingLoad, .energy, .workouts, .heartRate, .recoveryVitals,
+        .yourCards, .menstrualCycle, .journal, .dataSources, .addedCards,
     ]
+
+    /// Sections hidden by default on a new/never-customised install: none. The redesign originally
+    /// decluttered Heart Rate, Recovery Vitals, Your Cards and Data Sources off the home screen by default;
+    /// that default was reverted (product decision) so a fresh install shows every section, matching the
+    /// classic Today. Not a removal of the feature — the Arrange sheet still lets a user hide any section,
+    /// and the stored `today.hiddenSections` string remains authoritative once set (an empty string = nothing
+    /// hidden, same as this default), so existing users who already hid sections keep that choice untouched.
+    static let defaultHidden: Set<TodaySection> = []
+
+    /// UX hierarchy: "major" sections (the hero scores, the Synthesis verdict, the Key Metrics grid, and
+    /// the Recovery Vitals) carry more visual weight and get extra breathing room above them, while minor
+    /// sections (workouts, HR, journal, data sources) sit tighter. This drives the graduated spacing in
+    /// LiquidTodayView's section stack so the screen reads in clear groups instead of a uniform dense list.
+    var isMajorSection: Bool {
+        switch self {
+        case .hero, .synthesis, .goals, .keyMetrics, .recoveryVitals: return true
+        default: return false
+        }
+    }
 }
 
 /// Display-only persistence for the Today section order and visibility. The order registry always contains
@@ -70,7 +111,8 @@ enum TodaySection: String, CaseIterable, Identifiable {
 enum TodayLayoutPrefs {
     /// UserDefaults key — a comma-joined list of `TodaySection` rawValues in display order.
     static let orderKey = "today.sectionOrder"
-    /// UserDefaults key — a comma-joined list of explicitly hidden `TodaySection` rawValues.
+    /// UserDefaults key — a comma-joined list of explicitly hidden `TodaySection` rawValues. Unset means
+    /// nothing is hidden, same as an explicit empty string.
     static let hiddenKey = "today.hiddenSections"
 
     /// Encode an ordered section list into the stored comma-joined string.

@@ -1,28 +1,23 @@
 package com.noop.data
 
-import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
-import androidx.room.Query
-import androidx.room.Transaction
-import androidx.room.Update
-import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 /** Kept as one compile-time constant so Room and the plain-JVM SQLite regression test execute the exact
- * same statement. Swift's twin lives in WhoopStore.analysisFingerprint(). */
+ * same statement. Swift's twin lives in WhoopStore.analysisFingerprint(). Every raw stream is a WITHOUT
+ * ROWID table since core migrations v100 to v111 (`CompactSampleLayout`), so its frontier is the
+ * trigger-kept insert counter in `rawStreamCounter`, seeded with the old MAX(rowid). */
 internal const val ANALYSIS_FINGERPRINT_SQL =
     "SELECT 'v5|' || " +
         "'h' || (SELECT COUNT(*) FROM hrSample) || ':' || (SELECT COALESCE(MAX(ts), 0) FROM hrSample) || '|' || " +
-        "'p' || (SELECT COALESCE(MAX(rowid), 0) FROM ppgHrSample) || '|' || " +
-        "'r' || (SELECT COALESCE(MAX(rowid), 0) FROM rrInterval) || '|' || " +
-        "'x' || (SELECT COALESCE(MAX(rowid), 0) FROM respSample) || '|' || " +
-        "'g' || (SELECT COALESCE(MAX(rowid), 0) FROM gravitySample) || '|' || " +
-        "'s' || (SELECT COALESCE(MAX(rowid), 0) FROM sleepStateSample) || '|' || " +
-        "'e' || (SELECT COALESCE(MAX(rowid), 0) FROM event) || '|' || " +
-        "'o' || (SELECT COALESCE(MAX(rowid), 0) FROM spo2Sample) || '|' || " +
-        "'t' || (SELECT COALESCE(MAX(rowid), 0) FROM skinTempSample) || '|' || " +
-        "'z' || (SELECT COALESCE(MAX(rowid), 0) FROM stepSample) || " +
+        "'p' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'ppgHrSample') || '|' || " +
+        "'r' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'rrInterval') || '|' || " +
+        "'x' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'respSample') || '|' || " +
+        "'g' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'gravitySample') || '|' || " +
+        "'s' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'sleepStateSample') || '|' || " +
+        "'e' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'event') || '|' || " +
+        "'o' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'spo2Sample') || '|' || " +
+        "'t' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'skinTempSample') || '|' || " +
+        "'z' || (SELECT COALESCE(MAX(inserted), 0) FROM rawStreamCounter WHERE tableName = 'stepSample') || " +
         "'|w5' || (SELECT COUNT(*) FROM rrInterval WHERE srcChannel = 5 AND (tsSuspect IS NULL OR tsSuspect <> 1)) || " +
         "'|w7' || (SELECT COUNT(*) FROM rrInterval WHERE srcChannel = 7 AND (tsSuspect IS NULL OR tsSuspect <> 1)) || " +
         "'|tagged' || (SELECT COUNT(*) FROM rrInterval WHERE srcChannel IN (5, 6, 7)) || " +
@@ -362,18 +357,6 @@ interface WhoopDao : DeviceRegistryDao {
     suspend fun insertV18Aux(rows: List<V18AuxSampleEntity>): List<Long>
 
     /**
-     * The durable in-band `@82` SpO2 percentages (v34 / MIGRATION_33_34), forked out of the SAME v18 aux
-     * records `insertV18Aux` banks. IGNORE keeps the FIRST-seen value for a second, matching every other
-     * per-second stream's dedupe rule and making a re-offload of the same window idempotent. Swift twin:
-     * the `ON CONFLICT(deviceId, ts) DO NOTHING` insert in `StreamStore.insert`.
-     *
-     * There is deliberately NO prune query beside this one: unlike `v18AuxSample` this table is never
-     * swept, which is the entire reason it exists.
-     */
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertSpo2Pct(rows: List<Spo2PctSampleEntity>): List<Long>
-
-    /**
      * Bound the PPG waveform table to the newest [keep] rows for [deviceId] (#1911 rolling retention).
      * Same shape as [pruneV18Aux] below, and deliberately the same NEWEST-N semantic rather than an
      * age-based delete: see `WhoopRepository.PPG_WAVEFORM_RETENTION_ROWS`. Swift twin: the DELETE at the
@@ -574,6 +557,9 @@ interface WhoopDao : DeviceRegistryDao {
     @Upsert
     suspend fun upsertAppleDaily(rows: List<AppleDaily>)
 
+    @Upsert
+    suspend fun upsertAppleStepHours(rows: List<AppleStepHour>)
+
     // MARK: - Range reads (ORDER BY ts ASC, inclusive [from, to], limited)
 
     /** COALESCE union (#172/#219 parity with Swift's hrSamples): the measured `hrSample` is
@@ -665,20 +651,6 @@ interface WhoopDao : DeviceRegistryDao {
     )
     suspend fun v18AuxSamples(deviceId: String, from: Long, to: Long, limit: Int):
         List<V18AuxSampleEntity>
-
-    /**
-     * The durable in-band `@82` SpO2 percentages in [from, to] (ascending). Unlike [v18AuxSamples] this
-     * reaches back over the WHOLE recorded history — `spo2PctSample` is never pruned, while the aux table
-     * it is forked from is capped at ~7 days. Empty on a WHOOP 4.0 (no v18 aux stream) and for any window
-     * offloaded before MIGRATION_33_34. Values are RAW in-band bytes; run grouping and acquisition-ramp
-     * trimming are the CALLER's policy. Swift twin: `WhoopStore.spo2PctSamples`.
-     */
-    @Query(
-        "SELECT * FROM spo2PctSample WHERE deviceId = :deviceId AND ts >= :from AND ts <= :to " +
-            "ORDER BY ts ASC LIMIT :limit"
-    )
-    suspend fun spo2PctSamples(deviceId: String, from: Long, to: Long, limit: Int):
-        List<Spo2PctSampleEntity>
 
     /** Aggregate HR over a window (one indexed (deviceId,ts) range scan — no row materialisation,
      *  no [hrSamples] LIMIT truncation). Backs the imported-workout HR fallback (#77).
@@ -1232,6 +1204,12 @@ interface WhoopDao : DeviceRegistryDao {
     @Query("UPDATE workout SET deviceId = :to WHERE deviceId = :from AND source = :source")
     suspend fun reassignWorkoutsBySource(from: String, to: String, source: String)
 
+    @Query("SELECT * FROM journal ORDER BY deviceId, day, question")
+    suspend fun legacyJournalInputs(): List<JournalEntry>
+
+    @Query("SELECT * FROM metricSeries WHERE deviceId = 'hydration' AND `key` IN ('hydration', 'hydrationImported') ORDER BY day, `key`")
+    suspend fun legacyHydrationInputs(): List<MetricSeriesRow>
+
     // MARK: - Journal / workouts / Apple-Health reads (mirror JournalWorkoutAppleCache.swift, v8)
 
     /**
@@ -1450,7 +1428,6 @@ interface WhoopDao : DeviceRegistryDao {
     @Query("SELECT COUNT(*) FROM ppgWaveformSample") suspend fun countPpgWaveform(): Int
     @Query("SELECT COUNT(*) FROM ecgWaveformSample") suspend fun countEcgWaveform(): Int
     @Query("SELECT COUNT(*) FROM v18AuxSample") suspend fun countV18Aux(): Int
-    @Query("SELECT COUNT(*) FROM spo2PctSample") suspend fun countSpo2Pct(): Int
     @Query("SELECT COUNT(*) FROM respSample") suspend fun countResp(): Int
     @Query("SELECT COUNT(*) FROM gravitySample") suspend fun countGravity(): Int
 
@@ -1518,13 +1495,6 @@ interface WhoopDao : DeviceRegistryDao {
 
     @Query("DELETE FROM v18AuxSample WHERE ts < :minTs OR ts > :maxTs")
     suspend fun pruneV18AuxByTs(minTs: Long, maxTs: Long): Int
-
-    // The durable SpO2 percentages are keyed by the SAME type-47 `ts` as every stream above and are
-    // forked from the same records, so a bad-clock strap garbages them identically. They are never
-    // pruned on age, so an unhealed out-of-bounds row here would persist FOREVER rather than rolling off
-    // — which makes the heal more important here, not less. Swift twin: TimestampHeal.rawTables.
-    @Query("DELETE FROM spo2PctSample WHERE ts < :minTs OR ts > :maxTs")
-    suspend fun pruneSpo2PctByTs(minTs: Long, maxTs: Long): Int
 
     @Query("DELETE FROM event WHERE ts < :minTs OR ts > :maxTs")
     suspend fun pruneEventByTs(minTs: Long, maxTs: Long): Int

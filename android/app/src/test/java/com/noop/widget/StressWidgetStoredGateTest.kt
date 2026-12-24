@@ -138,18 +138,21 @@ class StressWidgetStoredGateTest {
         assertEquals(at(nowMs), at(nowMs))
     }
 
+    /** A source file by its path from the repository root, found from an Android path. */
+    private fun source(path: String): String {
+        val userDir = File(System.getProperty("user.dir") ?: ".")
+        val root = listOf(userDir, File(userDir, ".."), File(userDir, "../.."))
+            .firstOrNull { File(it, "android/app/src/main/java/com/noop/widget/StressWidgetRefresh.kt").isFile }
+            ?: error("could not locate the repo root from ${userDir.absolutePath}")
+        return File(root, path).readText()
+    }
+
     /**
      * Source tripwires for the two gates that cannot be reached from a JVM test: the worker's is behind
      * a Context and a NoopApplication, the screen's is inside a Compose LaunchedEffect. Both compile
      * perfectly well with the narrow witness, which is how they came to disagree with the read.
      */
-    @Test fun everyStressGateUsesTheUnionWitness() {
-        val userDir = File(System.getProperty("user.dir") ?: ".")
-        val root = listOf(userDir, File(userDir, ".."), File(userDir, "../.."))
-            .firstOrNull { File(it, "Strand/Data/StressDayCurve.swift").isFile }
-            ?: error("could not locate the repo root from ${userDir.absolutePath}")
-        fun source(path: String) = File(root, path).readText()
-
+    @Test fun everyAndroidStressGateUsesTheUnionWitness() {
         val screen = source("android/app/src/main/java/com/noop/ui/StressScreen.kt")
         val worker = source("android/app/src/main/java/com/noop/widget/StressWidgetRefresh.kt")
 
@@ -170,11 +173,15 @@ class StressWidgetStoredGateTest {
                 source(path).contains("hrFingerprintWindow("),
             )
         }
+    }
 
-        // The Apple producer is the documented twin of StressWidgetProducer and guards the same union
-        // reads. Its witness used to be a union SUM, one count and one max across the ids, which holds
-        // steady when the window's composition changes without its totals changing. Asserted from here
-        // because this is the suite that runs on every push; the Swift side has no JVM reach of its own.
+    /**
+     * The Apple producer is the documented twin of StressWidgetProducer and guards the same union
+     * reads. Its witness used to be a union SUM, one count and one max across the ids, which holds
+     * steady when the window's composition changes without its totals changing. Excluded with the retired
+     * parity checks (app/build.gradle.kts); the Android gates are the test above.
+     */
+    @Test fun theAppleProducerUsesTheUnionWitness() {
         val appleProducer = source("Strand/Data/StressDayCurve.swift")
         assertTrue(
             "the Apple producer must gate on the per-id union witness",

@@ -1,5 +1,10 @@
 package com.noop.ui
 
+import com.noop.notif.NotifPrefs
+
+import com.noop.core.CoreHevyImport
+import com.noop.core.CoreSourceRefresh
+import kotlinx.coroutines.async
 import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
@@ -7,30 +12,25 @@ import androidx.lifecycle.viewModelScope
 import com.noop.NoopApplication
 import com.noop.alarm.SmartAlarmScheduler
 import com.noop.alarm.SmartAlarmStore
+import com.noop.alarm.SystemAlarmFollower
+import com.noop.core.CoreAlarm
 import com.noop.alarm.WindDownScheduler
 import com.noop.alarm.WindDownStore
 import com.noop.analytics.AnalyticsEngine
 import com.noop.analytics.Baselines
 import com.noop.analytics.ChargeBaselines
 import com.noop.analytics.IllnessSignalEngine
-import com.noop.analytics.IllnessWatch
-import com.noop.analytics.IntelligenceEngine
-import com.noop.analytics.IntelligencePersistence
 import com.noop.analytics.DayCycleIntelligenceIntegration
 import com.noop.analytics.CircadianEngine
 import com.noop.analytics.V5HealthSignals
-import com.noop.analytics.RegistryDayOwnerSource
 import com.noop.analytics.RestScorer
 import com.noop.analytics.RouteMath
 import com.noop.analytics.SleepMark
 import com.noop.analytics.SleepMarkType
 import com.noop.analytics.Sport
-import com.noop.analytics.Calories
 import com.noop.analytics.StrainScorer
 import com.noop.analytics.UserProfile
 import com.noop.analytics.WorkoutSport
-import com.noop.location.GpsSession
-import kotlinx.coroutines.Job
 import com.noop.ble.HrBroadcaster
 import com.noop.ble.LiveState
 import com.noop.ble.PuffinExperiment
@@ -42,20 +42,19 @@ import com.noop.data.CycleTrackingStore
 import com.noop.data.HrSample
 import com.noop.data.WhoopRepository
 import com.noop.data.WorkoutRow
-import com.noop.ingest.ActivityFileImporter
 import com.noop.ingest.HealthConnectImporter
 import com.noop.ble.WhoopBleClient
 import com.noop.ingest.HealthConnectWriter
-import com.noop.ingest.LiftingImporter
 import com.noop.notif.IllnessAlertNotifier
 import com.noop.notif.ScheduledReportNotifier
 import com.noop.notif.StrainTargetNotifier
-import com.noop.notif.ScheduledReportPolicy
 import com.noop.notif.scorePctOrNull
 import com.noop.protocol.CommandNumber
 import com.noop.widget.WidgetSnapshot
 import com.noop.widget.WidgetSnapshotStore
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -64,12 +63,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -154,21 +158,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** All paired devices (oldest first), read fresh. The screen re-reads after every mutation. */
     suspend fun pairedDevices(): List<com.noop.data.PairedDeviceRow> = noopApp.deviceRegistry.all()
 
-    /** Resolve a displayed score's storage namespace back to its input provider. Missing provenance on
-     *  a legacy computed row returns null rather than guessing from the computed namespace. */
-    internal suspend fun scoreInputProvider(
-        resolvedSource: String,
-        day: String,
-        metricKey: String,
-    ): ScoreInputProvider? {
-        val sourceId = if (resolvedSource.endsWith("-noop")) {
-            repository.scoreInputSource(resolvedSource, day, metricKey) ?: return null
-        } else {
-            resolvedSource
-        }
-        val brand = noopApp.deviceRegistry.all().firstOrNull { it.id == sourceId }?.brand
-        return ScoreInputProvider(sourceId, brand)
-    }
 
     /** Add (or update) a paired device. */
     suspend fun addPairedDevice(row: com.noop.data.PairedDeviceRow) = noopApp.deviceRegistry.add(row)
@@ -183,6 +172,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             refreshActiveDeviceName()
         }
     }
+
+    /** Setup ended with the watch chosen: register it and switch to it where the core allows. */
+    fun chooseWatchFromSetup() {
+        viewModelScope.launch {
+            val active = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.noop.core.CoreHealthPlatform.chooseInSetup()
+            }
+            if (active) setActiveDevice(com.noop.core.CoreHealthPlatform.DEVICE_ID)
+        }
+    }
+
+    /**
+     * One WHOOP entry (fork): pair a WHOOP from the Forge page or the classic wizard. [replaces] true asks
+     * the core to let this strap take over the one WHOOP entry; it answers false when there is none to
+     * take over (a forgotten entry), and then the strap gets its own row, as a second person's strap
+     * always does. Pairing outlives the page: the page closes as soon as the strap is picked.
+     */
+    fun registerWhoopInBackground(device: com.noop.data.PairedDeviceRow, replaces: Boolean,
+                                  makeActive: Boolean) {
+        viewModelScope.launch {
+            val took = replaces && takeOverWhoopEntry(
+                peripheralId = device.peripheralId ?: "", model = device.model,
+                nickname = device.nickname, makeActive = makeActive,
+            )
+            if (took) {
+                ble.externalLog("One WHOOP: the paired strap now backs the WHOOP entry")
+            } else {
+                registerDevice(device, makeActive)
+            }
+        }
+    }
+
+    /**
+     * The strap log for the share sheet, with its progress. On the view model's scope, not a screen's: a screen
+     * that recomposed away cancelled the share (testers saw "The coroutine scope left the composition").
+     */
+    val strapLog = LogBuilder(viewModelScope)
+
+    fun shareStrapLog(context: android.content.Context) = strapLog.shareLog(context) { ble.exportLogText() }
 
     /** The active band's display name (nickname, else collapsed brand+model), surfaced on the Live screen
      *  (MW-6). Null until the first registry read resolves; falls back to "WHOOP" in the UI when null. */
@@ -285,6 +313,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val devices = runCatching { noopApp.deviceRegistry.all() }.getOrDefault(emptyList())
         noopApp.deviceRegistry.archive(id)
         if (com.noop.ble.SourceCoordinator.isWhoop(id, devices)) ble.releaseStrap()
+        // Forgetting the active device leaves the published name naming a row that is gone.
+        refreshActiveDeviceName()
     }
 
     /** Rename a device (blank clears the nickname → falls back to brand+model). */
@@ -294,7 +324,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Permanently delete all of a device's recorded data (its registry row is kept). */
     suspend fun deletePairedDeviceData(id: String) {
         if (com.noop.testcentre.ImuSessionFileStore(getApplication()).deleteDevice(id))
-            noopApp.deviceRegistry.deleteDeviceData(id)
+            runCatching { noopApp.deviceRegistry.deleteDeviceData(id) }
     }
 
     /** Permanently forget a device: wipe all its recorded data AND remove its registry entry, so a
@@ -302,7 +332,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  re-activated or data-wiped, never purged — #1193). Twin of Swift `DeviceRegistry.forget`. */
     suspend fun forgetPairedDevice(id: String) {
         if (com.noop.testcentre.ImuSessionFileStore(getApplication()).deleteDevice(id))
-            noopApp.deviceRegistry.forget(id)
+            runCatching { noopApp.deviceRegistry.forget(id) }
     }
 
     /**
@@ -443,6 +473,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         addPairedDevice(device)
         if (makeActive) setActiveDevice(device.id)
     }
+
+    /**
+     * One WHOOP entry (fork): a paired WHOOP that REPLACES the previous strap takes over the one WHOOP
+     * entry instead of becoming a second card, so replacing a strap never splits the list or the history.
+     * The rule is the core's (`WhoopRowFold.takeOver`, the same the Apple wizard calls); here only the
+     * live link follows. False when there is no WHOOP entry to take over (it was forgotten), and the
+     * caller registers the strap's own row as before.
+     *
+     * Extra WHOOP entries are NOT merged here: merging moves data for good, so it only runs from the
+     * Devices offer, after a typed confirmation and a backup.
+     */
+    suspend fun takeOverWhoopEntry(peripheralId: String, model: String, nickname: String?,
+                                   makeActive: Boolean): Boolean {
+        val outcome = withContext(Dispatchers.IO) {
+            com.noop.core.CoreDeviceData.takeOver(peripheralId, model, nickname, makeActive)
+        }
+        if (outcome == null || !outcome.took) return false
+        // Same id, another strap: no active-device change fires, so the link is re-pointed by hand.
+        // Otherwise the core promoted the row and the coordinator just follows that change.
+        if (outcome.retarget) {
+            noopApp.sourceCoordinator.retargetActiveWhoop()
+        } else if (makeActive) {
+            noopApp.sourceCoordinator.reconcileActiveDevice(WhoopBleClient.DEFAULT_DEVICE_ID)
+        }
+        // Both branches, not one: a takeover always changes which strap the active row names, and the
+        // re-target branch is the ordinary case (the WHOOP entry was already active). Refreshing only in
+        // the other branch left the published name on its old value for the rest of the process, and the
+        // screens that read it then said "connect a wearable" while the strap was streaming.
+        refreshActiveDeviceName()
+        return true
+    }
+
+    /**
+     * More than one WHOOP answered a scan this install names no strap for, so nothing connected and the
+     * wearer picks (`StrapClaim`). Null whenever there is nothing to ask, which is every ordinary scan.
+     */
+    val strapChoice: StateFlow<com.noop.ble.WhoopBleClient.StrapQuestion?> = ble.strapChoice
+
+    /**
+     * Pair the strap the wearer picked out of that question. It takes over the one WHOOP entry, exactly
+     * as a strap picked in the Add-a-device wizard does, so the entry names this strap from now on and
+     * the scan stops asking. The core falls back to a row of its own when there is no entry to take over.
+     */
+    fun pickStrap(model: WhoopModel, strap: com.noop.ble.WhoopBleClient.DiscoveredWhoop) {
+        ble.clearStrapChoice()
+        // The row is built by the one builder the pairing screens use (`forgeWhoopRow`), not by hand: a
+        // second copy of "what a WHOOP row looks like" drifts from the first, and this one already had a
+        // blank advertised name reaching the nickname instead of falling back to brand and model.
+        registerWhoopInBackground(
+            com.noop.ui.forge.forgeWhoopRow(strap, model, System.currentTimeMillis() / 1000),
+            replaces = true, makeActive = true,
+        )
+    }
+
+    /** Put the question away without naming a strap. Nothing connects until one is named: falling back
+     *  to the loudest strap is the behaviour the question exists to end. */
+    fun dismissStrapChoice() { ble.clearStrapChoice() }
+
+    /** One WHOOP entry: whether the Devices screen offers to merge extra WHOOP entries, and which strap
+     *  would stay connected. Read from the core, which decides it for both platforms. */
+    suspend fun whoopMergeOffer(): com.noop.core.CoreDeviceData.MergeOffer? = withContext(Dispatchers.IO) {
+        com.noop.core.CoreDeviceData.mergeOffer()
+    }
+
+    /** One WHOOP entry: how far a running merge has got. Lives on the application, so leaving the Devices
+     *  screen does not stop it. */
+    val whoopMerge: StateFlow<WhoopMergeRunner.State> get() = noopApp.whoopMerge.state
+
+    /** The name of the safety copy the next merge writes, so a picked destination carries the same one. */
+    fun whoopMergeBackupName(): String = noopApp.whoopMerge.backupName()
+
+    /** Start the merge. [backup] writes the full `.noopbak` first; nothing moves if it fails. */
+    fun startWhoopMerge(backup: WhoopMergeRunner.Backup) = noopApp.whoopMerge.start(backup)
 
     /**
      * Store the 16-byte Oura application install key for a ring (keyed by its registry device id) in the
@@ -593,7 +696,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // Cycle awareness (v5 skin-temp suite) — OPT-IN, default OFF (manual-first). Declared BEFORE init for
     // the same reason as _illnessWatchEnabled: the recentDays collector reads it on its synchronous first
-    // (cached) emission. Gates whether CyclePhaseEngine actually classifies in the v5 analytics pass.
+    // (cached) emission. Gates whether CycleTypes actually classifies in the v5 analytics pass.
     private val _cycleAwarenessHidden = MutableStateFlow(NoopPrefs.cycleAwarenessHidden(appContext))
     /** #hide-cycle: the user's "not for me" opt-out (never age-based). Twin of iOS AppModel.cycleAwarenessHidden. */
     val cycleAwarenessHidden: StateFlow<Boolean> = _cycleAwarenessHidden.asStateFlow()
@@ -643,6 +746,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // the default time. Declared above init for the same #84 reason. Empty = no overrides (pre-#554).
     private val _smartAlarmDayOverrides = MutableStateFlow(NoopPrefs.smartAlarmDayOverrides(appContext))
     val smartAlarmDayOverrides: StateFlow<Map<Int, Int>> = _smartAlarmDayOverrides.asStateFlow()
+    // "Use the phone's alarm" (`PhoneAlarmFollow`): the strap alarm follows the phone's own next alarm instead of the
+    // schedule above. Declared above init for the same #84 reason: the bond collector reconciles on its first emission.
+    private val _smartAlarmFollowsPhone = MutableStateFlow(NoopPrefs.smartAlarmFollowsPhone(appContext))
+    val smartAlarmFollowsPhone: StateFlow<Boolean> = _smartAlarmFollowsPhone.asStateFlow()
+    /** Outlives [viewModelScope]: a dropped alarm write is reconciled through the process's Bluetooth client after the
+     *  screens are gone, and a change made just before closing the app still reaches the strap. Declared above the init
+     *  block, whose bond collector uses it at once. */
+    private val strapAlarmScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** Numbers the requests of [reconcileStrapAlarm]. Main thread only. */
+    private var strapAlarmRequests = 0
+    /** The phone alarm the strap follows (epoch seconds), as `SystemAlarmFollower` last kept it; null when none. */
+    private val _followedPhoneAlarmEpochSec = MutableStateFlow(NoopPrefs.followedPhoneAlarmEpochSec(appContext))
+    val followedPhoneAlarmEpochSec: StateFlow<Long?> = _followedPhoneAlarmEpochSec.asStateFlow()
 
     // HR-zone haptic coaching (persisted; zone-based, mirrors macOS AppModel.coachZone). Buzzes when you
     // climb into the top zone (ease off) and — if the recovery buzz is on — when you drop back to Zone 1.
@@ -655,10 +771,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _zoneCoachRecovery = MutableStateFlow(NoopPrefs.zoneCoachRecovery(appContext))
     /** Whether to also buzz on recovering to Zone 1 (the macOS default; some users want only the top-zone buzz). */
     val zoneCoachRecovery: StateFlow<Boolean> = _zoneCoachRecovery.asStateFlow()
-    /** Last HR zone the coach saw (1..5, 0 = below Zone 1); -1 until the first sample. Mirrors macOS lastCoachZone. */
-    private var lastZone = -1
-    /** Memoizes the HR-zone set so [coachZone] doesn't rebuild it on every live-HR sample (only on maxHR change). */
-    private val zoneSetCache = com.noop.analytics.HrZoneSetCache()
+    /** Carries the heart-rate ceiling engine's memory between samples ([coachZone]). */
+    private val hrCeilingMonitor = HrCeilingMonitor(appContext)
 
     // Double-tap action (parity since 4.2.8) — persisted in SharedPreferences (NoopPrefs). Default NONE,
     // manual-first. The Automations screen edits this; the live double-tap dispatch (init collector below)
@@ -676,6 +790,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  is already current so a ViewModel recreated right after a double-tap (e.g. a screen rotation, the
      *  process-owned BLE client keeps the old lastEvent) treats it as already-handled, not a fresh tap. */
     private var lastDispatchedEvent: String? = ble.state.value.lastEvent
+
+    /** Fork: set by the strength session while it is open and Settings › Training lets the strap log a set. */
+    @Volatile var strapDoubleTapOverride: (() -> Unit)? = null
+
+    /** Fork: writes a strength-session line to the strap log, as iOS's `strapLog`. */
+    fun strapLog(line: String) = ble.externalLog(line)
 
     // PHONE smart alarm (#207) — distinct from the strap-firmware buzz alarm above. The state lives in
     // its own [SmartAlarmStore]; the GUARANTEED wake is an exact OS alarm via [SmartAlarmScheduler],
@@ -717,6 +837,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // MARK: - Today's cached metrics
 
     private val _today = MutableStateFlow<DailyMetric?>(null)
+    /** The resting heart rate today's Effort is scored against (core `EffortRestingHR`), refreshed with [_today]:
+     *  a session saved today is scored against it so it sits on the same yardstick as its day. */
+    @Volatile private var effortRestingHRToday: Double = StrainScorer.defaultRestingHR
     val today: StateFlow<DailyMetric?> = _today.asStateFlow()
 
     /**
@@ -755,9 +878,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var todayVo2maxCache: Double? = null
 
     /**
+     * Whether [recentDays] has answered at least once (W2-7): until then an empty list means "still loading", not "no
+     * readings", and a page says so with placeholders (`ForgeLoadPhase`) rather than an empty-state sentence.
+     */
+    private val _recentDaysRead = MutableStateFlow(false)
+    val recentDaysRead: StateFlow<Boolean> = _recentDaysRead
+
+    /**
      * Recent daily metrics (newest last), backing the Today grid + illness watch.
      * MERGED: imported "my-whoop" rows win per day; on-device computed "my-whoop-noop"
-     * rows (from [IntelligenceEngine]) gap-fill, so recovery/strain/sleep populate from
+     * rows (from the shared core's scoring pass) gap-fill, so recovery/strain/sleep populate from
      * the strap with no WHOOP import.
      */
     val recentDays: StateFlow<List<DailyMetric>> =
@@ -766,23 +896,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // illness watch. recentDaysMergedFlow caps each source to RECENT_DAYS_CAP most-recent days first, so
         // the merge stays bounded while every current surface (deepest Trends range, 7-day Fitness Age /
         // Vitality windows) keeps its data. Same oldest-first ordering as before.
-        repository.recentDaysMergedFlow(deviceId)
+        // Parity plan 1.3: with the Lab switch on, the same window is read from the shared core's merge
+        // (`CoreDailyRows`), Room's flow serving only as the change signal; off, Room's merge as before.
+        combine(repository.recentDaysMergedFlow(deviceId), com.noop.core.CoreShadow.dataRevision) { room, _ -> room }
+            .map { room ->
+                if (room.isEmpty() || !coreReadsReady()) room
+                else com.noop.core.CoreDailyRows.rows(room.first().day, room.last().day, deviceId) ?: room
+            }
+            .flowOn(Dispatchers.IO)
+            .onEach { _recentDaysRead.value = true }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Room's merge against the core's for the recent window: every disagreeing (day, field), for the Lab check. */
+    suspend fun compareDailyRowsWithCore(): List<com.noop.core.CoreDailyRows.Deviation>? = withContext(Dispatchers.IO) {
+        val room = repository.recentDaysMergedFlow(deviceId).first()
+        if (room.isEmpty()) return@withContext emptyList()
+        com.noop.core.CoreDailyRows.rows(room.first().day, room.last().day, deviceId)?.let {
+            com.noop.core.CoreDailyRows.compare(room, it)
+        }
+    }
+
+    /** The rows and epochs the Charge baselines resolve from, so any shown day resolves its own (AI-35). */
+    data class ChargeBaselineInputs(
+        val imported: List<DailyMetric>,
+        val own: List<DailyMetric>,
+        val todayKey: String,
+        val hrvEpoch: Double,
+        val recoveryEpoch: Double,
+    ) {
+        /** The baselines [day]'s Charge was scored against: the nights before it. Swift twin: `Repository.chargeBaselines(forDay:)`. */
+        fun resolve(day: String): ChargeBaselines.Resolved =
+            ChargeBaselines.resolve(imported, own, day, hrvEpoch, recoveryEpoch)
+    }
 
     /**
      * #2525: the Charge baselines (HRV, resting HR, respiration) resolved with the engine's own rule from the
      * imported and own daily rows, read apart because the rule needs to know which nights are imported. The
      * single funnel every Charge readout below the headline reads (the "What shaped it" rows, the
      * calibration count, the confidence tier), so none of them can fold a different history than the score
-     * was computed against. Anchored on today's local day and the two recalibration epochs, read on each
-     * emission exactly as the engine reads them per pass. The read range starts at this ViewModel's first
-     * window start, so it only ever covers MORE days than the window; [ChargeBaselines.history] trims to the
-     * current one. Mirrors the Swift `Repository.chargeBaselines`.
+     * was computed against. Since AI-35 these are the INPUTS: each shown day resolves its own baselines from
+     * them ([ChargeBaselineInputs.resolve], the nights before it), with the two recalibration epochs read on
+     * each emission exactly as the engine reads them per pass. The read range reaches the window before the
+     * oldest day a screen shows; [ChargeBaselines.history] trims to each day's own. Mirrors the Swift
+     * `Repository.chargeBaselines(forDay:)`.
      */
-    val chargeBaselines: StateFlow<ChargeBaselines.Resolved?> = run {
+    val chargeBaselineInputs: StateFlow<ChargeBaselineInputs?> = run {
         val startSec = System.currentTimeMillis() / 1000L
         val startTz = java.util.TimeZone.getDefault().getOffset(startSec * 1000L) / 1000L
-        val from = Baselines.cutoffKey(AnalyticsEngine.dayString(startSec, startTz), ChargeBaselines.windowDays - 1)
+        // A shown day up to four months back still gets its full window of nights before it.
+        val from = Baselines.cutoffKey(AnalyticsEngine.dayString(startSec, startTz), ChargeBaselines.windowDays + 120)
         combine(
             repository.importedDailyUnionFlow(deviceId, from, "9999-12-31"),
             repository.computedDailyUnionFlow(deviceId, from, "9999-12-31"),
@@ -790,10 +952,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val nowSec = System.currentTimeMillis() / 1000L
             val tz = java.util.TimeZone.getDefault().getOffset(nowSec * 1000L) / 1000L
             val prefs = NoopPrefs.of(appContext)
-            ChargeBaselines.resolve(
+            ChargeBaselineInputs(
                 imported = imported,
                 own = own,
-                anchorDay = AnalyticsEngine.dayString(nowSec, tz),
+                todayKey = AnalyticsEngine.dayString(nowSec, tz),
                 hrvEpoch = prefs.getLong(Baselines.hrvBaselineEpochKey, 0L).toDouble(),
                 recoveryEpoch = prefs.getLong(Baselines.recoveryBaselineEpochKey, 0L).toDouble(),
             )
@@ -801,6 +963,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .flowOn(Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     }
+
+    /** AI-35: the stored Rest traits of the wearer's nights, for every Rest rebuilt from a daily row. */
+    val restTraits: StateFlow<com.noop.analytics.RestTraitLookup> = repository.restTraitsFlow(deviceId)
+        .catch { emit(com.noop.analytics.RestTraitLookup.EMPTY) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, com.noop.analytics.RestTraitLookup.EMPTY)
+
+    /** Today's Charge baselines (the nights before today, AI-35); a past day resolves through [chargeBaselineInputs]. */
+    val chargeBaselines: StateFlow<ChargeBaselines.Resolved?> = chargeBaselineInputs
+        .map { it?.resolve(it.todayKey) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     /**
      * Today's measured steps follow the newest confirmed sleep-onset cycle, independently of the fixed
@@ -831,7 +1005,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * #103: SpO₂ candidate @82 nightly mean per day, loaded from the "spo2_candidate" metricSeries
-     * key (written by IntelligenceEngine when the experimental display toggle is ON). Empty when the
+     * key (written by the core's scoring pass when the experimental display toggle is ON). Empty when the
      * toggle is OFF or no candidate data exists — the Blood O₂ tile then behaves exactly as before.
      * Mirrors the iOS HealthView loading `spo2_candidate` from the repository.
      */
@@ -849,7 +1023,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * #1118: per-night HRV over-count flags (1/0), loaded from the "hrv_rr_overcount" metricSeries key
-     * (written by IntelligenceEngine for every scored night with in-sleep R-R). Drives the HRV tile's
+     * (written by the core's scoring pass for every scored night with in-sleep R-R). Drives the HRV tile's
      * "unverified · over-reports R-R" caveat on a WHOOP 4.0 over-counted night. Always loaded (no toggle,
      * unlike the SpO₂ candidate). Mirrors iOS HealthView loading `hrv_rr_overcount`.
      */
@@ -905,10 +1079,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // existing WHOOP flow below runs unchanged; it only acts when a non-WHOOP strap is the active
         // device. The Devices screen (next task) calls onActiveDeviceChanged after a setActive.
         noopApp.sourceCoordinator.start()
+        // The SpO2 candidate's caption depends on the strap: verified on a 5.0/MG, unconfirmed on a 4.0.
+        viewModelScope.launch {
+            activeStrapIdFlow.collect { id ->
+                val row = runCatching { pairedDevices() }.getOrDefault(emptyList()).firstOrNull { it.id == id }
+                Spo2CandidateCaption.activeIsWhoop4 =
+                    com.noop.protocol.DeviceFamily.forRegistryDevice(row?.model, row?.brand) ==
+                        com.noop.protocol.DeviceFamily.WHOOP4
+            }
+        }
         // #1410: on the first launch after an update, append an APP_VERSION_CHANGED event so a single
         // export can answer "what ran when". Idempotent — the stored last-seen version only advances
         // once the transition is recorded, so a background-only launch is caught on the next UI open.
         viewModelScope.launch { recordAppVersionChange() }
+        // The automatic max heart rate is the core's (measured, else Gellish), cached per age. Fill it once at
+        // launch, before the first live sample reads zones or the ceiling, so they do not move mid-session when
+        // the first daily pass would otherwise fill it.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { com.noop.core.CoreProfile.refreshMaxHeartRate(profileStore) }
+        }
         // #1121: re-arm the opt-in detailed-capture rolling log on launch, so a capture the user started
         // keeps going across the process being killed (this phone class is not battery-exempt and Android
         // kills the background BLE overnight — the very window a battery capture needs to span).
@@ -920,7 +1109,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         refreshActiveDeviceName()
         // #577 — surface the strap's smart-alarm wake as a local notification too (iOS AppModel.postSmartAlarm
         // twin), so a pocketed phone doesn't miss the wrist buzz. Self-gates on the wrist-alerts master.
-        ble.onSmartAlarmFired = { com.noop.notif.SmartAlarmNotifier.onFired(appContext) }
+        // The strap holds one moment and it has just passed, so the next day's goes out now, as on the iPhone. Without
+        // it a strap that stayed connected all day had nothing set for the next morning.
+        ble.onSmartAlarmFired = {
+            com.noop.notif.SmartAlarmNotifier.onFired(appContext)
+            reconcileStrapAlarm()
+        }
+        // A dropped alarm write (busy GATT stack) reconciles again, bounded per link in the client.
+        ble.onAlarmWriteDropped = { reconcileStrapAlarm() }
+        // "Use the phone's alarm": a phone alarm set, moved or deleted (the system broadcast, read by
+        // SystemAlarmFollower) re-arms the strap while the app is open; otherwise the next bond does. Read once now too,
+        // since the phone alarm may have changed while NOOP was closed.
+        viewModelScope.launch {
+            SystemAlarmFollower.revision.drop(1).collect {
+                _followedPhoneAlarmEpochSec.value = NoopPrefs.followedPhoneAlarmEpochSec(appContext)
+                reconcileStrapAlarm()
+            }
+        }
+        if (_smartAlarmFollowsPhone.value) refreshFollowedPhoneAlarm()
         // Smooth HR from each LiveState emission, and re-arm the strap's firmware alarm whenever it
         // (re)bonds. A smart-alarm time changed while the strap was away never reached it — the send
         // is gated on bond — so the strap kept the OLD time and fired at it (#59). Gated on enabled so
@@ -1016,8 +1222,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // FUTURE instant (today's wake, or tomorrow's if already passed), so the daily tick can only move
         // the armed time equal-or-later (and harmlessly re-asserts a disarm when neither feature is on).
         viewModelScope.launch {
+            // `delay` does not count the time a phone sleeps, so a 24-hour one could end days later. The calendar
+            // day is looked at every hour instead.
+            var day = java.time.LocalDate.now()
             while (isActive) {
-                delay(STRAP_ALARM_REARM_INTERVAL_MS) // daily
+                delay(STRAP_ALARM_DAY_CHECK_MS)
+                val today = java.time.LocalDate.now()
+                if (today == day) continue
+                day = today
                 reconcileStrapAlarm()  // #5/#59/#536: one reconcile covers both strap-alarm features
             }
         }
@@ -1040,13 +1252,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val logicalKey = logicalDayKeyNow()       // ISO yyyy-MM-dd, local logical day
                 val localKey = java.time.LocalDate.now().toString()
                 _today.value = resolveTodayRow(days, logicalKey, localKey)
-                _healthAlert.value =
-                    (if (_illnessWatchEnabled.value && _today.value != null &&
-                        days.lastOrNull()?.day == _today.value?.day
-                    ) {
-                        IllnessWatch.evaluate(days)
-                    } else null)
-                        ?.let { IllnessAlertNotifier.withWindow(appContext, it, days) }
+                effortRestingHRToday = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    com.noop.core.CoreLiveEffort.effortRestingHR(logicalKey)
+                } ?: effortRestingHRToday
+                // The banner reads the one illness reading in the core (`health.illness`), the one the Heads-Up card
+                // and the iPhone read: a raised or already-unwell level, with "probably your cycle" when the
+                // wearer's own second-half rise lowered it (Q70). The Kotlin rule it replaces is gone (Q76).
+                _healthAlert.value = illnessAlertMessage(days)
                 // EVERY evaluation is reported, raised or clear. The clear-to-raised edge now lives in
                 // the notifier's PERSISTED state (#2586): `_healthAlert` starts null on every ViewModel
                 // build, so gating here made a cold start look like a transition, and the day gate then
@@ -1054,21 +1266,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // `previousAlert == null` gate this change arrived with is NOT restored: it is the gate
                 // the persisted edge replaced, and reinstating it would bring the cold start back.
                 // A loading/error emission with fewer than 14 days cannot establish a real clear.
-                if (days.size >= 14) IllnessAlertNotifier.onEvaluated(appContext, _healthAlert.value)
+                if (days.size >= 14) {
+                    val alert = _healthAlert.value
+                    // The heads-up goes through the messages list and the core's budget, a blocking call.
+                    kotlinx.coroutines.withContext(Dispatchers.IO) { IllnessAlertNotifier.onEvaluated(appContext, alert) }
+                }
+                // Training Load plan, phase 2, Q22 rule 1: a raised illness alert turns the morning advice to rest.
+                com.noop.core.TrainingGuidancePrefs.illnessRaised = _healthAlert.value != null
+                com.noop.notif.MorningAdviceNotifier.postIfDue(appContext)
+                // Last night missing, or a night that just arrived taking that message back (messages page plan B1).
+                kotlinx.coroutines.withContext(Dispatchers.IO) { com.noop.notif.MissingNightNotifier.check(appContext) }
                 // Morning recap (#517) — opt-in, default OFF. Once today's row carries a banked night
                 // (totalSleepMin != null), post a one-per-day Charge + Rest recap. recovery == Charge;
                 // Rest is recomputed from the night's totals via RestScorer (the same single source of
                 // truth Trends/Insights use). The notifier's persisted day gate makes this safe to call
                 // on every republish. Honest: a night with only one of the two scores omits the other.
+                // Both nudges ask the core whether they may speak, so they run off this collector's main thread.
                 _today.value?.let { todayRow ->
-                    if (todayRow.totalSleepMin != null) {
+                    if (todayRow.totalSleepMin != null) withContext(Dispatchers.IO) {
                         ScheduledReportNotifier.onMorning(
                             context = appContext,
                             // Key the once-per-recap gate on the banked NIGHT's day, not the calendar day —
                             // otherwise the midnight rollover re-fires last night's recap for late-nighters (#567).
                             reportDay = todayRow.day,
                             chargePct = todayRow.recovery.scorePctOrNull(),
-                            restPct = RestScorer.restFromDaily(todayRow).scorePctOrNull(),
+                            restPct = RestScorer.restFromDaily(todayRow, restTraits.value).scorePctOrNull(),
                         )
                     }
                     // #593: once-a-day optimal-strain-reached nudge. Convert the stored 0-100 Effort to the
@@ -1076,63 +1298,78 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // gate against the LOW end of today's recovery-derived optimal band (#43). The notifier's
                     // persisted day gate makes this safe to fire on every republish; null recovery (calibrating)
                     // yields a null band → no target → no notification.
-                    StrainTargetNotifier.onStrainTarget(
-                        context = appContext,
-                        day = todayRow.day,
-                        dayStrain21 = todayRow.strain?.let { UnitFormatter.effortValue(it, EffortScale.WHOOP) },
-                        target21 = optimalStrainRange(todayRow.recovery)?.low,
-                    )
+                    withContext(Dispatchers.IO) {
+                        StrainTargetNotifier.onStrainTarget(
+                            context = appContext,
+                            day = todayRow.day,
+                            dayStrain21 = todayRow.strain?.let { UnitFormatter.effortValue(it, EffortScale.WHOOP) },
+                            // Today's band as the morning advice capped it (Training Load plan, Q14).
+                            target21 = com.noop.core.CoreTrainingGuidance.adviceOfDay()?.band21Low
+                                ?: optimalStrainRange(todayRow.recovery)?.low,
+                        )
+                    }
+                }
+                // Parity plan 2.3: the goal notifications iOS sends after each goals refresh (a goal reached, a
+                // streak in danger, a badge, a milestone), decided by the shared core. Nothing while every kind is off.
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        com.noop.notif.GoalNoticeNotifier.evaluate(
+                            appContext, com.noop.ui.forge.dismissedTrainingWorkouts(appContext),
+                            workoutInProgress = activeWorkout.value != null,
+                        )
+                    }
+                    // Activity detection: the recent days' suggestions, and a notification for a new one.
+                    runCatching { com.noop.ui.forge.ActivitySuggestionState.reload(appContext) }
                 }
                 // v5 skin-temp suite: run the Cycle / Body-clock / Illness-heads-up engines over the same
                 // cached history and publish their RESULTS for the Health hub. The richer IllnessSignalEngine
                 // here is the v5 replacement for AppModel.evaluateIllness's body (the macOS Result analogue);
-                // it COEXISTS with the legacy IllnessWatch banner string above (which the notifier consumes),
-                // so the contract the notification path relies on is untouched. Best-effort — never let a
-                // signals hiccup kill the collector.
+                // the banner above reads the same core reading. Best-effort — never let a signals hiccup kill
+                // the collector.
                 runCatching {
                     lastCircadianBins = circadianActivityBins()
                     val loggedPeriodStarts = CycleTrackingStore(repository).starts()
                     _periodStarts.value = loggedPeriodStarts
-                    _v5Signals.value = V5HealthSignals.evaluate(
-                        days = days,
-                        cycleOptedIn = _cycleTrackingEnabled.value,
-                        loggedPeriodStarts = loggedPeriodStarts,
-                        journalContext = illnessJournalContext(days),
-                        activityBins = lastCircadianBins.first,
-                        daysObserved = lastCircadianBins.second,
-                    )
+                    _v5Signals.value = v5Snapshot(days, lastCircadianBins.first, lastCircadianBins.second)
                 }
                 // Keep the home-screen widget fresh while the app is open — covers users who turned
                 // the background service off (the service is the widget's heartbeat otherwise).
                 // Throttled + no-op without a placed widget; never let a Glance hiccup kill the collector.
                 runCatching {
                     val live = ble.state.value
-                    // #911: resolve the widget anchor through the SHARED `widgetAnchorRow`, the SAME
-                    // selector the background-service producer (WhoopConnectionService) uses, so the two
-                    // producers can never drift. It anchors on today's logical-day row (rolls at 04:00,
-                    // #304 carve-out) and, when today isn't scored yet, carries over the freshest
-                    // STRICTLY-PRIOR scored day for the recovery-derived fields so the widget doesn't blank
-                    // right after the rollover and never re-surfaces a stale scored row AS today. Only the
-                    // widget reads the anchor here (the notification's honest-null contract lives in the
-                    // service), keeping the two symmetric.
-                    val anchorRow = widgetAnchorRow(days, logicalKey, localKey)
+                    // #911: resolve BOTH widget rows through the SHARED `widgetRows`, the same selector the
+                    // background-service producer (WhoopConnectionService) uses, so the two producers can
+                    // never drift. Charge may carry the freshest STRICTLY-PRIOR scored day while today is
+                    // unscored; Rest (Schlaf) and Effort (Belastung) MUST come from today's own row — they are
+                    // today's accumulation, and last night's numbers there are a false statement.
+                    val rows = widgetRows(days, logicalKey, localKey)
+                    // Today's rings as Today shows them (`TodayScores`); the Room rows only when there is no core.
+                    val rings = WidgetSnapshotStore.scoresToShow(appContext)
                     // #2040: today's stress curve for the stress widget. Do not even fingerprint the
                     // day's HR when nobody has placed one; scoring is the only expensive widget field.
                     // Null also leaves whatever curve is already stored alone, so a newly placed widget
                     // fills on the next pass without disturbing the other widget snapshots.
                     val stressCurve = if (WidgetSnapshotStore.hasStressWidget(appContext)) {
-                        com.noop.widget.StressWidgetProducer.todayCurve(repo, activeStrapId)
+                        com.noop.widget.StressWidgetProducer.todayCurve(
+                            repo, activeStrapId,
+                            personalBaseline = NoopPrefs.stressPersonalBaseline(appContext),
+                        )
                     } else {
                         null
                     }
                     WidgetSnapshotStore.push(
                         appContext,
                         WidgetSnapshot(
-                            recoveryPct = anchorRow?.recovery?.roundToInt(),
-                            // Rest = the sleep_performance composite from THIS row's banked stage figures
-                            // (pure, honest-null until last night is scored); Effort = the 0–100 strain. (#516)
-                            restPct = anchorRow?.let { RestScorer.restFromDaily(it)?.roundToInt() },
-                            effortPct = anchorRow?.strain?.roundToInt(),
+                            recoveryPct = if (rings != null) rings.charge?.roundToInt() else rows.recoveryRow?.recovery?.roundToInt(),
+                            // Rest = the sleep_performance composite from TODAY's banked stage figures and
+                            // Effort = TODAY's 0–100 strain, never the carried Charge row's. (#516)
+                            restPct = if (rings != null) rings.rest?.roundToInt()
+                                      else rows.metricRow?.let { RestScorer.restFromDaily(it, restTraits.value)?.roundToInt() },
+                            effortPct = if (rings != null) rings.effort?.roundToInt() else rows.metricRow?.strain?.roundToInt(),
+                            effortScore = if (rings != null) rings.effort else rows.metricRow?.strain,
+                            // The nights a carried Charge and Rest come from, so the widgets name their age.
+                            chargeDay = rings?.chargeCarriedDay,
+                            restDay = rings?.restCarriedDay,
                             heartRate = live.heartRate,
                             // The ACTIVE device's charge (#2075): a ring reports its own and does not
                             // funnel into live.batteryPct, so publishing that put the strap's number on
@@ -1160,7 +1397,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         // Turn the strap's offloaded raw data into dashboard scores on launch and every
         // 15 minutes, so recovery / strain / sleep populate from the strap itself with no
-        // import. IntelligenceEngine computes, persists under "my-whoop-noop", and the
+        // import. The core's scoring pass computes, persists under "my-whoop-noop", and the
         // merged daysMergedFlow above republishes the freshly computed scores to the UI.
         // Mirrors macOS AppModel's launch + 15-min analyze loop.
         viewModelScope.launch {
@@ -1186,32 +1423,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     NoopPrefs.setTsHealDone(appContext)
                     NoopPrefs.setTsHealPending(appContext, false)
                 }
-            }.onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
-            // One-shot shared Effort and sleep-wear repair: recompute strain from source across the FULL
-            // history and replay pre-fix sleep once. Either pending flag triggers one pass; both flags
-            // are set only after persistence returns. Cached-only days are preserved, changing Effort's
-            // old broad-window write behavior. Cancellation/failure retries next launch.
-            runCatching {
-                IntelligenceEngine.runEffortRescoreIfNeeded(
-                    repo = repository,
-                    profile = currentProfile(),
-                    importedDeviceId = deviceId,
-                    maxHROverride = profileStore.hrMaxOverride.takeIf { it > 0 }?.toDouble(),
-                    flagGet = {
-                        !IntelligencePersistence.historyRepairIsPending(
-                            effortDone = NoopPrefs.effortRescoreDone(appContext),
-                            sleepWearDone = NoopPrefs.sleepWearRescoreDone(appContext),
-                        )
-                    },
-                    flagSet = {
-                        NoopPrefs.setEffortRescoreDone(appContext)
-                        NoopPrefs.setSleepWearRescoreDone(appContext)
-                    },
-                    // #1567: this rewrites the FULL history once, so a missing owner source would bake the
-                    // WHOOP5 skin-temp scale into every day of it.
-                    ownerSource = RegistryDayOwnerSource(noopApp.deviceRegistry),
-                    preserveUnscoredHistory = true,
-                )
             }.onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
             while (isActive) {
                 // #547 RE-POLLUTION: a sync since the last tick may have flagged a re-heal (its ingest gate
@@ -1245,125 +1456,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // read could straddle a concurrent write from a completing pass.
                 val analyzeHasNewData = analyzeFp != NoopPrefs.analyzeWatermark(appContext)
                 if (analyzeHasNewData) ble.externalLog("re-score: trigger=idle newData=yes")
-                if (analyzeHasNewData) runCatching {
-                    // #1816: set the motion sink before the pass so the Today tile can name the right
-                    // missing half (motion, not phone steps) when none has arrived yet. Cleared after.
-                    IntelligenceEngine.stepsHasMotionSink = { hasMotion ->
-                        profileStore.stepsHasBankedMotion = hasMotion
-                    }
-                    IntelligenceEngine.analyzeRecent(
-                        repo = repository,
-                        profile = currentProfile(),
-                        importedDeviceId = deviceId,
-                        maxHROverride = profileStore.hrMaxOverride
-                            .takeIf { it > 0 }?.toDouble(),
-                        // I2 read-through (Phase 1B-4): resolve the single owning device per day from the
-                        // registry. A single-WHOOP install resolves to [deviceId] for every day, so the
-                        // reads stay byte-identical; multi-source installs score each day from one source.
-                        ownerSource = RegistryDayOwnerSource(noopApp.deviceRegistry),
-                        // Steps-estimate calibration: feed the user's manual override in (null = auto-fit),
-                        // and mirror the fitted/manual model back into ProfileStore so the Settings/Steps
-                        // screen can show + adjust it. Mirrors the macOS engine writing into ProfileStore.
-                        manualStepCoefficient = profileStore.stepsManualOverride,
-                        persistStepsCalibration = { cal ->
-                            profileStore.stepsCalibrationCoefficient = cal.coefficient
-                            profileStore.stepsCalibrationSampleDays = cal.sampleDays
-                            profileStore.stepsCalibrationConfidence = cal.confidence
-                            profileStore.stepsCalibrationManual = cal.manual
-                        },
-                        // Persisted steps-calibration motion folds. The analytics layer is Context-free, so
-                        // the payload is read and written here; without it the sixty-day fold is re-paid in
-                        // full after every relaunch. A derived cache — a missing or unreadable payload just
-                        // re-folds (see StepsMotionCache).
-                        stepsMotionCacheGet = { NoopPrefs.stepsMotionCache(appContext) },
-                        stepsMotionCacheSet = { NoopPrefs.setStepsMotionCache(appContext, it) },
-                        // Manual "Recalibrate baseline" anchor (Settings → Charge advanced). The analytics
-                        // layer is Context-free, so read the epoch (whole seconds, written as a Long by the
-                        // button) here and thread it down — foldHistory drops every HRV night before it.
-                        baselineEpoch = NoopPrefs.of(appContext)
-                            .getLong(Baselines.hrvBaselineEpochKey, 0L).toDouble(),
-                        recoveryEpoch = NoopPrefs.of(appContext)
-                            .getLong(Baselines.recoveryBaselineEpochKey, 0L).toDouble(),
-                        // Route the engine's per-day scoring diagnostic into the SAME shareable strap log
-                        // every other subsystem writes to (ble.externalLog PII-scrubs each line), so a bug
-                        // report ships proof of what was computed per day. Mirrors the macOS sink wired to
-                        // live.append(log:). (Sleep overhaul §2.5.)
-                        diag = { line -> ble.externalLog(line) },
-                        // Experimental sleep staging (V2) — read off SharedPreferences here (the analytics
-                        // layer is Context-free) and thread it into the sleep self-heal. The preference is
-                        // default TRUE, so this normally passes V2. (V7 3b)
-                        useExperimentalSleepV2 = PuffinExperiment.from(appContext).experimentalSleepV2,
-                        // Opt-in motion-aware wake refinement (#364 follow-up) — same Context-free threading.
-                        useMotionAwareWake = PuffinExperiment.from(appContext).motionAwareWake,
-                        // Sleep & Rest test mode (Test Centre E5): when the SLEEP domain is on, route the
-                        // per-day sleep gate trace into the SAME shareable strap log, tagged .sleep so it
-                        // lands under the profile in the export. Zero-cost when off: the gate is one
-                        // SharedPreferences bool read here and the sink stays null, so analyzeDay runs its
-                        // byte-identical untraced path. Mirrors the macOS sleepTraceActive wiring.
-                        sleepTraceSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.SLEEP))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.SLEEP) }
-                            else null,
-                        // Recovery (Charge) test mode (Test Centre Group G): when the RECOVERY domain is on,
-                        // route each night's Charge term-breakdown into the .recovery-tagged strap log so a
-                        // "Charge looks wrong" report shows which term moved it (and which was nil). Zero-cost
-                        // when off: one SharedPreferences bool read and the sink stays null, so the Charge
-                        // score path is byte-identical. Mirrors the macOS recoveryTraceActive wiring.
-                        recoveryTraceSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.RECOVERY))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.RECOVERY) }
-                            else null,
-                        // Steps test mode (Test Centre): when the STEPS domain is on, route the per-day 5/MG
-                        // raw-counter trace + the WHOOP-4 calibration trace into the .steps-tagged strap log so
-                        // a "steps look off" report shows the wrap-aware deltas and the calibration state.
-                        // Zero-cost when off: one SharedPreferences bool read and the sink stays null, so the
-                        // steps total path is byte-identical. Mirrors the macOS stepsTraceActive wiring.
-                        stepsTraceSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.STEPS))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.STEPS) }
-                            else null,
-                        // CAPTURE-B universal diagnostic (Test Centre, domain .universal): when ANY test
-                        // mode is on, stamp each scored day's `dayOwner …` line into the .universal-tagged
-                        // strap log so EVERY export self-diagnoses the read-vs-write identity + provenance.
-                        // active(UNIVERSAL) returns true whenever any non-universal mode is on, so the
-                        // universal line rides whatever domain the user enabled. Zero-cost when all off.
-                        universalSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.UNIVERSAL))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.UNIVERSAL) }
-                            else null,
-                        // Workouts & GPS test mode (#975/#2187): when the WORKOUTS domain is on, route each
-                        // analytics-only/backfill decision into the .workouts-tagged strap log. Zero-cost when
-                        // off: one SharedPreferences bool read and the sink stays null, so normal analytics are
-                        // byte-identical. Mirrors macOS.
-                        workoutsTraceSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.WORKOUTS))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.WORKOUTS) }
-                            else null,
-                        // HRV & Autonomic test mode (#141): when on, route the nightly per-window RMSSD (by
-                        // sleep stage) + the whole-night/deep-only/last-SWS summary to the .hrv-tagged strap
-                        // log, so an "HRV reads high vs WHOOP" report shows which stages lift the average.
-                        hrvTraceSink =
-                            if (com.noop.testcentre.TestCentre.from(appContext)
-                                    .active(com.noop.testcentre.TestDomain.HRV))
-                                { line -> ble.externalLog(line, com.noop.testcentre.TestDomain.HRV) }
-                            else null,
-                        // #141: nightly HRV over deep-sleep windows only when the user picked WHOOP-style.
-                        deepHrvWindow = UnitPrefs.hrvWindow(appContext) == HrvWindow.DEEP_SLEEP,
-                        // #103: SpO₂ candidate @82 display toggle — when ON, the engine computes and
-                        // persists the nightly @82 mean as "spo2_candidate" in metricSeries.
-                        spo2CandidateDisplay = NoopPrefs.spo2CandidateDisplay(appContext),
-                        effortMethod = NoopPrefs.effortMethod(appContext),
-                        dayCycleMode = NoopPrefs.dayCycleMode(appContext),
-                    )
-                    // analyzeRecent now hops to Dispatchers.Default; a scope cancellation surfaces as a
-                    // CancellationException that runCatching would otherwise swallow, breaking the loop's
-                    // own cancellation — rethrow it so onCleared() actually stops the loop. (#125)
-                }.onSuccess {
+                // The core scores the days in its own pass (CoreShadow); the watermark and the stamp below still
+                // record that this tick saw the raw inputs move.
+                if (analyzeHasNewData) {
                     NoopPrefs.setAnalyzeWatermark(appContext, analyzeFp)
                     // #1735: the watermark says WHAT was scored, never WHEN. "re-score: done" goes only to
                     // the live log, so hours later the rolling buffer has dropped it and an export cannot
@@ -1374,16 +1469,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             .putLong("score.lastPassAt", System.currentTimeMillis() / 1000).apply()
                     }
                 }
-                    .onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
-                // #1816: clear the motion sink after the pass completes (success or failure) so a stale
-                // callback is never left behind. The next pass sets its own before calling analyzeRecent.
-                IntelligenceEngine.stepsHasMotionSink = null
                 // Opt-in writeback: push the freshly computed nights into Health Connect so other
                 // apps see them. Idempotent (clientRecordId per metric+day), so re-running every
                 // cycle just upserts. Never let an HC hiccup (perm revoked mid-flight, provider
                 // update) break the analysis loop.
                 if (_hcWriteback.value) {
-                    runCatching { HealthConnectWriter.write(appContext, repository, deviceId) }
+                    // Off the main thread (#81): the writer reads the core synchronously, and a core call parked on
+                    // the main thread can wait on work that needs that same thread.
+                    withContext(Dispatchers.IO) { runCatching { HealthConnectWriter.write(appContext, repository, deviceId) } }
                     refreshHcWritebackStatus()   // #660: reflect the outcome the writer just persisted
                 }
                 // 15-min backstop cadence, but wake EARLY on an app-resume kick (#386 self-heal) so a
@@ -1531,7 +1624,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         while (hrWindow.size > hrWindowSize) hrWindow.removeFirst()
         val sorted = hrWindow.sorted()
         _bpm.value = sorted[sorted.size / 2]
-        captureWorkoutSample(_bpm.value!!)
+        // The controller can still be null HERE: the HR collector in the first init block can fire ingestHr
+        // INLINE during construction (a StateFlow replays its current value to a new collector), before the
+        // [workoutsController] field's initializer has run — the JVM field-init footgun. The safe-call tolerates
+        // that one-shot race; once constructed it is never null. (Fixes the NPE in @maddognik's ADB:
+        // captureWorkoutSample -> getValue on null.)
+        @Suppress("UNNECESSARY_SAFE_CALL")
+        workoutsController?.captureWorkoutSample(_bpm.value!!)
     }
 
     // MARK: - Manual workout tracking
@@ -1541,6 +1640,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // and saved as a WorkoutRow (source "manual"), which then shows in the Workouts screen. The day's
     // strain already counts this HR (same live stream the store persists), so it's a per-session
     // annotation, not a double-count. Mirrors macOS AppModel.
+    //
+    // The state and the work live in [WorkoutsController] (with the Workouts list and the detail reads); this
+    // ViewModel owns it and forwards the members the screens call.
 
     /** A manual workout in progress. [samples] accumulate from the smoothed live bpm; [liveStrain] is
      *  recomputed as the window grows so the active card shows strain building in real time. */
@@ -1557,343 +1659,104 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val peakHr: Int = 0,
         val pausedAtMs: Long? = null,
         val pausedDurationMs: Long = 0L,
+        /** The zone (1 to 5) the wearer aims for, as iOS's target zone; null without one. */
+        val targetZone: Int? = null,
+        /** Paused by auto-pause rather than by the wearer, so moving again may resume it. */
+        val autoPaused: Boolean = false,
+        /** The guided plan's state as the core keeps it (`workout.guide`), null without a plan. */
+        val guidance: String? = null,
+        val guideCoach: String? = null,
+        val guide: GuideView? = null,
     )
 
-    private val _activeWorkout = MutableStateFlow<ActiveWorkout?>(null)
-    val activeWorkout: StateFlow<ActiveWorkout?> = _activeWorkout.asStateFlow()
-    private val _lastWorkout = MutableStateFlow<WorkoutRow?>(null)
-    val lastWorkout: StateFlow<WorkoutRow?> = _lastWorkout.asStateFlow()
+    /** What the live screen shows of the guided plan, all from the core. */
+    data class GuideView(val title: String?, val index: Int, val count: Int, val remaining: Double?,
+                         val remainingIsMeters: Boolean, val paceText: String?, val complete: Boolean,
+                         val hasPlan: Boolean = true, val pacerTitle: String? = null, val pacerGoal: String? = null,
+                         val pacerLine: String? = null, val pacerAhead: Double? = null,
+                         /** The pulse a pulse phase waits for, nil for a timed or distance phase. */
+                         val untilBpm: Int? = null,
+                         /** That pulse as the screen says it ("Until pulse 120"), worded by the core. */
+                         val untilLine: String? = null)
 
-    /** One-shot: the Today "workout in progress" indicator card raises this (via [openActiveWorkout]) so the
-     *  Live screen presents the in-exercise overlay for an ALREADY-RUNNING workout. The overlay normally only
-     *  opens at workout start (StartWorkoutSheet), so this is the single path that re-opens it for a session
-     *  already in flight, the Android analogue of iOS NavRouter.presentActiveWorkout. LiveScreen consumes it
-     *  on appear via [consumeActiveWorkoutRequest]; a normal Live visit never raises it, so it is inert. */
-    private val _presentActiveWorkout = MutableStateFlow(false)
-    val presentActiveWorkout: StateFlow<Boolean> = _presentActiveWorkout.asStateFlow()
-
-    /** Raise the one-shot so the Live screen opens the in-exercise overlay on its next appearance. AppRoot
-     *  also navigates to the Live destination; together that is one tap from the Today indicator card. */
-    fun openActiveWorkout() { _presentActiveWorkout.value = true }
-
-    /** Consume the one-shot (called by LiveScreen on appear). Returns true exactly once per raise, and ONLY
-     *  while a workout is actually active, so a stale flag can never open an empty overlay. */
-    fun consumeActiveWorkoutRequest(): Boolean {
-        if (!_presentActiveWorkout.value) return false
-        _presentActiveWorkout.value = false
-        return _activeWorkout.value != null
+    /** The fitness test running inside the active workout (Q78), as iOS's `AppModel.fitnessTest`. */
+    data class FitnessTestRun(val kind: String, val startMs: Long, val line: String = "", val vo2max: Double? = null,
+                              val failed: Boolean = false) {
+        val finished: Boolean get() = vo2max != null || failed
     }
 
-    /** Durable store for an in-flight NON-GPS workout (#529). The GPS path is already process-durable via
-     *  [GpsSession] + the foreground service; a non-GPS session lived only in [_activeWorkout], so an OS
-     *  kill mid-session lost it. We snapshot non-GPS sessions to SharedPreferences on start + each sample
-     *  and rehydrate on launch so an interrupted session can still be ended and saved. */
-    private val activeWorkoutStore = ActiveWorkoutStore.from(appContext)
+    /** The workout state and actions, on this ViewModel's scope. Declared here, after [live], [profileStore],
+     *  [hrCeilingMonitor] and [deviceId], which it takes at construction; what is declared later is read
+     *  through functions when needed. */
+    private val workoutsController = WorkoutsController(
+        appContext = appContext,
+        scope = viewModelScope,
+        ble = ble,
+        repository = repository,
+        profileStore = profileStore,
+        live = live,
+        hrCeilingMonitor = hrCeilingMonitor,
+        deviceId = deviceId,
+        currentBpm = { _bpm.value },
+        todayRestingHr = { _today.value?.restingHr?.toDouble() },
+        effortRestingHRToday = { effortRestingHRToday },
+        hcWriteback = { _hcWriteback.value },
+        buzz = { loops, gate -> buzz(loops, gate) },
+        writebackHealthConnectNow = { everything -> writebackHealthConnectNow(everything) },
+        coreReadsReady = { coreReadsReady() },
+        rescoreAfterEdit = { rescoreAfterEdit() },
+    )
 
-    /** Mirrors the process-level [GpsSession] route into [_activeWorkout] for live display. The route
-     *  itself is collected by [WhoopConnectionService], not here, so it survives the screen turning off
-     *  (#215) — this observer just republishes it to the UI while the ViewModel is alive. */
-    private var gpsJob: Job? = null
+    val activeWorkout: StateFlow<ActiveWorkout?> get() = workoutsController.activeWorkout
+    val lastWorkout: StateFlow<WorkoutRow?> get() = workoutsController.lastWorkout
+    val presentActiveWorkout: StateFlow<Boolean> get() = workoutsController.presentActiveWorkout
+    val fitnessTest: StateFlow<FitnessTestRun?> get() = workoutsController.fitnessTest
 
-    /** Emit one Workouts & GPS test-mode line tagged .workouts iff the mode is on. The cheap
-     *  TestCentre.active(WORKOUTS) gate is read here, so nothing is built when the mode is off. The line
-     *  is built lazily by the caller (already a short String, no heavy work). Diagnostic only. */
-    private fun emitWorkoutsTrace(build: () -> String) {
-        if (com.noop.testcentre.TestCentre.from(appContext)
-                .active(com.noop.testcentre.TestDomain.WORKOUTS)
-        ) {
-            ble.externalLog(build(), com.noop.testcentre.TestDomain.WORKOUTS)
-        }
-    }
+    fun openActiveWorkout() = workoutsController.openActiveWorkout()
+    fun consumeActiveWorkoutRequest(): Boolean = workoutsController.consumeActiveWorkoutRequest()
+    fun startFitnessTest(kind: String, onStarted: () -> Unit = {}) = workoutsController.startFitnessTest(kind, onStarted)
+    fun startWorkout(sport: Sport = WorkoutSport.default, gpsEnabled: Boolean = false,
+                     targetZone: Int? = WorkoutVoicePrefs.targetZone(appContext), onStarted: () -> Unit = {}) =
+        workoutsController.startWorkout(sport, gpsEnabled, targetZone, onStarted)
+    fun skipWorkoutPhase() = workoutsController.skipWorkoutPhase()
+    fun extendWorkoutPhase() = workoutsController.extendWorkoutPhase()
+    fun toggleWorkoutPause() = workoutsController.toggleWorkoutPause()
+    fun discardWorkout() = workoutsController.discardWorkout()
+    fun endWorkout() = workoutsController.endWorkout()
 
-    /** Begin a workout for [sport]; start GPS route tracking when [gpsEnabled]. Single buzz confirms. */
-    fun startWorkout(sport: Sport = WorkoutSport.default, gpsEnabled: Boolean = false) {
-        if (_activeWorkout.value != null) return
-        _lastWorkout.value = null
-        val startMs = System.currentTimeMillis()
-        _activeWorkout.value = ActiveWorkout(startMs = startMs, sport = sport, gpsEnabled = gpsEnabled)
-        buzz(1, HapticPrefs.WORKOUT)
-        // Workouts & GPS test mode (Test Centre): one session-start line tagged .workouts. Zero-cost when off.
-        emitWorkoutsTrace {
-            com.noop.analytics.WorkoutsTrace.sessionLine(
-                event = "start", sportKey = WorkoutEditing.traceSportKey(sport.name), hrSamples = 0,
-            )
-        }
-        if (gpsEnabled) {
-            // Hand the route to the process-level session and make sure the foreground service is up to
-            // collect it — even if the user hasn't opted into background connection, the route must keep
-            // tracking with the screen off (#215). Then mirror the shared route back into the UI state.
-            GpsSession.start(startMs, sport.name)
-            WhoopConnectionService.start(appContext)
-            observeGpsSession()
-        } else {
-            // A non-GPS session has no process-level GpsSession backing it, so make it durable: snapshot
-            // it now (and on every captured sample) so an OS kill mid-session can be rehydrated + ended
-            // on relaunch (#529). GPS sessions are already covered by GpsSession's process durability.
-            persistNonGpsWorkout(_activeWorkout.value)
-        }
-    }
+    // Workouts screen and detail sheet.
+    val workouts: StateFlow<List<WorkoutRow>> get() = workoutsController.workouts
+    val workoutsRead: StateFlow<Boolean> get() = workoutsController.workoutsRead
 
-    /** Snapshot the in-flight NON-GPS workout to durable storage (#529). No-op for a GPS session (the
-     *  process-level [GpsSession] already makes that durable) or when nothing is running. */
-    private fun persistNonGpsWorkout(w: ActiveWorkout?) {
-        if (w == null || w.gpsEnabled) return
-        runCatching {
-            activeWorkoutStore.save(
-                ActiveWorkoutPersistence.Snapshot(
-                    startMs = w.startMs,
-                    sportName = w.sport.name,
-                    deviceId = deviceId,
-                    samples = w.samples,
-                    avgHr = w.avgHr,
-                    peakHr = w.peakHr,
-                    liveStrain = w.liveStrain,
-                    pausedAtMs = w.pausedAtMs,
-                    pausedDurationMs = w.pausedDurationMs,
-                ),
-            )
-        }
-    }
+    fun loadWorkouts() = workoutsController.loadWorkouts()
+    suspend fun compareWorkoutsWithCore(): List<com.noop.core.CoreWorkoutRows.Deviation>? =
+        workoutsController.compareWorkoutsWithCore()
+    fun seedWorkoutReportFrontier() = workoutsController.seedWorkoutReportFrontier()
+    suspend fun workoutHrBuckets(from: Long, to: Long, source: String = "",
+                                 rowDeviceId: String = deviceId): List<com.noop.data.HrBucket> =
+        workoutsController.workoutHrBuckets(from, to, source, rowDeviceId)
+    suspend fun workoutZoneMinutes(from: Long, to: Long, source: String = "",
+                                   rowDeviceId: String = deviceId): List<Double>? =
+        workoutsController.workoutZoneMinutes(from, to, source, rowDeviceId)
+    suspend fun workoutHeartRateRecovery(from: Long, to: Long, source: String = "",
+                                         rowDeviceId: String = deviceId): com.noop.analytics.HeartRateRecovery.Result? =
+        workoutsController.workoutHeartRateRecovery(from, to, source, rowDeviceId)
+    suspend fun workoutSteps(from: Long, to: Long): Int? = workoutsController.workoutSteps(from, to)
+    fun saveManualWorkout(row: WorkoutRow, replacing: WorkoutRow? = null) =
+        workoutsController.saveManualWorkout(row, replacing)
+    fun relabelDetected(row: WorkoutRow, sport: String) = workoutsController.relabelDetected(row, sport)
+    fun dismissDetected(row: WorkoutRow) = workoutsController.dismissDetected(row)
+    fun deleteWorkout(row: WorkoutRow) = workoutsController.deleteWorkout(row)
+    fun removeImportedWorkout(row: WorkoutRow, onRemoved: () -> Unit = {}) =
+        workoutsController.removeImportedWorkout(row, onRemoved)
+    fun replaceImportedWorkout(edited: WorkoutRow, original: WorkoutRow) =
+        workoutsController.replaceImportedWorkout(edited, original)
+    fun mergeWorkouts(rows: List<WorkoutRow>, sport: String? = null) = workoutsController.mergeWorkouts(rows, sport)
+    fun bulkDeleteWorkouts(rows: List<WorkoutRow>) = workoutsController.bulkDeleteWorkouts(rows)
+    /** The undo bar's commit for workouts: deletes now and answers whether it was written. */
+    suspend fun deleteWorkoutsNow(rows: List<WorkoutRow>): Boolean = workoutsController.deleteWorkoutsNow(rows)
 
-    /** Mirror the process-level [GpsSession] route into [_activeWorkout] while the ViewModel is alive.
-     *  Re-attachable: also used by [rehydrateActiveGpsWorkout] after a VM/process restart. */
-    private fun observeGpsSession() {
-        gpsJob?.cancel()
-        gpsJob = viewModelScope.launch {
-            GpsSession.state.collect { s ->
-                val w = _activeWorkout.value ?: return@collect
-                _activeWorkout.value = w.copy(track = s.track, distanceM = s.distanceM, paceSecPerKm = s.paceSecPerKm)
-            }
-        }
-    }
-
-    /**
-     * If a GPS workout is still tracking in the background (process kept alive by the foreground
-     * service) but this ViewModel was recreated, rebuild the active-workout card from [GpsSession] so
-     * reopening the app doesn't hide an in-flight ride. HR samples that elapsed while the UI was gone
-     * aren't recoverable here (they stream live), but the route — the thing #215 was about — is intact.
-     */
-    private fun rehydrateActiveGpsWorkout() {
-        val s = GpsSession.state.value
-        if (!s.active || _activeWorkout.value != null) return
-        val sport = WorkoutSport.all.firstOrNull { it.name == s.sportName } ?: WorkoutSport.default
-        _activeWorkout.value = ActiveWorkout(
-            startMs = s.startMs, sport = sport, gpsEnabled = true,
-            track = s.track, distanceM = s.distanceM, paceSecPerKm = s.paceSecPerKm,
-            pausedAtMs = s.pausedAtMs, pausedDurationMs = s.pausedDurationMs,
-        )
-        observeGpsSession()
-    }
-
-    /**
-     * If a NON-GPS manual workout was in flight when the OS killed the process, rebuild its active-workout
-     * card from the durable snapshot so reopening the app doesn't lose it — the session can still be ended
-     * and saved (#529). The non-GPS analogue of [rehydrateActiveGpsWorkout], lighter: there's no route /
-     * foreground service to reattach, just the persisted HR window + running stats. A GPS session takes
-     * the GPS rehydrate path instead and is never persisted here, so the two never collide. No-op if a
-     * workout is already live (a live session wins over a stale snapshot) or nothing is stored.
-     */
-    private fun rehydrateActiveNonGpsWorkout() {
-        if (_activeWorkout.value != null) return
-        val snap = activeWorkoutStore.load() ?: return
-        val sport = WorkoutSport.all.firstOrNull { it.name == snap.sportName } ?: WorkoutSport.default
-        _activeWorkout.value = ActiveWorkout(
-            startMs = snap.startMs, sport = sport, gpsEnabled = false,
-            samples = snap.samples, avgHr = snap.avgHr, peakHr = snap.peakHr, liveStrain = snap.liveStrain,
-            pausedAtMs = snap.pausedAtMs, pausedDurationMs = snap.pausedDurationMs,
-        )
-    }
-
-    fun toggleWorkoutPause() {
-        val w = _activeWorkout.value ?: return
-        val now = System.currentTimeMillis()
-        val updated = if (w.pausedAtMs == null) {
-            if (w.gpsEnabled) GpsSession.pause()
-            w.copy(pausedAtMs = now)
-        } else {
-            if (w.gpsEnabled) GpsSession.resume()
-            w.copy(pausedAtMs = null, pausedDurationMs = w.pausedDurationMs + (now - w.pausedAtMs))
-        }
-        _activeWorkout.value = updated
-        persistNonGpsWorkout(updated)
-    }
-
-    /** Abort the active workout and discard all in-flight data. */
-    fun discardWorkout() {
-        val w = _activeWorkout.value ?: return
-        _activeWorkout.value = null
-        gpsJob?.cancel(); gpsJob = null
-        activeWorkoutStore.clear()
-        if (w.gpsEnabled) {
-            GpsSession.stop()
-            if (!NoopPrefs.backgroundConnection(appContext)) WhoopConnectionService.stop(appContext)
-        }
-        _lastWorkout.value = null
-    }
-
-    /** Finish the active workout: score the captured HR window + finalize the GPS route, save a
-     *  WorkoutRow, and (opt-in) write it to Health Connect. A session with no HR AND no track is
-     *  discarded quietly. Double-buzz confirms the save. */
-    fun endWorkout() {
-        val w = _activeWorkout.value ?: return
-        _activeWorkout.value = null
-        gpsJob?.cancel(); gpsJob = null
-        // Drop the durable non-GPS snapshot the instant the session ends — whether it saves below or is
-        // discarded as too-short — so a relaunch never rehydrates an already-finished session (#529).
-        activeWorkoutStore.clear()
-        // The process-level session is authoritative for the route: it kept accumulating even if this
-        // ViewModel was cleared mid-ride (screen off), so [w.track] may be stale. Stop it and take its
-        // final track. A non-GPS workout has nothing in the session, so fall back to the local track. (#215)
-        val track = if (w.gpsEnabled) GpsSession.stop() else w.track
-        val distanceM = if (w.gpsEnabled) RouteMath.totalMeters(track) else w.distanceM
-        // If we promoted the foreground service ONLY to keep GPS tracking alive (the user hasn't opted
-        // into the background connection), drop it now the route is finished — otherwise a lingering
-        // "Connected" notification would outlive the workout. With background-connection on, leave it
-        // up. Done here (before the discard early-return) so an empty GPS session tears down too. (#215)
-        if (w.gpsEnabled && !NoopPrefs.backgroundConnection(appContext)) {
-            WhoopConnectionService.stop(appContext)
-        }
-        val samples = w.samples
-        if (samples.size < 2 && track.size < 2) {
-            // Workouts & GPS test mode: record WHY a session vanished (too short / no track), tagged .workouts.
-            emitWorkoutsTrace {
-                com.noop.analytics.WorkoutsTrace.sessionLine(
-                    event = "discarded", sportKey = WorkoutEditing.traceSportKey(w.sport.name),
-                    hrSamples = samples.size, gpsPoints = if (w.gpsEnabled) track.size else null,
-                )
-            }
-            _lastWorkout.value = null
-            return
-        }
-        val endMs = System.currentTimeMillis()
-        // A session under a minute is a start/stop nobody meant to keep. Twin of Swift
-        // `AppModel.endWorkout`, and the same floor the manual doors enforce, so a workout is treated
-        // identically whether it was tracked or typed in. Discarded at SAVE rather than pruned later:
-        // nothing that ever held training data is removed.
-        val elapsedSeconds = (endMs - w.startMs) / 1000L
-        if (elapsedSeconds < WorkoutEditing.MIN_MANUAL_SPAN_SECONDS) {
-            emitWorkoutsTrace {
-                com.noop.analytics.WorkoutsTrace.sessionLine(
-                    event = "discarded", sportKey = WorkoutEditing.traceSportKey(w.sport.name),
-                    hrSamples = samples.size, durationSec = elapsedSeconds.toInt(),
-                    gpsPoints = if (w.gpsEnabled) track.size else null,
-                )
-            }
-            _lastWorkout.value = null
-            return
-        }
-        val pausedMs = w.pausedDurationMs + (w.pausedAtMs?.let { endMs - it } ?: 0L)
-        val activeDurationMs = (endMs - w.startMs - pausedMs).coerceAtLeast(0L)
-        val avg = if (samples.isNotEmpty()) samples.sumOf { it.bpm } / samples.size else null
-        // `w.peakHr` can exceed every sample: a repeated second's higher reading is folded into it, not recorded.
-        val peak = if (samples.isNotEmpty()) maxOf(samples.maxOf { it.bpm }, w.peakHr) else null
-        // #983: score the SAVED workout with the wearer's measured resting HR, not the hardcoded
-        // default of 60. %HRR is (bpm - resting) / (max - resting), so the default moves every zone
-        // boundary — at 136 bpm with maxHR 190 it is the difference between zone 1 and zone 2. Today's
-        // Effort and the manual rescore (#972) already thread this, so the stored number used to
-        // disagree with its own re-score. Read once here, at save time; the live readout during the
-        // session is a transient running estimate and deliberately left alone.
-        val restingHR = _today.value?.restingHr?.toDouble() ?: StrainScorer.defaultRestingHR
-        val strain = if (samples.size >= 2)
-            StrainScorer.strain(samples, maxHR = profileStore.hrMax.toDouble(),
-                restingHR = restingHR, method = NoopPrefs.effortMethod(appContext),
-                sex = profileStore.sex) else null
-        // Estimate calories from the captured HR window (same Keytel/Harris–Benedict model the
-        // auto-detector uses) so a manual session shows energy too, not just duration/strain. (#117)
-        val energyKcal = if (samples.size >= 2)
-            // #983: same measured resting HR as the strain above, not null. The calories model's
-            // active-vs-resting threshold sits at resting + 30% HRR, so the default silently shifts what
-            // counts as active — and #972 already threads it in the rescore path, so leaving it null here
-            // meant a saved workout's kcal disagreed with its own re-score just as its Effort did.
-            Calories.estimateBoutCalories(samples, currentProfile(), profileStore.hrMax.toDouble(), restingHR)
-                .first.takeIf { it > 0 }
-        else null
-        val row = WorkoutRow(
-            deviceId = deviceId, startTs = w.startMs / 1000, endTs = endMs / 1000,
-            sport = w.sport.name, source = "manual", durationS = activeDurationMs / 1000.0,
-            energyKcal = energyKcal,
-            avgHr = avg, maxHr = peak, strain = strain,
-            distanceM = distanceM.takeIf { it > 0 },
-            routePolyline = if (track.size >= 2) RouteMath.encode(track) else null,
-        )
-        _lastWorkout.value = row
-        // Workouts & GPS test mode: one session-end summary tagged .workouts (the lastSessionSummary readout
-        // source) carrying the captured HR window size, the duration, and the accepted GPS point count (the
-        // final track), so the lifecycle of a saved session is visible end to end. Zero-cost when off.
-        emitWorkoutsTrace {
-            com.noop.analytics.WorkoutsTrace.sessionLine(
-                event = "end", sportKey = WorkoutEditing.traceSportKey(w.sport.name), hrSamples = samples.size,
-                durationSec = (activeDurationMs / 1000L).toInt(),
-                gpsPoints = if (w.gpsEnabled) track.size else null,
-            )
-        }
-        buzz(2, HapticPrefs.WORKOUT)
-        viewModelScope.launch {
-            val saved = runCatching { repository.upsertWorkouts(listOf(row)) }.isSuccess
-            // #528: persist the live 1 Hz workout HR into hrSample so it can export to Health Connect
-            // at full resolution NOW (the HR export keeps workout-window samples un-decimated), instead
-            // of only after the next strap offload sync. IGNORE-on-conflict makes a later sync of the
-            // same seconds a no-op.
-            runCatching { if (samples.isNotEmpty()) repository.insertHr(samples) }
-            // The Workouts screen collects this list even while the live capture sheet is open. Refresh
-            // after the row and HR are persisted so its sessions, stats and first-workout empty state
-            // update without leaving and re-entering the screen.
-            if (saved) loadWorkouts()
-            if (_hcWriteback.value) {
-                runCatching { HealthConnectWriter.writeExercise(appContext, row, w.sport.exerciseType) }
-                // #528: export the just-captured HR series now (workout row already upserted above, so
-                // the export's window logic keeps these samples at full 1 Hz rather than ~1/30 s).
-                writebackHealthConnectNow()
-            }
-        }
-    }
-
-    /** Append the current smoothed bpm to the active workout and recompute its running strain. Called
-     *  from ingestHr on every fresh sample; a no-op when no workout is running. */
-    private fun captureWorkoutSample(bpm: Int) {
-        // `_activeWorkout` (declared further down) can still be null HERE: the HR collector in the first
-        // init block can fire ingestHr -> captureWorkoutSample INLINE during construction (a StateFlow
-        // replays its current value to a new collector), before this field's initializer has run — the
-        // JVM field-init footgun. The safe-call tolerates that one-shot race; once constructed it is
-        // never null. (Fixes the NPE in @maddognik's ADB: captureWorkoutSample -> getValue on null.)
-        @Suppress("UNNECESSARY_SAFE_CALL")
-        val w = _activeWorkout?.value ?: return
-        if (w.pausedAtMs != null) return
-        // One sample a second. This runs on every LiveState emission that carries a heart rate — any field
-        // changing, not only the rate — so a second often arrives more than once with one `ts`, and Effort
-        // credits a zero gap with a full second (`StrainScorer.sampleDurationsMinutes`): each repeat counted
-        // as another second of effort, live and in the saved workout. A refused reading still reaches the peak: the
-        // rate moving is often why this ran, so it can be a within-second high; only the peak is published for it,
-        // with no rescore and no snapshot. Twin of iOS `ActiveWorkout.recordSample`.
-        val ts = System.currentTimeMillis() / 1000
-        if (w.samples.lastOrNull()?.ts == ts) {
-            if (bpm > w.peakHr) _activeWorkout.value = w.copy(peakHr = bpm)
-            return
-        }
-        val s = w.samples + HrSample(deviceId = deviceId, ts = ts, bpm = bpm)
-        val strain = StrainScorer.strain(
-            s, maxHR = profileStore.hrMax.toDouble(),
-            method = NoopPrefs.effortMethod(appContext), sex = profileStore.sex) ?: 0.0
-        val updated = w.copy(
-            // Grown by comparison, not recomputed from `s`, so a peak folded in from a repeated second is kept.
-            samples = s, avgHr = s.sumOf { it.bpm } / s.size, peakHr = maxOf(w.peakHr, bpm), liveStrain = strain,
-        )
-        _activeWorkout.value = updated
-        // Re-snapshot the durable non-GPS session so a process kill keeps the latest accumulated HR (#529).
-        persistNonGpsWorkout(updated)
-    }
-
-    // MARK: - Workouts screen (load + manual edit · relabel · dismiss · delete) (#107)
-    //
-    // The screen observes [workouts]; every mutation re-loads it so the list reflects the new state
-    // immediately. Loads ALL sources — strap (imported + manual), Apple Health / Health Connect, and
-    // grandfathered DETECTED bouts under "<deviceId>-noop" — then filters out dismissed detected bouts
-    // so legacy history remains visible and removable. Mirrors macOS
-    // Repository.workoutRows.
-
-    private val _workouts = MutableStateFlow<List<WorkoutRow>>(emptyList())
-    /** All workouts for the Workouts screen (newest first), dismissed detected bouts removed. */
-    val workouts: StateFlow<List<WorkoutRow>> = _workouts.asStateFlow()
+    // MARK: - Sleep edits (bed and wake times · delete · undo · naps)
 
     /** Persist a bed/wake-time edit for one sleep session (delete-then-upsert at the new window), then
      *  re-score the affected day immediately so Charge / Rest / recovery and the persisted
@@ -1905,15 +1768,96 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         rescoreAfterEdit()
     }
 
-    /** Persist a bed/wake edit across a BRIDGED night's fragments (#1492), then re-score as
-     *  [updateSleepSessionTimes] does. The single-row call edits the winning fragment only, which on a
-     *  split night defines neither the displayed bedtime nor the displayed wake. */
-    suspend fun updateSleepGroupTimes(
-        group: List<com.noop.data.SleepSession>, newStartTs: Long, newEndTs: Long,
-    ) {
-        runCatching { repository.updateSleepGroupTimes(group, newStartTs, newEndTs) }
-        rescoreAfterEdit()
+    /**
+     * Correct the bed and wake times of the night on screen, through the shared core.
+     *
+     * [blocks] are the night's OWN rows, as the core named them when it built the night
+     * (`CoreRead.Night.blocks`). That is the whole point of this path: the previous version looked the
+     * group up a second time in the imported lane alone, so a night NOOP had computed itself could not be
+     * corrected at all, in silence. Every attempt now writes one line to the strap log and answers with a
+     * named outcome, so the screen can say what happened instead of closing as if it had worked.
+     */
+    suspend fun editSleepNight(blocks: List<com.noop.core.CoreRead.Night.Block>,
+                               newStartTs: Long, newEndTs: Long,
+                               method: String, motionAwareWake: Boolean,
+                               relocating: Boolean = false, recipe: String = "standard"): com.noop.core.CoreSleepEdit.Answer {
+        val answer = withContext(Dispatchers.IO) {
+            com.noop.core.CoreSleepEdit.editTimes(blocks, newStartTs, newEndTs, activeStrapId,
+                                                  method, motionAwareWake, allowRelocation = relocating,
+                                                  recipe = recipe)
+        }
+        finishSleepChange("Sleep edit", blocks.size, "${clockForLog(newStartTs)} → ${clockForLog(newEndTs)}",
+                          answer)
+        return answer
     }
+
+    /** Take the night on screen out of the store, every block of it, through the same path as the edit. */
+    suspend fun deleteSleepNight(blocks: List<com.noop.core.CoreRead.Night.Block>): com.noop.core.CoreSleepEdit.Answer {
+        val answer = withContext(Dispatchers.IO) { com.noop.core.CoreSleepEdit.deleteNight(blocks) }
+        finishSleepChange("Sleep delete", blocks.size, "", answer)
+        return answer
+    }
+
+    /**
+     * Put back what the last retirement took out. The rows themselves are held by the core under [token];
+     * the deletion markers are lifted here, because this platform is where they are kept.
+     */
+    suspend fun undoSleepRetirement(token: String,
+                                    retired: List<com.noop.core.CoreSleepEdit.Retired>): Boolean {
+        val answer = withContext(Dispatchers.IO) { com.noop.core.CoreSleepEdit.undo(token) }
+        // The markers come off only once the rows are actually back. Lifting them first and then failing
+        // leaves the worst of both: the night still deleted, and nothing left to stop the next analysis
+        // pass re-detecting it with the detector's own bounds.
+        if (answer.ok) {
+            for (row in retired.filter { it.writesTombstone }) {
+                runCatching { repository.allowSleepReDetection(row.deviceId, row.startTs) }
+            }
+        }
+        ble.externalLog("Sleep undo: ${retired.size} block(s) — ${answer.outcome.raw}")
+        if (answer.ok) {
+            com.noop.core.CoreShadow.noteDataChanged()
+            launchRescoreAfterEdit()
+        }
+        return answer.ok
+    }
+
+    /**
+     * The half of a sleep change that is this platform's own: write the deletion markers the core asked
+     * for, say in the strap log what was attempted and what came of it, and score the day again.
+     *
+     * The log line is written for EVERY attempt, the refusals included. A correction is a handful of taps
+     * a week, so saying so costs nothing, and it is exactly what was missing when a tester reported that
+     * editing a night did nothing at all: his log held not one word about it.
+     */
+    private suspend fun finishSleepChange(what: String, blocks: Int, window: String,
+                                          answer: com.noop.core.CoreSleepEdit.Answer) {
+        for (row in answer.retired.filter { it.writesTombstone }) {
+            runCatching { repository.markSleepDismissed(row.deviceId, row.startTs, row.endTs) }
+        }
+        val detail = buildString {
+            append("$what: $blocks block(s)")
+            if (window.isNotEmpty()) append(", $window")
+            append(if (answer.ok) " — saved" else " — refused: ${answer.outcome.raw}")
+            // What the store observed, so a refusal names its cause (a database swapped by a restore, a row a
+            // concurrent pass replaced, an SQLite error) instead of one word for all of them.
+            answer.detail?.let { append(" ($it)") }
+            if (answer.retired.isNotEmpty()) append(" (${answer.retired.size} retired)")
+        }
+        ble.externalLog(detail)
+        if (answer.ok) {
+            // The write happened inside the core, so nothing on this side has told the screens that the
+            // store moved. Without this the correction lands in the database and the Sleep tab keeps
+            // drawing the old night until something else happens to bump the revision — saved, and
+            // apparently not, which is the shape this whole change is about. Found in the emulator; no
+            // unit test reaches it.
+            com.noop.core.CoreShadow.noteDataChanged()
+            launchRescoreAfterEdit()
+        }
+    }
+
+    private fun clockForLog(ts: Long): String =
+        java.time.Instant.ofEpochSecond(ts).atZone(java.time.ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
 
     /** Delete one sleep session, then re-score the affected day immediately so the dashboard aggregates
      *  recompute as if the misread night were never recorded — matching Swift SleepView's analyzeRecent()
@@ -1921,7 +1865,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  optimistically, so the day recomputes without the misread night either way. (#281) */
     suspend fun deleteSleepSession(session: com.noop.data.SleepSession) {
         runCatching { repository.deleteSleepSession(session) }
-        rescoreAfterEdit()
+        launchRescoreAfterEdit()
     }
 
     /** Undo the most recent sleep delete (#65): restore the row into its ORIGINAL namespace, lift the
@@ -1929,19 +1873,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  analyzeRecent() after undoDeleteSleepSession. Swallows persist failures. */
     suspend fun undoDeleteSleepSession(session: com.noop.data.SleepSession) {
         runCatching { repository.undoDeleteSleepSession(session) }
-        rescoreAfterEdit()
-    }
-
-    /** Restore EVERY session the undo strip is holding, then re-score ONCE (#1492).
-     *
-     *  A bed/wake correction can retire several fragments of a bridged night, and the single-session call
-     *  above re-scores on each invocation — looping it would run a full analyzeRecent per restored
-     *  fragment, back to back, on the exact pass #1005/#836 found to be the heaviest thing NOOP does in the
-     *  background. The restores are independent; only the scoring needs to see the finished set. */
-    suspend fun undoDeleteSleepSessions(sessions: List<com.noop.data.SleepSession>) {
-        if (sessions.isEmpty()) return
-        sessions.forEach { runCatching { repository.undoDeleteSleepSession(it) } }
-        rescoreAfterEdit()
+        launchRescoreAfterEdit()
     }
 
     /** Re-open one deliberately deleted sleep window (#515): remove its durable tombstone first, then
@@ -1972,7 +1904,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  recomputes from the persisted rows on its next reload. */
     suspend fun addManualNap(startTs: Long, endTs: Long) {
         runCatching { repository.addManualNap(deviceId, startTs, endTs) }
-        rescoreAfterEdit()
+        launchRescoreAfterEdit()
     }
 
     // --- On-device short-nap detection (PR #569 reimpl under NoopApp). Candidates are detected on the
@@ -1987,20 +1919,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         com.noop.analytics.NapPrefs.setEnabled(appContext, enabled)
     }
 
-    /** The detected naps awaiting review (newest first). Read on demand by the Automations review card. */
-    fun pendingNaps(): List<com.noop.analytics.NapCandidate> =
-        com.noop.data.NapStore.pending(appContext)
+    /** The detected naps awaiting review (newest first). Shown on the Sleep page. */
+    val pendingNaps = com.noop.data.NapStore.observePending(appContext)
 
-    /** Accept a detected nap: persist it as a manual nap session (the SAME #508 overlap-guarded path) and
-     *  drop it from the review queue. Returns the still-pending list for the UI to re-render. */
-    suspend fun acceptDetectedNap(candidate: com.noop.analytics.NapCandidate): List<com.noop.analytics.NapCandidate> {
+    /** Save the accepted nap through the overlap-guarded manual path before removing it from review. */
+    suspend fun acceptDetectedNap(candidate: com.noop.analytics.NapCandidate) {
         addManualNap(candidate.start, candidate.end)
-        return com.noop.data.NapStore.remove(appContext, com.noop.data.NapStore.idFor(candidate))
+        com.noop.data.NapStore.remove(appContext, com.noop.data.NapStore.idFor(candidate))
     }
 
-    /** Dismiss a detected nap: drop it AND remember the window so a re-detect can't re-queue it. */
-    fun dismissDetectedNap(candidate: com.noop.analytics.NapCandidate): List<com.noop.analytics.NapCandidate> =
+    /** Remember the dismissed window so detection cannot queue it again. */
+    fun dismissDetectedNap(candidate: com.noop.analytics.NapCandidate) {
         com.noop.data.NapStore.dismiss(appContext, com.noop.data.NapStore.idFor(candidate))
+    }
 
     /**
      * Re-score recent days right after an edit that changes them (a sleep edit / delete / add-nap, or a
@@ -2014,321 +1945,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * is rethrown so a ViewModel teardown mid-edit isn't swallowed (matches the loop's #125 handling).
      */
     private suspend fun rescoreAfterEdit() {
-        runCatching {
-            // #1816: set the motion sink before the pass, clear it after (same pattern as the 15-min loop).
-            IntelligenceEngine.stepsHasMotionSink = { hasMotion ->
-                profileStore.stepsHasBankedMotion = hasMotion
-            }
-            IntelligenceEngine.analyzeRecent(
-                repo = repository,
-                profile = currentProfile(),
-                importedDeviceId = deviceId,
-                maxHROverride = profileStore.hrMaxOverride
-                    .takeIf { it > 0 }?.toDouble(),
-                ownerSource = RegistryDayOwnerSource(noopApp.deviceRegistry),
-                manualStepCoefficient = profileStore.stepsManualOverride,
-                persistStepsCalibration = { cal ->
-                    profileStore.stepsCalibrationCoefficient = cal.coefficient
-                    profileStore.stepsCalibrationSampleDays = cal.sampleDays
-                    profileStore.stepsCalibrationConfidence = cal.confidence
-                    profileStore.stepsCalibrationManual = cal.manual
-                },
-                // Persisted steps-calibration motion folds. The analytics layer is Context-free, so
-                // the payload is read and written here; without it the sixty-day fold is re-paid in
-                // full after every relaunch. A derived cache — a missing or unreadable payload just
-                // re-folds (see StepsMotionCache).
-                stepsMotionCacheGet = { NoopPrefs.stepsMotionCache(appContext) },
-                stepsMotionCacheSet = { NoopPrefs.setStepsMotionCache(appContext, it) },
-                baselineEpoch = NoopPrefs.of(appContext)
-                    .getLong(Baselines.hrvBaselineEpochKey, 0L).toDouble(),
-                recoveryEpoch = NoopPrefs.of(appContext)
-                    .getLong(Baselines.recoveryBaselineEpochKey, 0L).toDouble(),
-                // #195/#141: keep the HRV window consistent with the 15-min loop — without this a sleep edit
-                // would re-score + persist every night's HRV over the WHOLE night, silently overwriting the
-                // deep-window value (the "deep sleep window changes nothing" bug).
-                deepHrvWindow = UnitPrefs.hrvWindow(appContext) == HrvWindow.DEEP_SLEEP,
-                // Experimental sleep staging (V2) — same flag the 15-min loop reads (default TRUE), so a
-                // manual re-score after an edit stages with the same engine the user chose. (V7 Pillar 3b)
-                useExperimentalSleepV2 = PuffinExperiment.from(appContext).experimentalSleepV2,
-                // Opt-in motion-aware wake refinement (#364 follow-up) — same flag the 15-min loop reads.
-                useMotionAwareWake = PuffinExperiment.from(appContext).motionAwareWake,
-                // #103: SpO₂ candidate @82 display toggle — same flag the 15-min loop reads.
-                spo2CandidateDisplay = NoopPrefs.spo2CandidateDisplay(appContext),
-                effortMethod = NoopPrefs.effortMethod(appContext),
-                dayCycleMode = NoopPrefs.dayCycleMode(appContext),
-            )
-        }.onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
-        IntelligenceEngine.stepsHasMotionSink = null
-    }
-    fun loadWorkouts() {
-        viewModelScope.launch {
-            val now = System.currentTimeMillis() / 1000
-            // #28: read across the strap-id + "my-whoop" union (like HR/sleep), so a re-added/newly-paired
-            // strap whose workouts live under "my-whoop" isn't shown an empty Workouts screen.
-            val whoop = repository.workoutsUnion(deviceId, 0L, now)
-            val apple = repository.workouts("apple-health", 0L, now) +
-                repository.workouts("health-connect", 0L, now)
-            val detected = repository.detectedWorkoutsUnion(deviceId, 0L, now)
-            // Imported lifting sessions (Hevy / Liftosaur) carry a volume-load note but no HR — they're
-            // a strength-volume estimate, not cardio. Kept OUT of the strap HR-fill below so we never
-            // fabricate a heart rate the lift never measured.
-            val lifting = repository.workouts(LiftingImporter.SOURCE_ID, 0L, now)
-            // #29: imported activity FILES (FIT / GPX / TCX) live under their own "activity-file" source, so
-            // without reading it a successful file import never appears in the Workouts list (Data Sources
-            // counts it, the load didn't). They're cardio (often GPS + HR), so they go through the strap
-            // HR-fill below like the imported Apple sessions — a GPX with no HR borrows the strap's, while a
-            // FIT that already carries HR is untouched (fill only fills nulls).
-            val activityFiles = repository.workouts(ActivityFileImporter.SOURCE_ID, 0L, now)
-            val markers = repository.dismissedDetectedUnion(deviceId)
-            // Fill imported sessions' missing HR from strap samples (#77), same as before; detected /
-            // manual rows already carry their own HR so they pass through unchanged. #961: also backfill a
-            // strap-native row's Effort (strain) from the strap trace when it's null, so a live/manual
-            // session that ended with sparse HR can't show a blank Effort while the day total counted it.
-            // #1601: pass the ACTIVE strap id. Left to its "my-whoop" default, the fill resolved
-            // `importedSourceIdsFor("my-whoop")` = the canonical id ALONE, while the detail sheet's chart,
-            // zones and HR-recovery all resolve `importedSourceIdsFor(deviceId)` = active ∪ canonical. On
-            // an install whose strap banks under a non-canonical id the chart therefore found HR and this
-            // fill did not, and an imported session rendered "AVG –" beside a populated graph, a full zone
-            // split and a peak — every one of them derived from the samples the average claimed not to
-            // have. The fill's own doc promises "display == graph == zones == effort by construction";
-            // this is the line that has to pass the same id for that to hold.
-            val filled = repository.fillWorkoutHrFromStrap(
-                (whoop + apple + detected + activityFiles),
-                strapDeviceId = deviceId,
-                strainMaxHR = profileStore.hrMax.toDouble(),
-                strainSex = profileStore.sex,
-                effortMethod = NoopPrefs.effortMethod(appContext),
-            )
-            // #687: collapse the SAME activity tracked live under the strap AND imported from Health
-            // Connect / Apple Health into one richer entry — they sit under different sources so without
-            // this they show as two sessions. Dedup runs on the dismissed-filtered set, before the sort.
-            val filteredRows = WorkoutEditing.filterDismissed(filled + lifting, markers)
-            // Workouts & GPS test mode: when on, run the dedup twin which returns the BYTE-IDENTICAL kept list
-            // plus a trace line per collapsed cross-source pair, tagged .workouts. Zero-cost when off (the gate
-            // is one SharedPreferences bool read), and the kept list equals dedupCrossSource exactly, so the
-            // workout list the screen shows is unchanged. Mirrors the macOS Repository.workoutRows wiring.
-            val deduped = if (com.noop.testcentre.TestCentre.from(appContext)
-                    .active(com.noop.testcentre.TestDomain.WORKOUTS)
-            ) {
-                val (kept, trace) = WorkoutEditing.dedupCrossSourceTrace(filteredRows)
-                for (line in trace) ble.externalLog(line, com.noop.testcentre.TestDomain.WORKOUTS)
-                kept
-            } else {
-                WorkoutEditing.dedupCrossSource(filteredRows)
-            }
-            val sorted = deduped.sortedByDescending { it.startTs }
-            _workouts.value = sorted
-            // Post-workout summary (#517) — opt-in, default OFF. The newest session (by start) drives a
-            // one-shot Effort + duration + avg-HR notification when it's strictly newer than the last one
-            // summarised, so a re-sync of the same backlog never re-fires. Honest timing: a strap-only
-            // workout only surfaces on the next history offload, so the copy says "after your strap synced".
-            sorted.firstOrNull()?.let { maybeNotifyWorkout(it) }
-        }
-    }
-
-    /** Seed the post-workout notification frontier to the newest existing workout WITHOUT notifying, so
-     *  enabling the toggle doesn't immediately fire a summary for a session already in history (#517).
-     *  Called from the Settings toggle. Reads the already-loaded list; only advances the marker forward. */
-    fun seedWorkoutReportFrontier() {
-        ScheduledReportNotifier.seedWorkoutFrontier(appContext, _workouts.value.maxOfOrNull { it.startTs })
-    }
-
-    /** Build the opt-in post-workout summary copy from [row] (Effort on the user's scale, duration, avg HR)
-     *  and hand it to the notifier, which applies the strictly-newer gate. avgHr is omitted when absent —
-     *  never invented. No-op when the toggle is off (gated inside the notifier). */
-    private fun maybeNotifyWorkout(row: WorkoutRow) {
-        // Effort is the workout's stored 0–100 strain, shown on the user's chosen scale (0–100 or 0–21).
-        // A session with no scored strain still gets a summary (duration + HR), but without an Effort line.
-        val scale = UnitPrefs.effortScale(appContext)
-        val durMin = ((row.durationS ?: (row.endTs - row.startTs).toDouble()) / 60.0).roundToInt()
-        val (title, body) = if (row.strain != null) {
-            ScheduledReportPolicy.workoutCopy(
-                sportLabel = WorkoutEditing.displaySport(row.sport),
-                effortDisplay = UnitFormatter.effortDisplay(row.strain, scale),
-                effortMaxLabel = UnitFormatter.effortScaleMax(scale),
-                durationLabel = ScheduledReportPolicy.durationLabel(durMin),
-                avgHr = row.avgHr,
-            )
-        } else {
-            // No strain: a leaner summary that still tells the user the session landed.
-            val pieces = buildList {
-                add(ScheduledReportPolicy.durationLabel(durMin))
-                row.avgHr?.let { add("avg $it bpm") }
-            }
-            "Workout logged: ${WorkoutEditing.displaySport(row.sport)}" to
-                (pieces.joinToString(" · ") + ". Summarised after your strap synced.")
-        }
-        ScheduledReportNotifier.onWorkout(appContext, row.startTs, title, body)
-    }
-
-    // MARK: - Workout detail reads (#410) — suspend helpers, additive
-
-    /** Downsampled HR (mean bpm per bucket) over ONE workout's [from, to] window for the detail
-     *  HR-curve. A short session wants a finer bucket than the Today 24h chart (300 s would flatten a
-     *  30-min run to ~6 points), so the bucket scales with duration: ~120 buckets across the window,
-     *  floored at 15 s and capped at 300 s. Mirrors macOS Repository.workoutHrBuckets. */
-    suspend fun workoutHrBuckets(
-        from: Long,
-        to: Long,
-        source: String = "",
-        rowDeviceId: String = deviceId,
-    ): List<com.noop.data.HrBucket> {
-        if (to <= from) return emptyList()
-        val span = to - from
-        val bucket = (span / 120).coerceIn(15L, 300L)
-        // #856: read the ids this row actually belongs to. A bout detected on a SECOND WHOOP charts
-        // from the strap that recorded it; an imported row gets the active ∪ canonical union, since it
-        // has no strap of its own and the worn strap may bank under either after a re-add. Previously
-        // this read the single active id, so both cases could chart the wrong data — and disagree with
-        // the Avg HR on the same card. Defaults keep any caller without a row on today's behaviour.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
-        return runCatching { repository.hrBucketsFor(ids, from, to, bucket) }.getOrDefault(emptyList())
-    }
-
-    /** Per-zone MINUTES for a workout window, binning the strap's raw HR samples into the age-derived
-     *  (Tanaka) %HRmax zones — the same display zone model the Workouts screen uses for imported zone
-     *  percentages, but from the strap's own samples so a session WITHOUT imported zones still gets a
-     *  real time-in-zone split. null when the window carries no HR. age <= 0 falls back to 30 y.
-     *  Mirrors macOS Repository.workoutZoneMinutes. */
-    suspend fun workoutZoneMinutes(
-        from: Long,
-        to: Long,
-        source: String = "",
-        rowDeviceId: String = deviceId,
-    ): List<Double>? {
-        if (to <= from) return null
-        // #856: the same resolved ids the chart and Avg HR use. Binning a different strap's samples
-        // than the curve plots would put three different answers on one card.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
-        val samples = runCatching { repository.hrSamplesFor(ids, from, to) }.getOrDefault(emptyList())
-        if (samples.isEmpty()) return null
-        val zoneSet = profileStore.hrZoneSet
-        val tiz = com.noop.analytics.HrZones.timeInZone(samples, zoneSet)
-        val minutes = tiz.seconds.map { it / 60.0 }
-        return if (minutes.any { it > 0.0 }) minutes else null
-    }
-
-    /** HRR for one workout (#516), derived from a narrow workout-end + post-workout HR read. The pure
-     *  engine owns the intensity and coverage gates, so a disconnect after exercise returns null rather
-     *  than an interpolated value. Mirrors macOS Repository.workoutHeartRateRecovery. */
-    suspend fun workoutHeartRateRecovery(
-        from: Long,
-        to: Long,
-        source: String = "",
-        rowDeviceId: String = deviceId,
-    ): com.noop.analytics.HeartRateRecovery.Result? {
-        if (to <= from) return null
-        val readFrom = maxOf(from, to - com.noop.analytics.HeartRateRecovery.eligibilityLookbackSeconds)
-        val readTo = to + 5 * 60 + com.noop.analytics.HeartRateRecovery.measurementToleranceSeconds
-        // #856: the same resolved ids as the chart, zones and Avg HR — the fourth surface on this card.
-        // The recovery window extends PAST the bout, but the strap that recorded it is still the one on
-        // the wrist a few minutes later, so a detected bout reads its own strap here too.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
-        val samples = runCatching {
-            repository.hrSamplesFor(ids, readFrom, readTo, limit = 2_000)
-        }.getOrDefault(emptyList())
-        return com.noop.analytics.HeartRateRecovery.calculate(
-            samples = samples,
-            workoutStart = from,
-            workoutEnd = to,
-            maxHr = profileStore.hrMax.toDouble(),
-        )
-    }
-
-    /** Steps over a manual-workout window `[from, to]` from the strap's own `step_motion_counter@57`
-     *  (#398): the shared wrap-aware `StepsCounter` delta-sum, then the per-user `stepTicksPerStep`
-     *  calibration the daily total applies (#139, floor 0.5). null when no strap counter covers the window
-     *  — a WHOOP 4.0 (no @57 counter) or an MG/5.0 that hasn't offloaded the window yet. Mirrors Swift
-     *  `Repository.strapStepTicks` + the WorkoutDetailView scaling; the phone-pedometer fallback iOS adds is
-     *  not available on Android (no cheap windowed step source), so a 4.0 window simply shows no steps. */
-    suspend fun workoutSteps(from: Long, to: Long): Int? {
-        if (to <= from) return null
-        val samples = runCatching { repository.stepSamples(deviceId, from, to) }.getOrDefault(emptyList())
-        val ticks = com.noop.analytics.StepsCounter.stepsInWindow(samples) ?: return null
-        val scaled = (ticks.toDouble() / maxOf(profileStore.stepTicksPerStep, 0.5)).roundToInt()
-        return if (scaled > 0) scaled else null
-    }
-
-    /** Save a retroactive / edited manual workout, then reload. [replacing] is the original on edit. */
-    fun saveManualWorkout(row: WorkoutRow, replacing: WorkoutRow? = null) {
-        viewModelScope.launch {
-            runCatching { repository.saveManualWorkout(row, replacing) }
-            // #598: rescore the just-added workout from the strap's HR for its window NOW, so its average /
-            // peak HR, strain and calories appear immediately instead of waiting for the next analyze tick.
-            // No-ops when there's no strap HR for the window; never overrides a value the user typed.
-            rescoreAfterEdit()
-            loadWorkouts()
-            // #1195 follow-up: a manually added/edited workout writes back to Health Connect too, mirroring
-            // the live endWorkout path (iOS already syncs manual workouts to HealthKit via its query-based
-            // export). Opt-in; writes the same session + distance the live path does, under the same
-            // "noop-workout-*" client id (so a re-import skips it, no double-count). On ANY edit, delete the
-            // OLD workout's records first, then write fresh — matching iOS's delete-before-write. Deleting
-            // only when the start MOVED would leave a stale distance record when a same-start edit clears or
-            // drops the distance (writeExercise upserts the session but writes no distance record to
-            // overwrite it), or a moved-start record orphaned.
-            if (_hcWriteback.value) {
-                runCatching {
-                    replacing?.let { HealthConnectWriter.deleteExercise(appContext, it.startTs) }
-                    HealthConnectWriter.writeExercise(appContext, row, WorkoutSport.exerciseTypeForName(row.sport))
-                }
-            }
-        }
-    }
-
-    /** Re-label a detected bout to [sport] (becomes a durable manual session), then reload. */
-    fun relabelDetected(row: WorkoutRow, sport: String) {
-        viewModelScope.launch {
-            runCatching { repository.relabelDetected(row, sport, deviceId) }
-            loadWorkouts()
-        }
-    }
-
-    /** Dismiss a detected bout ("not a workout") durably, then reload. */
-    fun dismissDetected(row: WorkoutRow) {
-        viewModelScope.launch {
-            runCatching { repository.dismissDetected(row) }
-            loadWorkouts()
-        }
-    }
-
-    /** Delete one workout (manual delete, or durable dismiss for a detected bout), then reload. */
-    fun deleteWorkout(row: WorkoutRow) {
-        viewModelScope.launch {
-            runCatching { repository.deleteWorkout(row) }
-            loadWorkouts()
-            // #1195 follow-up: a workout removed in NOOP is removed from Health Connect too, so a session
-            // we wrote (manual or live) doesn't linger there after the user deletes it here. Opt-in, keyed
-            // on the same "noop-workout-*" client id; a no-op for a workout we never wrote.
-            if (_hcWriteback.value) {
-                runCatching { HealthConnectWriter.deleteExercise(appContext, row.startTs) }
-            }
+        // The shared core scores the days. Until 2026-12-02 this called the Kotlin engine, which returns at once
+        // while the core owns the scores, so an edited night kept its old figures (DX23876/noop#67). Passes asked
+        // for in quick succession become one in the core (`AnalysisRuns`).
+        withContext(Dispatchers.IO) {
+            com.noop.core.CoreAnalysisMaintenance.rescore(appContext, repository, deviceId)
         }
     }
 
     /**
-     * #64: merge the selected MANUAL / DETECTED sessions into one manual session, then reload. [sport] is
-     * passed only when every selected row is a bare detected bout and the user picked a label. No-op when
-     * the selection can't merge (fewer than two, or any imported row) — imported history is never touched.
+     * The same for a sleep change, without waiting for it: the pass takes seconds, and the undo offer and the closing
+     * dialog must not stand behind it. The screens follow the data revision the pass raises when it is done.
      */
-    fun mergeWorkouts(rows: List<WorkoutRow>, sport: String? = null) {
-        if (!WorkoutMerge.canMerge(rows)) return
-        val merged = WorkoutMerge.merge(rows, sport = sport, strapDeviceId = deviceId) ?: return
+    private fun launchRescoreAfterEdit() {
         viewModelScope.launch {
-            runCatching { repository.mergeWorkouts(rows, merged) }
-            // #598: rescore the merged row's strain from the strap's HR over its window now, so its Effort
-            // appears immediately instead of waiting for the next analyze tick.
             rescoreAfterEdit()
-            loadWorkouts()
         }
     }
 
-    /** #64: bulk-delete the selected sessions (per-class routing), then reload. Imported rows are never
-     *  selectable, so a stray one is skipped by the repository. */
-    fun bulkDeleteWorkouts(rows: List<WorkoutRow>) {
-        viewModelScope.launch {
-            runCatching { repository.bulkDeleteWorkouts(rows) }
-            loadWorkouts()
+    /**
+     * The whole merged daily history (Swift `Repository.days`): with the Lab switch on, the shared core's merge over
+     * the days Room knows (parity plan 1.3), else Room's own. Room still names the range until its writes end.
+     */
+    suspend fun mergedDays(deviceId: String): List<com.noop.data.DailyMetric> = withContext(Dispatchers.IO) {
+        val room = repository.daysMerged(deviceId)
+        if (room.isEmpty() || !coreReadsReady()) room
+        else com.noop.core.CoreDailyRows.rows(room.first().day, room.last().day, deviceId) ?: room
+    }
+
+    /**
+     * The Lab switch (`CoreDailyRows.coreReads`), once the core's input lanes hold Room's rows: adopted first if
+     * this process has not checked them yet, off while they are missing or wait for a repair, so the core's
+     * imports never read as empty days or a short workout list.
+     */
+    private suspend fun coreReadsReady(): Boolean {
+        if (!com.noop.core.CoreDailyRows.coreReads(appContext)) return false
+        if (!com.noop.core.CoreInputLanes.ready) {
+            runCatching { repository.ensureSharedJournalHydration() }
+                .onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
         }
+        return com.noop.core.CoreInputLanes.ready
     }
 
     /**
@@ -2576,6 +2232,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val hcSyncHours: StateFlow<Int> = _hcSyncHours.asStateFlow()
     private val _hcLastSync = MutableStateFlow(NoopPrefs.hcLastSync(appContext))
     val hcLastSync: StateFlow<Long> = _hcLastSync.asStateFlow()
+
+    /** Whether a Health Connect import is running ([syncHealthConnectIfStale], the pull gesture, a wearable pick). */
+    private val _hcSyncing = MutableStateFlow(false)
+    val hcSyncing: StateFlow<Boolean> = _hcSyncing.asStateFlow()
     private val _hcWriteback = MutableStateFlow(NoopPrefs.hcWriteback(appContext))
     val hcWriteback: StateFlow<Boolean> = _hcWriteback.asStateFlow()
 
@@ -2601,13 +2261,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         // If a GPS workout is still tracking in the background (the screen was off and this VM was
         // recreated on reopen), rebuild its active-workout card from the process-level session. Placed
-        // in THIS init — not the first one above — because it reads _activeWorkout, which is declared
+        // in THIS init — not the first one above — because it reads [workoutsController], which is declared
         // below the first init block and would still be null there (JVM field init order). (#215)
-        rehydrateActiveGpsWorkout()
+        workoutsController.rehydrateActiveGpsWorkout()
         // Then, if no GPS session claimed the card, rehydrate a NON-GPS manual workout from its durable
         // snapshot so an OS kill mid-session can still be ended + saved (#529). Order matters: a live GPS
-        // session wins; the non-GPS path only fills in when [_activeWorkout] is still null.
-        rehydrateActiveNonGpsWorkout()
+        // session wins; the non-GPS path only fills in when no active workout is set yet.
+        workoutsController.rehydrateActiveNonGpsWorkout()
     }
 
     /** Flip auto-sync. Persists and, on enable, kicks an immediate import; thereafter it catches up on
@@ -2624,6 +2284,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NoopPrefs.setHcSyncHours(appContext, hours)
     }
 
+    /** Disconnect Health Connect on its own, as iOS's "Disconnect Apple Health": stop reading and writing at once and
+     *  give the permissions back, so nothing resumes at the next launch. Nothing stored is deleted, in NOOP or in Health
+     *  Connect; connecting again asks for the permissions anew. Returns false when Android refused the revoke. */
+    suspend fun disconnectHealthConnect(): Boolean {
+        setHcAutoSync(false)
+        setHcWriteback(false)
+        return withContext(Dispatchers.IO) {
+            runCatching { HealthConnectClient.getOrCreate(appContext).permissionController.revokeAllPermissions() }.isSuccess
+        }
+    }
+
     /** Flip Health Connect writeback (computed metrics → HC). Persists; the UI requests the write
      *  permissions and kicks the first write via [writebackHealthConnectNow]. While on, every 15-min
      *  recompute re-writes (idempotent — clientRecordId upserts). Default OFF. */
@@ -2632,11 +2303,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NoopPrefs.setHcWriteback(appContext, enabled)
     }
 
-    /** One immediate writeback (permissions assumed granted — the UI gates on that). */
-    fun writebackHealthConnectNow() {
+    /** One immediate writeback (permissions assumed granted — the UI gates on that). [everything] writes every
+     *  record of the window, for the wearer's own requests; the post-workout write leaves it off and sends only
+     *  what changed, mostly the new heart rate. */
+    fun writebackHealthConnectNow(everything: Boolean = true) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                runCatching { HealthConnectWriter.write(appContext, repository, deviceId) }
+                runCatching { HealthConnectWriter.write(appContext, repository, deviceId, everything = everything) }
             }
             refreshHcWritebackStatus()   // #660: surface the just-recorded outcome in Data Sources
         }
@@ -2654,27 +2327,253 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val last = _hcLastSync.value
         val now = System.currentTimeMillis()
         if (!force && last != 0L && now - last < intervalMs) return
+        if (_hcSyncing.value) return
+        // Issue 81: a catch-up that took the app down with it never recorded its sync, so every launch ran it
+        // again and died again before the wearer could do anything. A run still marked as in flight at the next
+        // catch-up died that way: automatic sync is switched off and the wearer starts the next one by hand.
+        val flight = appContext.getSharedPreferences("noop_hc_catchup", android.content.Context.MODE_PRIVATE)
+        if (!force && flight.getBoolean("in_flight", false)) {
+            flight.edit().putBoolean("in_flight", false).commit()
+            setHcAutoSync(false)
+            return
+        }
         viewModelScope.launch {
-            val ran = withContext(Dispatchers.IO) {
+            flight.edit().putBoolean("in_flight", true).commit()
+            try {
+                runHealthConnectImport()
+            } finally {
+                flight.edit().putBoolean("in_flight", false).commit()
+            }
+        }
+    }
+
+    /** When today's steps were last topped up ([topUpTodaySteps]); in memory, so a cold start always asks. */
+    private var stepsToppedUpAt: Long? = null
+
+    /**
+     * Today's Health Connect steps when the app comes to the foreground. An import is a snapshot and the catch-up
+     * runs every twelve hours by default, so without this the day's count stands still between two imports. The
+     * classic Today did it on every visit; the call went with that screen on 2026-12-08. One small read, at most
+     * every five minutes, never beside an import, and only where the steps permission is granted.
+     */
+    fun topUpTodaySteps() {
+        if (_hcSyncing.value) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (stepsToppedUpAt?.let { now - it < 5 * 60_000L } == true) return
+        stepsToppedUpAt = now
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { HealthConnectImporter.refreshTodaySteps(appContext, repository) }
+        }
+    }
+
+    /**
+     * The wearer picked another wearable in Health Connect ([com.noop.core.WearableSourcePrefs]): its last four
+     * months are read again, the window the core clears from the wearable read before (`HealthWearableSource`).
+     * The iPhone twin re-reads 120 days on the same pick.
+     */
+    fun pickWearable(key: String) {
+        com.noop.core.WearableSourcePrefs.setPreferred(appContext, key)
+        viewModelScope.launch { runHealthConnectImport(months = 4) }
+    }
+
+    // MARK: - "Fetch now" from every connected source (the pull gesture)
+
+    /** When each source was last asked, so the core's floor can hold off a drumbeat of pulls. In memory:
+     *  a restart is allowed to ask again straight away. */
+    private val lastAskedBySource = java.util.concurrent.ConcurrentHashMap<CoreSourceRefresh.Source, Long>()
+
+    /** The services a pull could ask, re-read when a screen resumes; the strap is read live beside it. */
+    private val _refreshServices = MutableStateFlow<Set<CoreSourceRefresh.Source>>(emptySet())
+    val refreshServices: StateFlow<Set<CoreSourceRefresh.Source>> = _refreshServices.asStateFlow()
+
+    /** Which services are connected right now. The permission read is IO, so this is not asked from a
+     *  composable's gesture check; the screens read [refreshServices]. */
+    fun refreshConnectedServices() {
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                buildSet {
+                    val healthReady = HealthConnectImporter.sdkStatus(appContext) == HealthConnectClient.SDK_AVAILABLE &&
+                        runCatching {
+                            val granted = HealthConnectImporter.client(appContext)
+                                .permissionController.getGrantedPermissions()
+                            HealthConnectImporter.anySelectedGranted(
+                                HealthConnectImporter.selectedTypes(appContext), granted)
+                        }.getOrDefault(false)
+                    if (healthReady) add(CoreSourceRefresh.Source.HEALTH)
+                    if (runCatching { CoreHevyImport.connected(appContext) }.getOrDefault(false)) {
+                        add(CoreSourceRefresh.Source.HEVY)
+                    }
+                }
+            }
+            _refreshServices.value = found
+        }
+    }
+
+    /**
+     * What a pull does: ask every connected source that the core says may be asked, side by side, and
+     * answer with the one line the core forms from what they brought.
+     *
+     * [strapReady] comes from the screen, which reads the live connection state; the strap is asked but
+     * never decides the line, because an offload runs for minutes behind its own progress.
+     */
+    suspend fun refreshConnectedSources(strapReady: Boolean): CoreSourceRefresh.Verdict? {
+        // #91: a pull to refresh is where the cache was seen to grow, so it is checked here as well as at launch.
+        withContext(Dispatchers.IO) { runCatching { com.noop.storage.CacheJanitor.run(getApplication()) } }
+        val connected = buildSet {
+            addAll(_refreshServices.value)
+            if (strapReady) add(CoreSourceRefresh.Source.STRAP)
+        }
+        val now = System.currentTimeMillis() / 1000L
+        val askable = withContext(Dispatchers.IO) { CoreSourceRefresh.askable(connected, lastAskedBySource.toMap(), now) }
+        val names = { set: Set<CoreSourceRefresh.Source> ->
+            if (set.isEmpty()) "none" else set.map { it.raw }.sorted().joinToString(",")
+        }
+        if (askable.isEmpty()) {
+            ble.logPull("Pull: connected ${names(connected)} — asked none")
+            // Null says nothing at all, and `None` says no source is connected. Those are two different
+            // facts and the floor produces the first: a second pull within thirty seconds must not tell
+            // a wearer with three connected sources that they have none.
+            if (connected.isNotEmpty()) return null
+            // A strap that is paired and only out of reach is a source: "no source is connected" read as if it
+            // had been lost, right after opening the app while the link was still coming up.
+            return if (strapPaired()) CoreSourceRefresh.Verdict.StrapNotReady else CoreSourceRefresh.Verdict.None
+        }
+        for (source in askable) lastAskedBySource[source] = now
+
+        // Null is a source left OUT of the line, not one that brought nothing: a source that is not set
+        // up, or whose key the service itself rejects, is a matter for Data Sources, and naming it on
+        // every pull is a complaint about something the wearer does not use (owner, 2026-11-22). The
+        // iPhone draws the same distinction in `ForgeConnectedRefresh.Outcome.notAvailable`.
+        val answers = kotlinx.coroutines.coroutineScope {
+            askable.map { source ->
+                async {
+                    when (source) {
+                        CoreSourceRefresh.Source.HEALTH -> when (val outcome = runHealthConnectImport(months = 1)) {
+                            is HcImportOutcome.Done -> {
+                                if (!outcome.succeeded) {
+                                    ble.logPull("Pull: health declined — ${outcome.message}")
+                                }
+                                CoreSourceRefresh.Answer(source, brought = outcome.brought,
+                                                         failed = !outcome.succeeded)
+                            }
+                            // An import already under way is the same fetch, a moment earlier.
+                            HcImportOutcome.Busy -> CoreSourceRefresh.Answer(source, brought = null)
+                            // Health Connect is missing, or no selected type is granted. Not a failure
+                            // and not an answer: this source should not have been asked at all.
+                            else -> {
+                                ble.logPull("Pull: health declined — ${outcome.javaClass.simpleName}")
+                                null
+                            }
+                        }
+                        CoreSourceRefresh.Source.HEVY -> {
+                            val status = runCatching { CoreHevyImport.sync(appContext) }.getOrNull()
+                            val error = if (status == null) "storeUnavailable" else status.error
+                            if (error != null) ble.logPull("Pull: hevy declined — $error")
+                            when (error) {
+                                null -> CoreSourceRefresh.Answer(
+                                    source, brought = (status?.stored ?: 0) + (status?.updated ?: 0))
+                                // A run already under way is the same fetch, a moment earlier.
+                                "busy" -> CoreSourceRefresh.Answer(source, brought = null)
+                                // No key, a key Hevy rejects, or an account its API does not serve.
+                                // None of these is "could not be reached", and none changes between
+                                // two pulls; the reason is already stated in Data Sources.
+                                "notConnected", "unauthorized", "notPro" -> null
+                                else -> CoreSourceRefresh.Answer(source, brought = 0, failed = true)
+                            }
+                        }
+                        // Asked, not awaited: its own progress carries it to the end.
+                        CoreSourceRefresh.Source.STRAP -> {
+                            ble.syncNow()
+                            CoreSourceRefresh.Answer(source)
+                        }
+                    }
+                }
+            }.mapNotNull { it.await() }
+        }
+        if (answers.any { (it.brought ?: 0) > 0 }) {
+            com.noop.core.CoreShadow.noteDataChanged()
+            // Not awaited (#98): the re-score waits for the core's whole queued daily pass, and the pull's
+            // "Fetching…" card stayed until it ended, often long after the import was done. The verdict is about
+            // what was fetched, so it answers now and the scores follow on their own.
+            launchRescoreAfterEdit()
+        }
+        val verdict = withContext(Dispatchers.IO) { CoreSourceRefresh.verdict(answers) }
+        ble.logPull("Pull: asked ${names(askable)} — ${describePull(verdict)}")
+        // The core answers `None` when only the strap ran, or when every service was left out: a line
+        // promising freshness the offload has not delivered yet would be a claim nobody made.
+        return verdict.takeUnless { it is CoreSourceRefresh.Verdict.None }
+    }
+
+    /** Whether the device in use is a strap that has been paired. The seeded row carries no address until then. */
+    private suspend fun strapPaired(): Boolean =
+        runCatching { noopApp.deviceRegistry.all() }.getOrDefault(emptyList())
+            .firstOrNull { it.status == com.noop.data.DeviceStatus.active.name }
+            ?.let { com.noop.ble.SourceIdentity.isWhoop(it) && !it.peripheralId.isNullOrBlank() } ?: false
+
+    /** The pull's verdict for the strap log, in the same words the iPhone writes. */
+    private fun describePull(verdict: CoreSourceRefresh.Verdict): String = when (verdict) {
+        CoreSourceRefresh.Verdict.None -> "nothing to say"
+        is CoreSourceRefresh.Verdict.UpToDate -> "up to date"
+        CoreSourceRefresh.Verdict.Refreshed -> "refreshed"
+        CoreSourceRefresh.Verdict.StrapAsked -> "strap asked"
+        CoreSourceRefresh.Verdict.StrapNotReady -> "strap not ready"
+        is CoreSourceRefresh.Verdict.Brought -> "brought ${verdict.total}"
+        is CoreSourceRefresh.Verdict.Partial ->
+            "partial, failed ${verdict.failed.joinToString(",") { it.raw }}, brought ${verdict.brought}"
+    }
+
+    private sealed interface HcImportOutcome {
+        data object Unavailable : HcImportOutcome
+        data object NotGranted : HcImportOutcome
+        /** Another import is running: the same fetch, already under way. */
+        data object Busy : HcImportOutcome
+        data class Done(val message: String, val succeeded: Boolean, val brought: Int = 0) : HcImportOutcome
+    }
+
+    /**
+     * The one Health Connect import both the catch-up and an import asked for by hand run; records the
+     * last sync on success.
+     *
+     * [months] is how far back to read: null leaves the wearer's chosen depth, which the catch-up wants.
+     * A pull passes 1, because what someone just finished is always in the current month and a pull must
+     * not start a run of minutes over a year of history.
+     */
+    private suspend fun runHealthConnectImport(months: Long? = null): HcImportOutcome {
+        // One import at a time, whoever started it. A run that does not hold the slot must not end it either: its
+        // `end` cleared the progress of the import that was running (DX23876/noop#72).
+        if (!com.noop.ingest.ImportProgress.claim()) return HcImportOutcome.Busy
+        _hcSyncing.value = true
+        try {
+            val outcome = withContext(Dispatchers.IO) {
                 if (HealthConnectImporter.sdkStatus(appContext) != HealthConnectClient.SDK_AVAILABLE) {
-                    return@withContext false
+                    return@withContext HcImportOutcome.Unavailable
                 }
                 val granted = runCatching {
                     HealthConnectImporter.client(appContext).permissionController.getGrantedPermissions()
                 }.getOrDefault(emptySet())
-                val selectedPermissions = HealthConnectImporter.permissionsFor(
-                    HealthConnectImporter.selectedCategories(appContext),
-                )
-                // Partial permissions are fine (#150): auto-import as long as at least one type is granted.
-                if (granted.none { it in selectedPermissions }) return@withContext false
+                // Partial permissions are fine (#150): import as long as at least one selected type is granted.
+                if (!HealthConnectImporter.anySelectedGranted(HealthConnectImporter.selectedTypes(appContext), granted)) {
+                    return@withContext HcImportOutcome.NotGranted
+                }
                 // Pass the profile height so the importer can derive BMI (Health Connect has no BMI record).
-                runCatching { HealthConnectImporter.import(appContext, repository, profileStore.heightCm) }.isSuccess
+                runCatching {
+                    HealthConnectImporter.importAll(appContext, repository, profileStore.heightCm,
+                                                    months = months)
+                }
+                    .fold({ HcImportOutcome.Done(it.message, succeeded = !it.failed,
+                                                 brought = it.counts.values.sum()) },
+                          { HcImportOutcome.Done(it.message ?: "Health Connect import failed", succeeded = false) })
             }
-            if (ran) {
+            if (outcome is HcImportOutcome.Done && outcome.succeeded) {
                 val t = System.currentTimeMillis()
                 NoopPrefs.setHcLastSync(appContext, t)
                 _hcLastSync.value = t
             }
+            return outcome
+        } finally {
+            // The importer begins its progress and leaves ending it to the caller, who holds the slot.
+            com.noop.ingest.ImportProgress.end(appContext)
+            _hcSyncing.value = false
         }
     }
 
@@ -2691,12 +2590,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             resetSmoothing()
             ble.startRealtime()
         }
+        com.noop.tiles.LiveHeartRateTileHold.screens = realtimeWanters
     }
 
-    /** A live-HR screen went away. Stops the realtime stream only when the last one leaves. */
+    /** A live-HR screen went away. Stops the realtime stream only when the last one leaves, and not while the
+     *  Quick Settings tile holds it (`LiveHeartRateTileHold`). */
     fun releaseRealtimeHr() {
         realtimeWanters = (realtimeWanters - 1).coerceAtLeast(0)
-        if (realtimeWanters == 0) ble.stopRealtime()
+        com.noop.tiles.LiveHeartRateTileHold.screens = realtimeWanters
+        if (realtimeWanters == 0 && !com.noop.tiles.LiveHeartRateTileHold.held) ble.stopRealtime()
     }
 
     /** Refresh the battery reading. Reads the standard 0x2A19 characteristic (works on 5/MG, where the
@@ -2711,16 +2613,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * protocol, so the UI shows an indeterminate indicator + live.syncChunksThisSession, never a percent. */
     fun syncNow() = ble.syncNow()
 
-    /** Force an immediate Fitness Age recompute from stored history , the not-ready card's refresh button.
-     *  Light (no raw-HR rescoring), so it returns fast and works even when the strap is offline. Applies the
-     *  SAME gate as the recompute pass (IntelligenceEngine.fitnessAgeRows). Calls back on the main thread
-     *  with whether a value landed, so the card can re-read + confirm. */
+    /** The not-ready Fitness Age card's refresh button: runs the core's pass now (the Kotlin recompute it once ran
+     *  is gone, decisions 2026-12-17) and reports whether a Fitness Age is stored afterwards, so the card's
+     *  "updated" or "not enough wear" is the store's answer, not a guess. */
     fun refreshFitnessAgeNow(onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val wrote = runCatching {
-                IntelligenceEngine.recomputeFitnessAgeOnly(repository, currentProfile(), deviceId)
-            }.getOrDefault(false)
-            onResult(wrote)
+            runCatching { rescoreAfterEdit() }
+                .onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
+            val stored = withContext(Dispatchers.IO) {
+                runCatching { repository.latestMetricComputedUnion(activeStrapId, "fitness_age") != null }
+                    .getOrDefault(false)
+            }
+            onResult(stored)
         }
     }
 
@@ -2735,11 +2639,46 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         reconcileStrapAlarm()
     }
 
+    /** The wearer's yes to the 5.0/MG strap alarm, given beside the alarm itself; it is sent to the strap at once. */
+    fun allowWhoop5StrapAlarm() {
+        com.noop.ble.PuffinExperiment.from(appContext).isEnabled = true
+        reconcileStrapAlarm()
+    }
+
     fun setSmartAlarmMinutes(minutes: Int) {
         _smartAlarmMinutes.value = minutes.coerceIn(0, 24 * 60 - 1)
         NoopPrefs.setSmartAlarmMinutes(appContext, _smartAlarmMinutes.value)
         reconcileStrapAlarm()
     }
+
+    /** Turn "use the phone's alarm" on or off. On reads the phone's next alarm first; both re-arm the strap. */
+    fun setSmartAlarmFollowsPhone(on: Boolean) {
+        _smartAlarmFollowsPhone.value = on
+        NoopPrefs.setSmartAlarmFollowsPhone(appContext, on)
+        if (on) refreshFollowedPhoneAlarm() else reconcileStrapAlarm()
+    }
+
+    /** Read the phone's next alarm again (the Alarms screen on open, the setting switched on); re-arms when it changed. */
+    fun refreshFollowedPhoneAlarm() {
+        viewModelScope.launch {
+            val kept = withContext(Dispatchers.IO) { SystemAlarmFollower.refresh(appContext) }
+            _followedPhoneAlarmEpochSec.value = kept
+            reconcileStrapAlarm()
+        }
+    }
+
+    /**
+     * The strap alarm's next buzz and where its time came from: the ONE resolver the arming below and the Alarms screen
+     * read, so the screen cannot name another moment than the strap is given. The decision (which time wins, nothing
+     * when following and the phone has no alarm) is the core's `PhoneAlarmFollow.plan`. Waits for the core: call it
+     * off the main thread.
+     */
+    fun strapAlarmPlan(nowMs: Long = System.currentTimeMillis()): CoreAlarm.Plan =
+        resolveStrapAlarm(
+            enabled = _smartAlarmEnabled.value, follows = _smartAlarmFollowsPhone.value, minutes = _smartAlarmMinutes.value,
+            weekdays = _smartAlarmWeekdays.value, overrides = _smartAlarmDayOverrides.value,
+            followedPhoneSec = _followedPhoneAlarmEpochSec.value, nowMs = nowMs,
+        )
 
     /** Set which weekdays the strap alarm fires on (Calendar.DAY_OF_WEEK 1=Sun…7=Sat; empty = every
      *  day). Re-arms so the change takes effect immediately. Mirrors macOS (#539). */
@@ -2869,7 +2808,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         else WindDownScheduler.cancel(appContext)
     }
 
-    // --- Illness watch (opt-out; the evaluation itself is the pure IllnessWatch.evaluate).
+    // --- Illness watch (opt-out; the evaluation itself is the core's one illness reading).
     // State lives next to _healthAlert above (declaration-order constraint); setter here with
     // the other settings mutators. ---
     fun setIllnessWatchEnabled(enabled: Boolean) {
@@ -2877,18 +2816,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NoopPrefs.setIllnessWatch(appContext, enabled)
         // Recompute now — the recentDays collector only fires on data changes.
         val days = recentDays.value
-        _healthAlert.value = (if (enabled && _today.value != null &&
-            days.lastOrNull()?.day == _today.value?.day
-        ) {
-            IllnessWatch.evaluate(days)
-        } else null)
-            ?.let { IllnessAlertNotifier.withWindow(appContext, it, days) }
-        // Reported like any other evaluation, because the persisted edge (#2586) is only correct if
-        // EVERY change of state reaches it. Switching the watch off while an alert was raised used to
-        // clear the banner here and leave the stored flag raised, so the next genuine transition —
-        // possibly months later, after switching the watch back on — would be read as "already raised"
-        // and silently suppressed.
-        if (days.size >= 14) IllnessAlertNotifier.onEvaluated(appContext, _healthAlert.value)
+        viewModelScope.launch {
+            _healthAlert.value = illnessAlertMessage(days)
+            // Reported like any other evaluation, because the persisted edge (#2586) is only correct if
+            // EVERY change of state reaches it. Switching the watch off while an alert was raised used to
+            // clear the banner here and leave the stored flag raised, so the next genuine transition —
+            // possibly months later, after switching the watch back on — would be read as "already raised"
+            // and silently suppressed.
+            if (days.size >= 14) {
+                val alert = _healthAlert.value
+                kotlinx.coroutines.withContext(Dispatchers.IO) { IllnessAlertNotifier.onEvaluated(appContext, alert) }
+            }
+        }
+    }
+
+    /**
+     * The early-warning banner's text from the core's one illness reading (`CoreIllness.read`), or null when the
+     * watch is off, the history is short or the day is not today's, or the level is neither raised nor already
+     * unwell. A level the cycle lowered says so ("probably your cycle"), as the card and the iPhone do.
+     */
+    private suspend fun illnessAlertMessage(days: List<DailyMetric>): String? {
+        if (!_illnessWatchEnabled.value || _today.value == null || days.size < 14 ||
+            days.lastOrNull()?.day != _today.value?.day) return null
+        val text = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            com.noop.core.CoreIllness.alertMessage(appContext, days)
+        } ?: return null
+        return IllnessAlertNotifier.withWindow(appContext, text, days)
     }
 
     /** #hide-cycle: hide/show the cycle-awareness offer. Hiding also stops active tracking, so "hidden"
@@ -2910,14 +2863,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val days = recentDays.value
             val bins = freshCircadianBins()
             runCatching {
-                _v5Signals.value = V5HealthSignals.evaluate(
-                    days = days,
-                    cycleOptedIn = enabled,
-                    loggedPeriodStarts = _periodStarts.value,
-                    journalContext = illnessJournalContext(days),
-                    activityBins = bins.first,
-                    daysObserved = bins.second,
-                )
+                _v5Signals.value = v5Snapshot(days, bins.first, bins.second)
             }
         }
     }
@@ -2931,18 +2877,130 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { rescoreAfterEdit() }
     }
 
-    /** #1545: the Effort TRIMP recipe changes stored Effort for EVERY day in the window, so re-score on
-     *  the flip rather than leaving the user on the old recipe's numbers until the next analyze tick —
-     *  which the toggle's own copy promises. Twin of the iOS onChange handler. */
-    fun setBanisterEffort(enabled: Boolean) {
-        NoopPrefs.setBanisterEffort(appContext, enabled)
-        viewModelScope.launch { rescoreAfterEdit() }
+    /**
+     * Lab: rated strength sessions add to Effort (#2438). As on iOS the flip scores the whole history again in the
+     * core, unchanged days reused, so a store imported from an iPhone moves too, not only the last three weeks.
+     */
+    fun setEffortStrengthBonus(enabled: Boolean) {
+        com.noop.core.CoreFeatures.setEffortStrengthBonus(appContext, enabled)
+        rescoreHistoryReusingUnchangedDays()
+    }
+
+    /** Lab "Blood oxygen on a WHOOP 4.0" (#2945): the 4.0's unconfirmed candidate reaches the tile, as on iOS. The
+     *  flip rescores the history with unchanged days reused; the value is never written to Health Connect. */
+    fun setWhoop4Spo2Candidate(enabled: Boolean) {
+        NoopPrefs.setWhoop4Spo2Candidate(appContext, enabled)
+        rescoreHistoryReusingUnchangedDays()
+    }
+
+    /** One core pass over the whole history, reusing the days whose inputs did not move (a Lab switch flip). */
+    private fun rescoreHistoryReusingUnchangedDays() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                com.noop.core.CoreShadow.ensureStarted(appContext, deviceId)
+                val experiment = PuffinExperiment.from(appContext)
+                val profile = currentProfile()
+                com.noop.core.CoreShadow.analyze(
+                    profile.age.toInt(), profile.sex, profile.weightKg, profile.heightCm,
+                    profileStore.hrMaxOverride, effortBanister = false,
+                    sleepStagerV2 = experiment.experimentalSleepV2,
+                    motionAwareWake = experiment.motionAwareWake,
+                    deepHrvWindow = UnitPrefs.hrvWindow(appContext) == HrvWindow.DEEP_SLEEP,
+                    dayCycleMode = NoopPrefs.dayCycleMode(appContext).persistedValue,
+                    healthspan = com.noop.core.CoreFeatures.healthspan(appContext),
+                    rhythmAge = com.noop.core.CoreFeatures.rhythmAge(appContext),
+                    extras = com.noop.core.CoreShadow.extras(appContext, profileStore,
+                        dismissedSleep = repository.dismissedSleeps(deviceId).map { it.startTs to it.endTs },
+                        dismissedWorkouts = repository.dismissedDetectedUnion(deviceId).map { it.startTs to it.endTs },
+                        spo2CandidateDisplay = NoopPrefs.spo2CandidateDisplay(appContext),
+                        historyRescore = true))
+                com.noop.core.CoreShadow.awaitQueuedAnalysis()
+            }
+        }
+    }
+
+    /** Lab "Sleep stages (test)": stage V2-family nights with [recipe] and restage the whole history, as iOS does on
+     *  the flip; the recipe re-keys every day, so nothing is reused. */
+    fun setSleepStagingRecipe(recipe: String) {
+        PuffinExperiment.from(appContext).sleepStagingRecipe = recipe
+        NoopPrefs.setAnalyzeWatermark(appContext, "")
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                com.noop.core.CoreShadow.ensureStarted(appContext, deviceId)
+                val experiment = PuffinExperiment.from(appContext)
+                val profile = currentProfile()
+                com.noop.core.CoreShadow.analyze(
+                    profile.age.toInt(), profile.sex, profile.weightKg, profile.heightCm,
+                    profileStore.hrMaxOverride, effortBanister = false,
+                    sleepStagerV2 = experiment.experimentalSleepV2,
+                    motionAwareWake = experiment.motionAwareWake,
+                    deepHrvWindow = UnitPrefs.hrvWindow(appContext) == HrvWindow.DEEP_SLEEP,
+                    dayCycleMode = NoopPrefs.dayCycleMode(appContext).persistedValue,
+                    healthspan = com.noop.core.CoreFeatures.healthspan(appContext),
+                    rhythmAge = com.noop.core.CoreFeatures.rhythmAge(appContext),
+                    extras = com.noop.core.CoreShadow.extras(appContext, profileStore,
+                        dismissedSleep = repository.dismissedSleeps(deviceId).map { it.startTs to it.endTs },
+                        dismissedWorkouts = repository.dismissedDetectedUnion(deviceId).map { it.startTs to it.endTs },
+                        spo2CandidateDisplay = NoopPrefs.spo2CandidateDisplay(appContext),
+                        historyRescore = true))
+                com.noop.core.CoreShadow.awaitQueuedAnalysis()
+            }
+        }
+    }
+
+    /** Recompute the selected sleep pipeline from stored data, including while offline. */
+    fun setSleepStagerMethod(method: String) {
+        val experiment = PuffinExperiment.from(appContext)
+        experiment.sleepStagerMethod = method
+        NoopPrefs.setAnalyzeWatermark(appContext, "")
+        viewModelScope.launch {
+            if (com.noop.core.CoreDailyRows.coreReads(appContext)) {
+                withContext(Dispatchers.IO) {
+                    com.noop.core.CoreShadow.ensureStarted(appContext, deviceId)
+                    val profile = currentProfile()
+                    com.noop.core.CoreShadow.analyze(
+                        profile.age.toInt(), profile.sex, profile.weightKg, profile.heightCm,
+                        profileStore.hrMaxOverride, effortBanister = false,
+                        sleepStagerV2 = experiment.experimentalSleepV2,
+                        motionAwareWake = experiment.motionAwareWake,
+                        deepHrvWindow = UnitPrefs.hrvWindow(appContext) == HrvWindow.DEEP_SLEEP,
+                        dayCycleMode = NoopPrefs.dayCycleMode(appContext).persistedValue,
+                        healthspan = com.noop.core.CoreFeatures.healthspan(appContext),
+                        rhythmAge = com.noop.core.CoreFeatures.rhythmAge(appContext),
+                        extras = com.noop.core.CoreShadow.extras(appContext, profileStore,
+                            dismissedSleep = repository.dismissedSleeps(deviceId).map { it.startTs to it.endTs },
+                            dismissedWorkouts = repository.dismissedDetectedUnion(deviceId).map { it.startTs to it.endTs },
+                            spo2CandidateDisplay = NoopPrefs.spo2CandidateDisplay(appContext)))
+                    com.noop.core.CoreShadow.awaitQueuedAnalysis()
+                }
+            } else rescoreAfterEdit()
+        }
     }
 
     /** Change the shared boundary used by additive daily metrics and immediately rebuild affected rows. */
     fun setDayCycleMode(mode: com.noop.analytics.DayCycleMode) {
         NoopPrefs.setDayCycleMode(appContext, mode)
         viewModelScope.launch { rescoreAfterEdit() }
+    }
+
+    /**
+     * The skin-temp suite from the shared core (phase 3, Q54, Q70, Q76): the cycle phase (`CoreCycle.phase`, the one
+     * gate and the one resolved phase; [com.noop.core.CycleTypes.unavailable] when tracking is on and the core has
+     * none, null while tracking is off) and the illness heads-up (`CoreIllness.read`), with the body clock fitted
+     * from the activity bins. No Kotlin fallback.
+     */
+    private suspend fun v5Snapshot(days: List<DailyMetric>, bins: List<com.noop.analytics.CircadianEngine.ActivityBin>,
+                                   daysObserved: Int): V5HealthSignals.Snapshot = withContext(Dispatchers.IO) {
+        val cycle = if (_cycleTrackingEnabled.value) {
+            runCatching { com.noop.core.CoreCycle.phase(appContext) }.getOrNull() ?: com.noop.core.CycleTypes.unavailable
+        } else null
+        val illness = runCatching { com.noop.core.CoreIllness.read(appContext, com.noop.core.CoreIllness.journalContext(days)) }.getOrNull()
+        V5HealthSignals.evaluate(cycle = cycle, illness = illness, activityBins = bins, daysObserved = daysObserved)
+    }
+
+    /** Reads the logged starts and the phase again after a log written through the core. */
+    fun refreshCycle() {
+        viewModelScope.launch { reloadPeriodStartsAndCycle(CycleTrackingStore(repository)) }
     }
 
     /** Log one local day as cycle day 1, then immediately re-run the classifier with the new anchor. */
@@ -2977,29 +3035,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _periodStarts.value = starts
         val days = recentDays.value
         val bins = freshCircadianBins()
-        _v5Signals.value = V5HealthSignals.evaluate(
-            days = days,
-            cycleOptedIn = _cycleTrackingEnabled.value,
-            loggedPeriodStarts = starts,
-            journalContext = illnessJournalContext(days),
-            activityBins = bins.first,
-            daysObserved = bins.second,
-        )
-    }
-
-    /**
-     * Same-day confounder context for [IllnessSignalEngine] from the day's journal — alcohol / hard-or-late
-     * workout / "feeling unwell" suppress an anomaly so a hangover or a late session never reads as illness.
-     * Lightweight: derived from the latest day's exercise count + the cached "unwell" flag we can see here.
-     * (A fuller journal-tag read lands with the Mind pillar; this keeps the v5 pass honest without new I/O.)
-     */
-    private fun illnessJournalContext(days: List<DailyMetric>): IllnessSignalEngine.Context {
-        val latest = days.lastOrNull()
-        val hardOrLate = (latest?.exerciseCount ?: 0) >= 2
-        return IllnessSignalEngine.Context(
-            hardOrLateWorkout = hardOrLate,
-            alreadyUnwell = false,
-        )
+        _v5Signals.value = v5Snapshot(days, bins.first, bins.second)
     }
 
     /** Build today's fused multi-device record for [FusedRecordScreen] (v5 Local Multi-Device Fusion).
@@ -3034,17 +3070,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  of the two, or disarms when neither wants it.
      *
      *  Needs the strap connected (if it isn't, send() logs "ignored, not connected" and the reconcile
-     *  takes effect next time you connect + change a setting; the bond-edge re-arm also calls this). */
+     *  takes effect next time you connect + change a setting; the bond-edge re-arm also calls this).
+     *
+     *  The plan is the core's and is asked for off the main thread: the app opening on a bonded strap reconciles while
+     *  this ViewModel is still being built, and waiting there froze the app until the core was up. Only the latest
+     *  request reaches the strap, still from the main thread. */
     private fun reconcileStrapAlarm() {
+        strapAlarmScope.launch {
+            val request = ++strapAlarmRequests
+            val plan = withContext(Dispatchers.IO) { strapAlarmPlan() }
+            if (request == strapAlarmRequests) armStrapAlarm(plan)
+        }
+    }
+
+    private fun armStrapAlarm(plan: CoreAlarm.Plan) {
         // Smart wake-alarm's requested time (honours weekdays + per-day overrides), or null when off /
         // no valid firing day.
-        val smartEpoch = if (_smartAlarmEnabled.value) {
-            nextSmartAlarmEpochSec(
-                _smartAlarmMinutes.value,
-                _smartAlarmWeekdays.value,
-                dayOverrides = _smartAlarmDayOverrides.value,
-            )
-        } else null
+        // With "use the phone's alarm" on, the phone alarm's time instead (`strapAlarmPlan`, the core's decision).
+        val smartEpoch = plan.fireEpochSec
         // Buzz-WHOOP-4 companion's requested time: the phone alarm's EARLIEST wake time, next occurrence
         // ON A DAY THAT ALARM ACTUALLY FIRES. This routes through the same weekday-aware resolver the
         // smart alarm uses rather than an unconditionally daily schedule: leaving it daily
@@ -3077,14 +3120,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  user-facing "buzz the strap now" action use [buzzStrapOnce] instead (#921). */
     fun buzz(loops: Int = 2) = ble.buzz(loops)
 
-    /** #haptics (#1115 offshoot): an IN-SESSION cue buzz, GATED by its per-event [HapticPrefs] toggle
-     *  (default-off / opt-in, migrated-on for existing installs). Each in-session cue site passes its
-     *  [gate] key (e.g. [HapticPrefs.BREATHING]) so the enable check lives in ONE place rather than at every
-     *  Compose call site — and can't be forgotten, since the param is required. The ungated [buzz] /
-     *  [buzzStrapOnce] remain for ambient cues (which carry their own existing gates) and explicit user
-     *  buzzes (the Live-screen button, settings test), which are deliberately NOT default-off. */
+    fun testChannelAlert(appId: String, channelId: String) = ble.playChannelAlert(appId, channelId, test = true)
+    fun buzzWristAlert(pulses: Int) = ble.buzzWristAlert(pulses)
+
+    /** Session-specific choices survive disabling wrist alerts. */
     fun buzz(loops: Int, gate: String) {
-        if (HapticPrefs.enabled(appContext, gate)) ble.buzz(loops)
+        if (HapticPrefs.enabled(appContext, gate)) ble.buzzCue(loops, gate)
     }
 
     /** One-shot user buzz (#921): the confirmed pattern + RUN_ALARM sequence, written acknowledged
@@ -3122,6 +3163,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (ev == lastDispatchedEvent) return       // not a fresh event since we last looked
         lastDispatchedEvent = ev
         if (ev == null || !ev.startsWith("DOUBLE_TAP")) return
+        // Fork: a running strength session claims the gesture to log its next set (iOS strapDoubleTapOverride).
+        strapDoubleTapOverride?.let { override ->
+            ble.externalLog("Double-tap -> strength session: next set")
+            override()
+            return
+        }
         val action = _doubleTapAction.value
         if (action == DoubleTapAction.NONE) return
         ble.externalLog("Double-tap -> ${action.label}")
@@ -3141,13 +3188,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Record a "moment" (a double-tap marker) with a confirming buzz. Android has no separate moments
-     *  store yet, so — matching the iOS markMoment's user-visible effect (a buzz + a greppable log line)
-     *  — this writes a timestamped line into the shareable strap log and buzzes once. Additive: no new
-     *  persistence, no change to any existing path. */
+    /** Record a "moment" (a double-tap marker) with a confirming buzz. The time also goes to [MomentsStore]
+     *  (the "Recent moments" list in Settings); matching the iOS markMoment's user-visible effect (a buzz + a greppable log line)
+     *  — this writes a timestamped line into the shareable strap log and buzzes once. */
     private fun markMoment() {
         val clock = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date())
         ble.externalLog("Moment marked @ $clock")
+        MomentsStore.add(appContext, System.currentTimeMillis())
         ble.buzz(1)
     }
 
@@ -3161,7 +3208,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             // Use the SAME "my-whoop" series source the Sleep screen's mark card writes (SleepScreen.kt)
             // and reads back from, so a double-tap mark lands in the same place a tapped one does.
-            runCatching { repository.upsertMetricSeries(listOf(mark.metricPoint("my-whoop"))) }
+            runCatching { repository.upsertMetricSeries(listOf(mark.metricPoint("my-whoop"), mark.instantRow("my-whoop"))) }
         }
     }
 
@@ -3174,13 +3221,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return !pattern.contains('a', ignoreCase = true)
     }
 
-    // --- HR-zone haptic coaching setters + behaviour. State (_zoneCoaching/_zoneCoachRecovery/lastZone)
+    // --- HR-zone haptic coaching setters + behaviour. State (_zoneCoaching/_zoneCoachRecovery/hrCeilingMonitor)
     // is declared ABOVE the init block (see the note there) so the synchronous first emission is safe. ---
 
     fun setZoneCoaching(enabled: Boolean) {
         _zoneCoaching.value = enabled
         NoopPrefs.setZoneCoaching(appContext, enabled)
-        if (enabled) lastZone = -1   // a fresh enable shouldn't buzz on the first sample
     }
 
     fun setZoneCoachRecovery(enabled: Boolean) {
@@ -3188,24 +3234,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         NoopPrefs.setZoneCoachRecovery(appContext, enabled)
     }
 
-    /** HR-zone coaching: buzz on climbing into the top zone (ease off) or back to Zone 1 (recovered).
-     *  Fires once per zone change; mirrors macOS AppModel.coachZone. The buzz decision is the pure
-     *  [zoneCoachBuzzLoops] so it can be unit-tested without a strap. */
+    /**
+     * The heart-rate ceiling (Wrist alerts › Health): each smoothed live sample goes to the core's
+     * `alerts.hrCeiling`, which decides whether the strap buzzes a warning or confirms the recovery; the buzz itself is
+     * the unchanged [ble]`.buzz`. Before the Settings parity work this was a triple buzz on entering Zone 5; the default
+     * ceiling (the start of Zone 5) fires at the same place. Unverified without a strap.
+     */
     private fun coachZone(state: LiveState) {
-        if (!_zoneCoaching.value || !state.bonded || !state.worn) return
-        val hr = _bpm.value ?: return
-        if (hr < 30) return
-        val maxHR = profileStore.hrMax.toDouble()
-        if (maxHR <= 0) return
-        // Memoized on maxHR + personalized bounds: this runs every ~1 Hz live-HR sample while zone
-        // coaching is active, but the zone set only changes when the user edits their max HR or custom
-        // zones — so don't rebuild it per tick.
-        val zone = zoneSetCache.zones(maxHR, profileStore.hrZoneThresholds?.map(Int::toDouble))
-            .zoneNumber(hr.toDouble())
-        val previous = lastZone
-        lastZone = zone
-        val loops = zoneCoachBuzzLoops(previous, zone, _zoneCoachRecovery.value)
-        if (loops > 0) ble.buzz(loops)
+        val hr = _bpm.value?.takeIf { state.bonded && state.worn }
+        hrCeilingMonitor.onSample(
+            scope = viewModelScope, profile = profileStore, bpm = hr, nowSec = System.currentTimeMillis() / 1000L,
+            switchOn = _zoneCoaching.value && NotifPrefs.getBool(appContext, NotifPrefs.MASTER, false),
+            linked = state.bonded && state.worn,
+            // The first LiveState emission can arrive before `workoutsController` is declared (the #84 class), so a
+            // read that finds it missing counts as no workout.
+            workoutRunning = runCatching { activeWorkout.value != null }.getOrDefault(false) ||
+                LiveSessionRunner.active.value != null,
+            confirmRecovery = _zoneCoachRecovery.value, buzz = { loops -> if (_zoneCoaching.value) ble.buzzCue(loops) },
+        )
     }
 
     override fun onCleared() {
@@ -3243,8 +3289,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
          * follow-up.
          */
         const val ANALYZE_INTERVAL_MS = 30 * 60 * 1_000L
-        /** Daily re-arm cadence for the single-instant strap firmware alarm (secondary buzz cue). */
-        const val STRAP_ALARM_REARM_INTERVAL_MS = 24 * 60 * 60 * 1_000L
+        /** How often the strap alarm's daily re-arm looks whether a new day has begun. */
+        const val STRAP_ALARM_DAY_CHECK_MS = 60 * 60 * 1_000L
         /** SharedPreferences key for the persisted double-tap action (stored as the enum NAME). */
         const val DOUBLE_TAP_ACTION_KEY = "noop.doubleTapAction"
     }
@@ -3296,6 +3342,18 @@ internal fun zoneCoachBuzzLoops(previousZone: Int, zone: Int, recoveryEnabled: B
         zone <= 1 && previousZone > 1 && recoveryEnabled -> 1
         else -> 0
     }
+}
+
+/**
+ * The strap alarm's next buzz from its settings: [AppViewModel.strapAlarmPlan] hands in the ones it holds, the Tonight
+ * widget the stored ones, since it draws with the app closed. Waits for the core: call it off the main thread.
+ */
+internal fun resolveStrapAlarm(enabled: Boolean, follows: Boolean, minutes: Int, weekdays: Set<Int>, overrides: Map<Int, Int>,
+                               followedPhoneSec: Long?, nowMs: Long): CoreAlarm.Plan {
+    val schedule = if (enabled) nextSmartAlarmEpochSec(minutes, weekdays, nowMs = nowMs, dayOverrides = overrides) else null
+    return CoreAlarm.plan(enabled, follows, followedPhoneSec, schedule, nowMs / 1000)
+        // A build without the core (the JVM tests) arms the own schedule only, as before the setting existed.
+        ?: CoreAlarm.Plan(if (follows) null else schedule, follows)
 }
 
 /**

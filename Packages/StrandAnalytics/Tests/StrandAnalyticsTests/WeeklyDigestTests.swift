@@ -3,6 +3,15 @@ import XCTest
 
 final class WeeklyDigestTests: XCTestCase {
 
+    /// 2026-12-22 is a Tuesday; its week starts on the 21st, the one before on the 14th.
+    func testATrainingPageOpensOnTheLastWeekUntilThisOneHoldsASession() {
+        func opens(_ days: [String]) -> Int { WeeklyDigestEngine.openingWeekOffset(sessionDays: days, today: "2026-12-22") }
+        XCTAssertEqual(opens(["2026-12-20", "2026-12-14"]), -1, "nothing yet this week")
+        XCTAssertEqual(opens(["2026-12-14", "2026-12-21"]), 0, "trained on Monday")
+        XCTAssertEqual(opens(["2026-12-13"]), 0, "a longer break is shown as one")
+        XCTAssertEqual(opens([]), 0)
+    }
+
     // MARK: - Pure week math
 
     func testMondayOfWeek() {
@@ -12,6 +21,27 @@ final class WeeklyDigestTests: XCTestCase {
         XCTAssertEqual(WeeklyDigestEngine.mondayOfWeek(containing: "2026-06-08"), "2026-06-08")
         // 2026-06-14 is a Sunday → still the same Monday.
         XCTAssertEqual(WeeklyDigestEngine.mondayOfWeek(containing: "2026-06-14"), "2026-06-08")
+    }
+
+    func testWeekStartFollowsFirstWeekday() {
+        // 2026-06-13 is a Saturday.
+        XCTAssertEqual(WeeklyDigestEngine.weekStart(containing: "2026-06-13", firstWeekday: 2), "2026-06-08")
+        XCTAssertEqual(WeeklyDigestEngine.weekStart(containing: "2026-06-13", firstWeekday: 1), "2026-06-07")
+        XCTAssertEqual(WeeklyDigestEngine.weekStart(containing: "2026-06-13", firstWeekday: 7), "2026-06-13")
+        // A Sunday opens its own Sunday-start week but closes the Monday-start one.
+        XCTAssertEqual(WeeklyDigestEngine.weekStart(containing: "2026-06-14", firstWeekday: 1), "2026-06-14")
+        XCTAssertEqual(WeeklyDigestEngine.weekStart(containing: "2026-06-14", firstWeekday: 2), "2026-06-08")
+        XCTAssertNil(WeeklyDigestEngine.weekStart(containing: "2026-06-14", firstWeekday: 0))
+        XCTAssertNil(WeeklyDigestEngine.weekStart(containing: "bad", firstWeekday: 2))
+    }
+
+    func testDigestWeekFollowsFirstWeekday() {
+        let digest = WeeklyDigestEngine.build(byMetric: [:], anchorDay: "2026-06-13", firstWeekday: 1)
+        XCTAssertEqual(digest.weekStart, "2026-06-07")
+        XCTAssertEqual(digest.weekEnd, "2026-06-13")
+        // The default stays the ISO Monday week every existing caller relied on.
+        let iso = WeeklyDigestEngine.build(byMetric: [:], anchorDay: "2026-06-13")
+        XCTAssertEqual(iso.weekStart, "2026-06-08")
     }
 
     func testWeekdaySakamoto() {
@@ -355,5 +385,14 @@ final class WeeklyDigestTests: XCTestCase {
             cur = WeeklyDigestEngine.addDays(cur, 1)
         }
         return out
+    }
+
+    /// The screen's wording and the English lines come from one selection, so they cannot disagree.
+    func testFocalDetailsMatchTheEnglishLinesOneToOne() {
+        let digest = WeeklyDigestEngine.emptyDigest(weekStart: "2026-11-02", weekEnd: "2026-11-08")
+        XCTAssertEqual(digest.focalDetails.count, digest.focalPoints.count)
+        let empty = WeeklyDigestEngine.focalStatements(summaries: digest.metrics, balance: .insufficient, consistencySD: nil)
+        XCTAssertEqual(empty.map(\.fact), [.steady])
+        XCTAssertEqual(empty.map(\.sentence), WeeklyDigestEngine.focalPoints(summaries: digest.metrics, balance: .insufficient, consistencySD: nil))
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import WhoopStore
 
 // Baselines.swift — personal rolling baselines per nightly metric.
 //
@@ -21,14 +22,21 @@ public struct MetricCfg: Equatable, Sendable {
     public let floorSpread: Double  // σ_floor: minimum dispersion
     public let halfLifeB: Double    // baseline-center half-life (nights)
     public let halfLifeS: Double    // spread half-life (nights, slower than center)
+    /// Spread half-life (nights) while the baseline is young (`Baselines.earlyAdaptNights`), the spread
+    /// twin of `Baselines.earlyHalfLifeB`. nil keeps `halfLifeS` throughout, which is every config except
+    /// Charge's (`ChargeBaselines.cfg(_:)`): the spread starts at `floorSpread`, and at a 21-night
+    /// half-life it needs about two months to leave it, so a short history read every deviation as larger
+    /// than it was (AI-34, real-data check in docs/fork/decisions.md).
+    public let earlyHalfLifeS: Double?
 
     public init(minVal: Double, maxVal: Double, floorSpread: Double,
-                halfLifeB: Double, halfLifeS: Double) {
+                halfLifeB: Double, halfLifeS: Double, earlyHalfLifeS: Double? = nil) {
         self.minVal = minVal
         self.maxVal = maxVal
         self.floorSpread = floorSpread
         self.halfLifeB = halfLifeB
         self.halfLifeS = halfLifeS
+        self.earlyHalfLifeS = earlyHalfLifeS
     }
 }
 
@@ -211,6 +219,12 @@ public enum Baselines {
     /// metrics above (5.0 vs ~1-2% of range elsewhere) because day-to-day training load is
     /// EXPECTED to swing hard (a rest day vs a hard day is a normal, large delta) — a tight
     /// floor would make the z-score hypersensitive to routine training variation. Same
+    /// The nightly skin-temperature DEVIATION (°C from the person's usual), centred on zero. The absolute
+    /// `skin_temp` bounds (20 to 42 °C) reject every deviation as a hard outlier, so a fold over deviations
+    /// needs its own: ±5 °C is far outside any real night, with the same floor and half-lives.
+    public static let skinTempDeviationCfg = MetricCfg(minVal: -5.0, maxVal: 5.0, floorSpread: 0.3,
+                                                       halfLifeB: 14.0, halfLifeS: 21.0)
+
     /// half-lives as the other metrics for consistency.
     public static let metricCfg: [String: MetricCfg] = [
         "hrv": MetricCfg(minVal: 5.0, maxVal: 250.0, floorSpread: 5.0,
@@ -323,11 +337,13 @@ public enum Baselines {
         return d >= 0 ? d : nil
     }
 
-    /// Days from civil epoch (proleptic Gregorian) for an ISO `yyyy-MM-dd`, or nil if unparseable. TZ-free
-    /// (Howard Hinnant's algorithm), so Swift and Kotlin agree bit-for-bit on the day difference.
+    /// Days from civil epoch (proleptic Gregorian) for an ISO `yyyy-MM-dd`, or nil unless it names a real day
+    /// (`DayKeyNumbers`). TZ-free (Howard Hinnant's algorithm), so every platform reading it through the core gets the
+    /// same day difference; the Kotlin twin went with the Kotlin baselines (decisions 2026-12-17).
     static func isoEpochDay(_ iso: String) -> Int? {
-        let p = iso.split(separator: "-")
-        guard p.count == 3, let y = Int(p[0]), let m = Int(p[1]), let d = Int(p[2]), m >= 1, m <= 12 else { return nil }
+        let p = DayKeyNumbers.of(iso)
+        guard p.count == 3 else { return nil }
+        let (y, m, d) = (p[0], p[1], p[2])
         let yy = m <= 2 ? y - 1 : y
         let era = (yy >= 0 ? yy : yy - 399) / 400
         let yoe = yy - era * 400
@@ -422,9 +438,11 @@ public enum Baselines {
         let clamped = max(lo, min(hi, value))
         let newBaseline = effLb * clamped + (1.0 - effLb) * state.baseline
 
-        // Spread uses the UNCLAMPED value so true deviations are tracked.
+        // Spread uses the UNCLAMPED value so true deviations are tracked. A config with `earlyHalfLifeS`
+        // learns it faster while young, as the center does above; nil keeps `halfLifeS` (byte-identical).
+        let effLs = isYoung ? (cfg.earlyHalfLifeS.map { lambda(halfLife: $0) } ?? ls) : ls
         let absDev = abs(value - newBaseline)
-        let newSpread = max(cfg.floorSpread, ls * absDev + (1.0 - ls) * state.spread)
+        let newSpread = max(cfg.floorSpread, effLs * absDev + (1.0 - effLs) * state.spread)
         let newN = state.nValid + 1
 
         return BaselineState(baseline: newBaseline, spread: newSpread, nValid: newN,
@@ -456,6 +474,25 @@ public enum Baselines {
     /// `foldHistory(_:dayKeys:cfg:baselineEpoch:)` overload exactly like the HRV path.
     public static func recoveryBaselineEpoch(_ defaults: UserDefaults = .standard) -> Double {
         defaults.double(forKey: recoveryBaselineEpochKey)
+    }
+
+    /// The first `yyyy-MM-dd` night a recalibration at `epoch` (epoch SECONDS) still counts, or nil when no
+    /// recalibration is set (`epoch <= 0`) and every night counts.
+    ///
+    /// For callers that average nights themselves instead of folding a `BaselineState` (the Stress score,
+    /// the Key Metrics "vs. your usual"): a night counts iff `night >= firstNight`. It is the same cut the
+    /// epoch-aware `foldHistory` makes (a night whose UTC day STARTS before the epoch is dropped), as a
+    /// plain key so a filter over day rows needs no date parsing.
+    public static func firstNightAfterRecalibration(epoch: Double) -> String? {
+        guard epoch > 0 else { return nil }
+        let dayStart = (epoch / 86_400).rounded(.down) * 86_400
+        let first = dayStart == epoch ? dayStart : dayStart + 86_400
+        let fmt = DateFormatter()
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: Date(timeIntervalSince1970: first))
     }
 
     /// Recalibrate every baseline that feeds Charge: drop the anchor so the ~4-night build-up restarts
@@ -504,9 +541,17 @@ public enum Baselines {
         fmt.timeZone = TimeZone(secondsFromGMT: 0)
         fmt.dateFormat = "yyyy-MM-dd"
         let dropped = dayKeys.reduce(into: 0) { acc, key in
-            if let d = fmt.date(from: key), d.timeIntervalSince1970 < epoch { acc += 1 }
+            if nightPredates(key, epoch: epoch) { acc += 1 }
         }
         return (dropped, fmt.string(from: Date(timeIntervalSince1970: epoch)))
+    }
+
+    /// Whether the night `dayKey` starts (00:00 UTC) before the recalibration `epoch`: the one drop rule of the
+    /// epoch-aware fold, its trace and `epochDropDiagnostic`. A key that names no real day is never dropped. Day
+    /// arithmetic instead of a `DateFormatter`, because a rebuild asks this for every night of every day's window.
+    static func nightPredates(_ dayKey: String, epoch: Double) -> Bool {
+        guard let day = isoEpochDay(dayKey) else { return false }
+        return Double(day) * 86_400 < epoch
     }
 
     public static func foldHistory(_ values: [Double?], dayKeys: [String], cfg: MetricCfg,
@@ -514,19 +559,10 @@ public enum Baselines {
         let epoch = baselineEpoch ?? hrvBaselineEpoch()
         guard epoch > 0 else { return foldHistory(values, cfg: cfg) }
 
-        // Pre-build the day-start epoch (UTC) for each "yyyy-MM-dd" key once.
-        let fmt = DateFormatter()
-        fmt.calendar = Calendar(identifier: .gregorian)
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "yyyy-MM-dd"
-
         var state: BaselineState? = nil
         for (i, v) in values.enumerated() {
             // Drop (not skip-and-hold) any night dated before the recalibration epoch.
-            if i < dayKeys.count, let d = fmt.date(from: dayKeys[i]),
-               d.timeIntervalSince1970 < epoch {
-                continue
-            }
+            if i < dayKeys.count, nightPredates(dayKeys[i], epoch: epoch) { continue }
             state = update(state, value: v, cfg: cfg)
         }
         if let s = state { return s }
@@ -611,6 +647,13 @@ public enum Baselines {
     /// exactly one definition.
     public static func sigma(_ state: BaselineState) -> Double {
         max(1.253 * state.spread, 1e-9)
+    }
+
+    /// `deviation`'s `delta` rounded to 2 dp, ties away from zero (`Double.rounded()`): the stored skin-temp
+    /// deviation. One helper so the computed and the imported deviation cannot round differently. Twin of
+    /// Kotlin `Baselines.roundedDelta2dp`, which spells out the half-away-from-zero form `Math.round` lacks.
+    public static func roundedDelta2dp(_ value: Double, state: BaselineState) -> Double {
+        (deviation(value, state: state).delta * 100.0).rounded() / 100.0
     }
 
     /// Compute z / delta / ratio / in-normal-range for a value vs a baseline.

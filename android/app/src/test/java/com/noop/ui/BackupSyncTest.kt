@@ -51,6 +51,21 @@ class BackupSyncTest {
         assertTrue(BackupSync.snapshotsToPrune(names, keep = 10).isEmpty())
     }
 
+    @Test fun emptySnapshotsDoNotCountAndOldOnesGo() {
+        // #91: a killed run left an empty .noopbak that pushed a real backup out of the rotation.
+        val base = 1_782_000_000_000L
+        val real = (0L until 3L).map { BackupSync.snapshotName(base + it * 86_400_000L) }
+        val emptyOld = BackupSync.snapshotName(base + 3 * 86_400_000L)
+        val emptyNew = BackupSync.snapshotName(base + 4 * 86_400_000L)
+        val unknown = BackupSync.snapshotName(base - 86_400_000L)
+        val now = base + 4 * 86_400_000L + 60_000L   // the newest empty file is one minute old
+        val docs = real.map { it to 1_000L } + listOf(emptyOld to 0L, emptyNew to 0L, unknown to -1L)
+        val pruned = BackupSync.snapshotsToPrune(docs, keep = 3, nowMs = now)
+        // The three real ones stay, the old empty one goes, the fresh empty one waits, and the oldest real
+        // backup (size unknown, so not empty) is pruned as the fourth real one beyond keep = 3.
+        assertEquals(setOf(emptyOld, unknown), pruned.toSet())
+    }
+
     @Test fun defaultKeepIsAWeek() {
         // Fork choice: a week of daily rollback points. (Apple twin still defaults to 10; the keep-count
         // is now user-adjustable via the Backup & Sync dropdown regardless.)

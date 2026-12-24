@@ -40,6 +40,17 @@ class CrashCaptureTest {
         assertTrue(header.contains("thread: DefaultDispatcher-worker-6"))
     }
 
+    /**
+     * The heap, in the report. An out-of-memory kill names the allocation that failed, which is usually a
+     * small one in whatever ran next (2026-11-19: 592 bytes, in the Today coach card). Without this line
+     * the report cannot even say how much of the heap was gone.
+     */
+    @Test
+    fun crashHeaderCarriesTheHeapAtTheCrash() {
+        val line = CrashCapture.heapLine(max = 268_435_456, total = 268_435_456, free = 1_969_232)
+        assertTrue(line, line.contains("254 MB used of 256 MB taken, limit 256 MB"))
+    }
+
     // ---- hardening (follow-up to the recovery screen) ----
 
     /**
@@ -94,5 +105,27 @@ class CrashCaptureTest {
         assertFalse("no install time -> show", CrashCapture.isPreUpgradeCrash(1_000L, 0L))
         assertFalse("no crash mtime -> show", CrashCapture.isPreUpgradeCrash(0L, 1_000L))
         assertFalse("neither known -> show", CrashCapture.isPreUpgradeCrash(0L, 0L))
+    }
+
+    /** #81: a crash in the Swift core, a hang or a memory kill on screen reaches the recovery screen; a Java crash
+     *  (the handler's own) and a memory kill in the background do not. Values are Android's own constants. */
+    @Test
+    fun systemExitsWorthShowingAreNamed() {
+        val foreground = 100 // IMPORTANCE_FOREGROUND
+        val cached = 400     // IMPORTANCE_CACHED
+        assertEquals("native crash", CrashCapture.systemExitKind(5, foreground))        // REASON_CRASH_NATIVE
+        assertEquals("not responding (ANR)", CrashCapture.systemExitKind(6, foreground)) // REASON_ANR
+        assertEquals("closed for lack of memory while on screen", CrashCapture.systemExitKind(3, foreground))
+        assertEquals(null, CrashCapture.systemExitKind(3, cached))                         // REASON_LOW_MEMORY
+        assertEquals(null, CrashCapture.systemExitKind(4, foreground))                     // REASON_CRASH
+        assertEquals(null, CrashCapture.systemExitKind(1, foreground))                     // REASON_EXIT_SELF
+    }
+
+    @Test
+    fun systemExitLinesCarryTheCauseAndMemory() {
+        val text = CrashCapture.systemExitLines("native crash", "signal 6", 6, 100, pssKb = 512_000, rssKb = 1_024_000)
+        assertTrue(text.contains("exit:   native crash"))
+        assertTrue(text.contains("detail: signal 6"))
+        assertTrue(text.contains("500 MB proportional, 1000 MB resident"))
     }
 }

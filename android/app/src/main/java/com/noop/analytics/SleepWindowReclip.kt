@@ -16,8 +16,8 @@ import org.json.JSONObject
  * Two stagesJSON formats (matching the two writers):
  *   • Segment array `[{"start":epoch,"end":epoch,"stage":"wake"|"light"|"deep"|"rem"}]` — computed
  *     nights. Clip to [newStart]..[newEnd]: drop segments wholly outside it, clip a straddling
- *     segment's start up to [newStart] and end down to [newEnd]; if the window grew at the tail,
- *     append a trailing "wake" segment (extra time in bed reads as awake).
+ *     segment's start up to [newStart] and end down to [newEnd]; if the window grew at either end,
+ *     add a leading or trailing "wake" segment (extra time in bed reads as awake).
  *   • Minute dict `{"awake":…,"light":…,"deep":…,"rem":…}` — imported nights. No timeline, so
  *     shift by the duration delta `(newEnd - newStart) - (oldEnd - sessionStart)`: trim from the
  *     tail-most stages (awake→light→rem→deep) when shortened, add to awake when lengthened.
@@ -43,8 +43,9 @@ object SleepWindowReclip {
     }
 
     private fun reclipSegments(arr: JSONArray, newStart: Long, newEnd: Long): String? {
-        val out = JSONArray()
+        val kept = mutableListOf<JSONObject>()
         var maxEnd = newStart
+        var minStart: Long? = null
         for (i in 0 until arr.length()) {
             val seg = arr.optJSONObject(i) ?: continue
             val start = seg.optLong("start", -1)
@@ -55,9 +56,16 @@ object SleepWindowReclip {
             if (end <= newStart) continue                        // wholly before the new bed time → drop
             val clippedStart = maxOf(start, newStart)            // clip the segment spanning the new bed time
             val clippedEnd = minOf(end, newEnd)
-            out.put(JSONObject().put("start", clippedStart).put("end", clippedEnd).put("stage", stage))
+            kept.add(JSONObject().put("start", clippedStart).put("end", clippedEnd).put("stage", stage))
             if (clippedEnd > maxEnd) maxEnd = clippedEnd
+            minStart = minOf(minStart ?: clippedStart, clippedStart)
         }
+        val out = JSONArray()
+        val first = minStart
+        if (first != null && first > newStart) {                 // bed time moved earlier → leading awake
+            out.put(JSONObject().put("start", newStart).put("end", first).put("stage", "wake"))
+        }
+        kept.forEach { out.put(it) }
         if (newEnd > maxEnd && maxEnd >= newStart) {             // window grew → trailing awake
             out.put(JSONObject().put("start", maxEnd).put("end", newEnd).put("stage", "wake"))
         }

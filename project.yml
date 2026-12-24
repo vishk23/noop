@@ -17,16 +17,25 @@ configFiles:
   Release: Config/BundleId.xcconfig
 settings:
   base:
-    MARKETING_VERSION: "12.1.0"
+    MARKETING_VERSION: "13.2.0"
     # iOS build number (CFBundleVersion). GLOBAL so the iOS app AND its widget extension inherit the
     # SAME value — they must match or iOS warns "extension version must match parent app" (#416).
     # macOS sets its own CFBundleVersion on the Strand target and is unaffected by this.
-    CURRENT_PROJECT_VERSION: "439"
+    CURRENT_PROJECT_VERSION: "337"
+    # WHICH BUILD this is, surfaced to runtime as the NOOPBuildStamp Info.plist key and read by
+    # LiveState.buildStamp (Android's twin is BuildIdentity). Empty here on purpose: a build gets a
+    # stamp only when the builder gives it one, and the readouts say "no build stamp" otherwise rather
+    # than naming a build nobody can look up. Every CI build passes the commit and the date on the
+    # xcodebuild line (testing builds and releases alike); a build from a working copy carries none,
+    # which is itself worth seeing. None of the numbers above identify a build, which is why a tester's
+    # log could not say whether it carried a given fix (#47).
+    NOOP_BUILD_STAMP: ""
     SWIFT_VERSION: "5.0"
     # Emit localizable strings so Xcode auto-extracts every LocalizedStringKey into the
     # String Catalog on build (the English (US) base entries).
     SWIFT_EMIT_LOC_STRINGS: YES
-    SWIFT_STRICT_CONCURRENCY: minimal
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
     # Single source of truth for the App Group id shared by the iOS app + its widget / Live Activity
     # extension. Referenced as $(APP_GROUP_ID) by both targets' entitlements and Info.plist, and read
@@ -40,6 +49,28 @@ settings:
     Release:
       # Distribution builds must produce a universal binary, not just the host arch.
       ONLY_ACTIVE_ARCH: NO
+    Debug:
+      # Optimise the LOCAL PACKAGES in Debug; the app targets opt back out to -Onone below.
+      #
+      # The packages hold the compute: StrandAnalytics runs the sleep stager, the HRV/RMSSD passes and
+      # the recovery scoring, over ~950 k samples per scored day. At -Onone that is Swift with no
+      # inlining, no specialisation of generics and retain/release on every array access — the analyze
+      # pass is dominated by exactly the code that suffers most from it, and this is a debug-built app
+      # in daily use, not a throwaway.
+      #
+      # THIS DOES NOT REACH THE LOCAL PACKAGES, despite what this comment used to claim. Xcode compiles
+      # SPM package targets from the configuration's NAME, not from the project's build settings, so
+      # every debug build compiled StrandAnalytics at `-Onone` while this line sat here looking like it
+      # had been handled. Read off the actual compile to check it: `-module-name StrandAnalytics` came
+      # out `-Onone`, and one scored day cost 59 s of CPU on device where the same work takes about a
+      # second optimised.
+      #
+      # The packages now carry `.unsafeFlags(["-O"])` on their own targets (see each Package.swift),
+      # which is the only place that does reach them. This setting is kept for the app-adjacent targets
+      # the project does own. macOS opts its app code back out to remain steppable; the device-used iOS
+      # app stays optimised so its large SwiftUI trees run at representative speed. Debug symbols are
+      # unaffected either way — `-O` changes codegen, not `-g`.
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
 packages:
   # Renders the Coach's LLM replies (GitHub-flavored Markdown — bold, lists,
   # headings, tables). Pinned exactly for reproducible community builds.
@@ -52,10 +83,30 @@ packages:
     path: Packages/WhoopStore
   StrandAnalytics:
     path: Packages/StrandAnalytics
+  # Platform-neutral core shared with Android (docs/fork/android/PLAN.md, phase B).
+  StrandCore:
+    path: Packages/StrandCore
+  StrandTraining:
+    path: Packages/StrandTraining
+  # The self-hosted push and its agent inbox, shared with Android (docs/AGENT_BRIDGE.md). iPhone only on the
+  # Apple side; the Mac has no push.
+  StrandPush:
+    path: Packages/StrandPush
+  # The iPhone <-> Apple Watch contract (bundle, writes, acks, outbox, training pack). Foundation and
+  # StrandTraining only; tested with `swift test`.
+  StrandWatchLink:
+    path: Packages/StrandWatchLink
+  # The offline reader for spoken log entries, shared by the watch and the phone.
+  StrandUtterance:
+    path: Packages/StrandUtterance
+  MuscleMap:
+    path: Packages/MuscleMap
   StrandImport:
     path: Packages/StrandImport
   StrandDesign:
     path: Packages/StrandDesign
+  SemanticMemory:
+    path: Packages/SemanticMemory
   # Clean-room local Oura ring BLE protocol (framing, auth, decoders, driver). Pure value types,
   # zero CoreBluetooth, so it stays headless/JVM-testable; the app target imports it for OuraLiveSource.
   OuraProtocol:
@@ -101,10 +152,11 @@ targets:
     info:
       path: Strand/Resources/Info.plist
       properties:
-        CFBundleName: NOOP
-        CFBundleDisplayName: NOOP
+        CFBundleName: NOOP Forge
+        CFBundleDisplayName: NOOP Forge
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "198"
+        NOOPBuildStamp: "$(NOOP_BUILD_STAMP)"
         LSMinimumSystemVersion: "13.0"
         LSApplicationCategoryType: public.app-category.healthcare-fitness
         NSBluetoothAlwaysUsageDescription: "NOOP connects directly to your WHOOP strap over Bluetooth to read heart rate, R-R intervals, battery, and sensor data locally on your Mac. Nothing leaves your device."
@@ -135,11 +187,16 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.device.bluetooth: true
         com.apple.security.files.user-selected.read-write: true
-        # Outbound client access — used ONLY by the opt-in, consent-gated, BYOK AI Coach.
+        # Outbound client access — used by the opt-in, consent-gated BYOK AI Coach and by the
+        # wearer-invoked ExerciseDB-compatible exercise-library source. Neither runs in the
+        # background or sends health/workout data.
         # The ad-hoc distributed build applies NO entitlements (unsigned build + ad-hoc
         # re-sign), so this matters only for a SIGNED/sandboxed build (where the sandbox
         # otherwise blocks the Coach's request — #128). Data path stays network-free.
         com.apple.security.network.client: true
+        # Sign in with ChatGPT: a listener on 127.0.0.1 for the length of one sign-in, which OpenAI's open-source
+        # flow returns to. Loopback only (`ChatGPTLoginController`), never reachable from the network.
+        com.apple.security.network.server: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).noop.staging
@@ -160,12 +217,22 @@ targets:
         LIBRARY_SEARCH_PATHS: $(inherited) $(LITERS_LIB_DIR)
         SWIFT_INCLUDE_PATHS: $(inherited) $(LITERS_HEADER_DIR)
         OTHER_LDFLAGS: $(inherited) $(LITERS_LDFLAGS)
+      configs:
+        # Opt the APP module back out of the project-wide Debug `-O` (see `configs:` at the top): the
+        # packages get optimised so the analyze pass is usable in a debug build, this stays -Onone so
+        # app code steps and inspects normally.
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
     dependencies:
       - package: WhoopProtocol
       - package: WhoopStore
       - package: StrandAnalytics
+      - package: StrandCore
+      - package: StrandTraining
+      - package: MuscleMap
       - package: StrandImport
       - package: StrandDesign
+      - package: SemanticMemory
       - package: MarkdownUI
       - package: ZIPFoundation
       - package: OuraProtocol
@@ -199,7 +266,9 @@ targets:
       - target: Strand
       - package: WhoopProtocol
       - package: WhoopStore
+      - package: StrandTraining
       - package: OuraProtocol
+      - package: SemanticMemory
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -257,6 +326,9 @@ targets:
           - "Resources/Info.plist"
           - "Resources/NOOP.entitlements"
       - path: StrandiOSShared
+      # The pinned Nomic model is no longer bundled (owner, 2026-12-12): the app downloads it once, in the setup or
+      # from the coach's settings (`CoachMemoryModelDownload`), and keeps it across updates. Tools/bootstrap-nomic.sh
+      # still provides the llama runtime the target links.
     # Same tracked wrapper as the macOS target (Strand/Oura/ is shared, not per-platform).
     configFiles:
       Debug: Strand/Oura/OuraConfig.xcconfig
@@ -264,10 +336,12 @@ targets:
     info:
       path: StrandiOS/Resources/Info.plist
       properties:
-        CFBundleName: NOOP
-        CFBundleDisplayName: NOOP
+        CFBundleName: NOOP Forge
+        # NOOP Forge fork: home-screen name (upstream: NOOP; called NOOP AI / NOOP Grit before).
+        CFBundleDisplayName: NOOP Forge
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NOOPBuildStamp: "$(NOOP_BUILD_STAMP)"
         # Surfaces APP_GROUP_ID to runtime (WidgetSnapshot.suiteName) so the App Group id isn't
         # hard-coded in Swift; stays in sync with the application-groups entitlement (both $(APP_GROUP_ID)).
         AppGroupIdentifier: "$(APP_GROUP_ID)"
@@ -297,6 +371,9 @@ targets:
           # matching Android's foreground-service capture. Required by GpsWorkoutRecorder's
           # allowsBackgroundLocationUpdates; without this mode iOS crashes when background updates start.
           - location
+          # Spoken workout feedback (WorkoutVoiceCoach): lets the split announcements and the end-of-run recap
+          # play with the screen off. The session is only active while a sentence is being spoken.
+          - audio
           # #510: the scheduled debug auto-export submits a BGAppRefreshTaskRequest so iOS can wake the
           # backgrounded app near the user's chosen time to write the overnight strap-log drop. BGAppRefresh
           # needs the "fetch" background mode; the task id below must also be permitted (and registered at
@@ -326,28 +403,48 @@ targets:
           - $(PRODUCT_BUNDLE_IDENTIFIER).debugexport
           # Cloud Sync v2's BGAppRefreshTask (fork; CloudSyncBackgroundRefresh).
           - $(PRODUCT_BUNDLE_IDENTIFIER).cloudsync.refresh
-          - $(PRODUCT_BUNDLE_IDENTIFIER).coachbrief
+          # Best-effort local semantic-memory indexing. No network access; iOS decides whether and when
+          # the processing lease is granted.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).semanticmemory
+          # iOS 26: "Build memory now" may continue behind the app with a progress display.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).semanticmemory.build.*
           # Best-effort fallback that writes already-banked WHOOP data to HealthKit when iOS grants
           # background time. Fresh offloads also write immediately from their completion hook.
           - $(PRODUCT_BUNDLE_IDENTIFIER).healthwriteback
           # #1538: finishes a re-score that a backgrounded offload started and could not complete. The
           # only BGProcessingTask here; the others are refresh tasks.
           - $(PRODUCT_BUNDLE_IDENTIFIER).rescore
+          # The automatic Hevy import. Default OFF: submitted only while the wearer chose an interval and a
+          # Hevy key is stored. A refresh task; the foreground catches up on any run iOS skips.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).hevyimport
+          # The Experimental self-hosted push (docs/AGENT_BRIDGE.md). Default OFF: submitted only while push is
+          # switched on with an endpoint and token. A refresh task; iOS decides whether and when it runs, and
+          # the app also pushes when it opens and after a strap sync.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).selfhostedpush
+          # The opt-in scheduled morning brief. Default OFF and gated on a configured Coach with data
+          # consent, so an install that never turns it on never submits this request at all. Submitted
+          # for no-earlier-than the chosen time; iOS decides when the wake actually lands.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).coachbrief
           # #2556: the stale-battery warning needs a wake that does NOT depend on the strap. It cannot ride
           # the re-score task, which is submitted only when a re-score is OWED, and a missing strap owes
           # none, so that task would never run in the one case the warning exists for.
           - $(PRODUCT_BUNDLE_IDENTIFIER).stalebattery
+          # The nightly store compaction (StoreCompaction): a processing task with external power, so the
+          # VACUUM that gives the store's free pages back runs while the phone charges.
+          - $(PRODUCT_BUNDLE_IDENTIFIER).storecompact
         NSBluetoothAlwaysUsageDescription: "NOOP connects directly to your WHOOP strap over Bluetooth to read heart rate, R-R intervals, battery, and sensor data locally on your iPhone. Nothing leaves your device."
         NSLocationWhenInUseUsageDescription: "NOOP records your route during an outdoor workout to show distance, pace, and a map, and keeps recording while the screen is off. The route stays on your device. Nothing leaves it."
         NSHealthShareUsageDescription: "NOOP reads your own Apple Health data on-device to compute recovery, strain, and sleep. Nothing leaves your device."
         NSHealthUpdateUsageDescription: "NOOP writes the metrics it computes from your strap back into Apple Health, on-device and only when you allow it."
-        NSMotionUsageDescription: "NOOP reads your iPhone's step count for a walking or running workout to show steps in the activity summary. It stays on your device. Nothing leaves it."
+        NSCameraUsageDescription: "NOOP takes progress photos for your own body log. They stay in the app on this device — never written to your photo library, never included in a backup, and their camera metadata, including location, is removed when they are saved."
+        NSMotionUsageDescription: "NOOP reads your iPhone's step count and barometer during a workout to show steps and the height you climbed. It stays on your device. Nothing leaves it."
+        NSCalendarsFullAccessUsageDescription: "NOOP reads only when you are busy, so the Training Studio places sessions in your free time. Titles and details of your appointments are never read, and nothing leaves your device."
         # K4: Coach voice input. Speech is transcribed ON-DEVICE ONLY (requiresOnDeviceRecognition);
         # the mic button is disabled where the locale doesn't support that, never falls back to
         # server transcription. Only the resulting TEXT reaches the provider, via the same channel
         # a typed question already uses.
         NSSpeechRecognitionUsageDescription: "NOOP transcribes your question on-device so you can ask the coach out loud instead of typing. Audio never leaves your iPhone."
-        NSMicrophoneUsageDescription: "NOOP uses the microphone to let you ask the coach a question by voice. The audio is transcribed on-device and never leaves your iPhone."
+        NSMicrophoneUsageDescription: "NOOP uses the microphone so you can ask the coach by voice. Dictation is written down on your iPhone. A voice message goes to your coach provider only while you allow that in the Coach settings."
         # #187: the opt-in AI Coach's "Custom (OpenAI-compatible)" provider can point at a LOCAL LLM on
         # the LAN (Ollama / LM Studio at http://192.168.x.x:11434). ATS blocks cleartext by default;
         # NSAllowsLocalNetworking exempts loopback/.local/private-LAN hosts ONLY — public HTTPS endpoints
@@ -384,12 +481,18 @@ targets:
           - $(APP_GROUP_ID)
     settings:
       base:
+        # NOOP Forge's own id is $(BUNDLE_ID_PREFIX).noopai. This personal fork keeps the pre-Forge
+        # $(BUNDLE_ID_PREFIX).noop so the existing phone install (and its on-device data) is updated in
+        # place rather than installed beside. The prefix comes from $(BUNDLE_ID_PREFIX)
+        # (Config/BundleId.xcconfig); set your own in the gitignored Config/BundleIdSecrets.xcconfig.
+        # The widget and watch ids below derive from this same `.noop` stem.
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).noop
-        # NOT "NOOP Staging": 749c94118 dropped the .staging suffix from every iOS-family bundle id
-        # because iOS has no App Store app to install beside (NoopApp is closed), so the overlay served
-        # no purpose and only broke sideloading. The product name was missed by that same change. macOS
-        # keeps both halves deliberately (#39) and is unaffected.
-        PRODUCT_NAME: NOOP
+        # The bundle and executable are "NOOP Forge.app", matching the display name. They were "NOOP Staging",
+        # a leftover of the staging identity, and Apple Health listed a Feather-signed install under that
+        # name (ryanbr/noop#2514, fixed upstream by renaming). The module name stays NOOP_Staging so the
+        # `@testable import NOOP_Staging` in NOOPiOSTests and any module-qualified type name keep resolving.
+        PRODUCT_NAME: "NOOP Forge"
+        PRODUCT_MODULE_NAME: NOOP_Staging
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Ship every *.appiconset (not just the primary AppIcon) so the alternate "AppIcon-Navy"
         # set is compiled into the bundle and is available to UIApplication.setAlternateIconName.
@@ -403,21 +506,71 @@ targets:
         LIBRARY_SEARCH_PATHS: $(inherited) $(LITERS_LIB_DIR)
         SWIFT_INCLUDE_PATHS: $(inherited) $(LITERS_HEADER_DIR)
         OTHER_LDFLAGS: $(inherited) $(LITERS_LDFLAGS)
+      configs:
+        # The iOS Debug build is the build routinely installed and used on a physical phone. Its SwiftUI
+        # dashboards contain substantial generic/view-builder work; compiling that entire app module at
+        # -Onone made ordinary body evaluation, scrolling and hit handling visibly slower even after the
+        # analytics packages were optimised. Keep debug symbols but optimise codegen for realistic device
+        # behaviour. macOS retains its steppable -Onone override above.
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
     dependencies:
       - package: WhoopProtocol
       - package: WhoopStore
       - package: StrandAnalytics
+      - package: StrandCore
+      - package: StrandTraining
+      - package: MuscleMap
       - package: StrandImport
       - package: StrandDesign
+      - package: SemanticMemory
       - package: MarkdownUI
       - package: ZIPFoundation
       - package: PolarProtocol
+      - package: StrandWatchLink
+      - package: StrandUtterance
+      - package: StrandPush
+      - framework: Vendor/Nomic/llama.xcframework
+        embed: true
+      # The canonical Apple build is complete. Release packaging derives the free-Apple-ID
+      # AltStore/SideStore IPA from this bundle by stripping PlugIns/ and Watch/ from a staged copy;
+      # the full unsigned IPA and source builds retain widgets, Live Activities, Watch and complications.
       - target: NOOPiOSWidgets
-      # Embed the watchOS app so the iPhone app carries it (NOOP.app/Watch/NOOPWatch.app). A watch app
-      # installs by riding inside its iOS companion; without this it would never reach a paired watch.
-      # Build-from-source delivers it for certain; sideload install of the embedded watch app under a free
-      # Apple ID is unproven (an Apple limitation), so the docs steer watch users to a source build for now.
-      # Personal sideload: watch embedding is disabled.
+      # Personal sideload (fork): watch embedding is disabled. Forge embeds NOOPWatch here
+      # (`- target: NOOPWatch`); the personal-team phone install carries no watch app.
+
+  NOOPiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - StrandiOSTests
+    dependencies:
+      - target: NOOPiOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).noop.ios.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/NOOP Forge.app/NOOP Forge"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+  # UI tests of the page capture (docs/fork/I18N_CI_PLAN.md §3.3): ScreenCaptureTests opens every page of
+  # docs/fork/pages.json per language from the demo seed, scrolls it and records the visible texts and
+  # screenshots. Driven by Tools/screens/run_ios.sh, through its own scheme (NOOPiOSScreens) so the NOOPiOS
+  # scheme's unit tests stay fast; without the plan that script writes, the test skips.
+  NOOPiOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - NOOPiOSUITests
+    dependencies:
+      - target: NOOPiOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).noop.ios.uitests
+        TEST_TARGET_NAME: NOOPiOS
 
   # WidgetKit + Live Activity extension — the iOS analogue of the macOS menu-bar
   # extra. Reads a tiny snapshot the app publishes into the shared App Group.
@@ -434,7 +587,7 @@ targets:
     info:
       path: StrandiOSWidgets/Info.plist
       properties:
-        CFBundleDisplayName: NOOP
+        CFBundleDisplayName: NOOP Forge
         # Version keys MUST live here in the generated-Info.plist properties — NOT hand-edited into the
         # file — because xcodegen regenerates StrandiOSWidgets/Info.plist on every `xcodegen generate`
         # (which every release runs for the version bump) and would otherwise rewrite them to its
@@ -458,6 +611,9 @@ targets:
         PRODUCT_NAME: NOOPWidgets
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
+        # Widget extensions ship their own bundle, so their strings must be extracted into the
+        # catalog under StrandiOSWidgets rather than relying on the phone app's catalog.
+        SWIFT_EMIT_LOC_STRINGS: YES
     dependencies:
       - package: StrandDesign
 
@@ -481,11 +637,22 @@ targets:
         excludes:
           - "Info.plist"
           - "NOOPWatch.entitlements"
+      # The phone's widget snapshot types, compiled unchanged into the watch: the bundle carries their
+      # encoded JSON, so the watch decodes the very types the phone's widget builders produce.
+      # Foundation (+ StrandDesign) only; the same files already compile into the macOS test bundle.
+      - StrandiOSShared/WidgetSnapshot.swift
+      - StrandiOSShared/FitnessWidgetSnapshot.swift
+      - StrandiOSShared/GoalWidgetSnapshot.swift
+      - StrandiOSShared/GoalWidgetGlyph.swift
+      - StrandiOSShared/HrTrace.swift
+      - StrandiOSShared/StressTrace.swift
+      # The catalogue-to-figure muscle mapping, so the watch's muscle map lights what the phone's does.
+      - Strand/Screens/TrainingMuscleMapIds.swift
     info:
       path: NOOPWatch/Info.plist
       properties:
-        CFBundleName: NOOP
-        CFBundleDisplayName: NOOP
+        CFBundleName: NOOP Forge
+        CFBundleDisplayName: NOOP Forge
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # Surfaces APP_GROUP_ID to runtime (WatchScoreStore.suiteName) so the App Group id isn't
@@ -497,8 +664,21 @@ targets:
         # Built from the same $(BUNDLE_ID_PREFIX) rather than $(PRODUCT_BUNDLE_IDENTIFIER) because that
         # build setting would resolve to THIS target's own id, not NOOPiOS's.
         WKCompanionAppBundleIdentifier: $(BUNDLE_ID_PREFIX).noop
-        NSHealthShareUsageDescription: "NOOP reads your heart rate from the Watch sensor to show a live readout on your wrist. It stays on your device."
-        NSHealthUpdateUsageDescription: "NOOP records a basic workout session on your Watch for a higher-fidelity heart rate. The session stays on your device."
+        NSHealthShareUsageDescription: "NOOP reads your heart rate, energy and distance from the Watch sensors to show them live on your wrist during a workout. They stay on your devices."
+        NSHealthUpdateUsageDescription: "NOOP saves the workouts you record on your Watch to Health, with heart rate, energy, distance and, outdoors, the route. They stay on your devices."
+        NSLocationWhenInUseUsageDescription: "NOOP records the route of an outdoor workout, saved with the workout in Health. It stays on your devices."
+        NSMotionUsageDescription: "NOOP measures the elevation you climb during an outdoor workout with the barometer. It stays on your devices."
+        # Keeps a running workout (and its sensors) alive with the wrist down.
+        WKBackgroundModes:
+          - workout-processing
+          # The wake-up alarm on the watch for a wearer without a strap (WatchSmartAlarm).
+          - alarm
+        # A tap on a complication, a Smart Stack card or a control opens the matching page
+        # (WatchDeepLink in StrandWatchLink).
+        CFBundleURLTypes:
+          - CFBundleURLName: noopwatch
+            CFBundleURLSchemes:
+              - noopwatch
     entitlements:
       path: NOOPWatch/NOOPWatch.entitlements
       properties:
@@ -507,6 +687,10 @@ targets:
           - $(APP_GROUP_ID)
     settings:
       base:
+        # Swift 6.3.3 currently crashes in the SendNonSendable SIL diagnostic pass for
+        # HKLiveWorkoutBuilderDelegate on arm64_32. Keep the required iOS/macOS apps on `complete`, but
+        # retain the previous mode for this embedded watch target until that compiler crash is fixed.
+        SWIFT_STRICT_CONCURRENCY: minimal
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).noop.watch
         # The bundle FILE is NOOPWatch.app so it doesn't collide with the iPhone app's NOOP.app when it is
         # embedded at NOOP.app/Watch/NOOPWatch.app. The user still sees "NOOP" on the wrist via the
@@ -521,6 +705,10 @@ targets:
     dependencies:
       - package: StrandDesign
       - package: StrandAnalytics
+      - package: StrandWatchLink
+      - package: StrandTraining
+      - package: StrandUtterance
+      - package: MuscleMap
       # The complication WidgetKit extension is embedded inside the watch app.
       - target: NOOPWatchComplications
 
@@ -539,10 +727,19 @@ targets:
         excludes:
           - "Info.plist"
           - "NOOPWatchComplications.entitlements"
+      # The open-page intents the Control Center controls run, shared with the watch app.
+      - NOOPWatch/Intents/NOOPOpenPageIntents.swift
+      # Same snapshot types as the watch app, for the detail complications and the Smart Stack.
+      - StrandiOSShared/WidgetSnapshot.swift
+      - StrandiOSShared/FitnessWidgetSnapshot.swift
+      - StrandiOSShared/GoalWidgetSnapshot.swift
+      - StrandiOSShared/GoalWidgetGlyph.swift
+      - StrandiOSShared/HrTrace.swift
+      - StrandiOSShared/StressTrace.swift
     info:
       path: NOOPWatchComplications/Info.plist
       properties:
-        CFBundleDisplayName: NOOP
+        CFBundleDisplayName: NOOP Forge
         # Version keys live here as generated-plist properties so xcodegen keeps them lockstep with the
         # parent watch app on every regenerate (mirrors the NOOPiOSWidgets rationale, #416).
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
@@ -567,6 +764,7 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: YES
     dependencies:
       - package: StrandDesign
+      - package: StrandWatchLink
 
 # Explicit schemes so `xcodebuild -scheme Strand …` builds + tests the macOS app (with StrandTests
 # wired in) and `-scheme NOOPiOS …` builds the iOS app. Names match the app-build CI matrix.
@@ -577,8 +775,12 @@ schemes:
         Strand: all
     run:
       config: Debug
+      diagnostics:
+        mainThreadChecker: true
     test:
       config: Debug
+      language: en
+      region: US
       targets:
         - StrandTests
   NOOPiOS:
@@ -587,6 +789,25 @@ schemes:
         NOOPiOS: all
     run:
       config: Debug
+      diagnostics:
+        mainThreadChecker: true
+    test:
+      config: Debug
+      language: de
+      region: DE
+      targets:
+        - NOOPiOSTests
+  # `xcodebuild -scheme NOOPiOSScreens … test` runs only the page capture (NOOPiOSUITests); see
+  # Tools/screens/run_ios.sh. The language comes from each launch's -AppleLanguages, not from the scheme.
+  NOOPiOSScreens:
+    build:
+      targets:
+        NOOPiOS: all
+        NOOPiOSUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - NOOPiOSUITests
   # `xcodebuild -scheme NOOPWatch …` compile-verifies the watchOS app + its embedded complication
   # extension (M3). Name matches the app-build CI matrix entry the verify script adds.
   NOOPWatch:

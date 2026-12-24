@@ -1,8 +1,10 @@
 package com.noop.ui
 
 import com.noop.R
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.res.stringResource
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.text.format.DateUtils
 import android.widget.Toast
@@ -33,8 +35,10 @@ import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.SettingsInputAntenna
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Watch
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -58,6 +62,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
 import com.noop.data.DataBackup
@@ -67,6 +72,7 @@ import com.noop.data.Metric
 import com.noop.data.PairedDeviceRow
 import com.noop.data.SourceKind
 import com.noop.ble.PuffinExperiment
+import com.noop.core.CoreHealthWrite
 import com.noop.ingest.AppleHealthImporter
 import com.noop.ingest.HealthConnectImporter
 import com.noop.ingest.HealthConnectWriter
@@ -109,7 +115,7 @@ import kotlinx.coroutines.withContext
  *                     wired to ActivityResult document launchers.
  */
 @Composable
-fun DataSourcesScreen(vm: AppViewModel) {
+fun DataSourcesScreen(vm: AppViewModel, onOpenIntervalsICU: (() -> Unit)? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val live by vm.live.collectAsStateWithLifecycle()
@@ -124,6 +130,16 @@ fun DataSourcesScreen(vm: AppViewModel) {
     val hcLastSync by vm.hcLastSync.collectAsStateWithLifecycle()
     val hcWriteback by vm.hcWriteback.collectAsStateWithLifecycle()
     val hcWbStatus by vm.hcWritebackStatus.collectAsStateWithLifecycle()
+    // Ask the strap what it is actually doing, here and again when the bond lands. Deliberately not on
+    // every connect: the decision was that NOOP sends an unasked strap nothing, and this is the moment
+    // somebody wants the answer. A read changes no setting.
+    //
+    // Keyed on the bond rather than on Unit, because the usual way into this screen is to open it while
+    // the app is still reconnecting: a single attempt then finds nothing, and the card would keep saying
+    // "unknown" and telling the wearer to connect a strap that connected two seconds ago.
+    LaunchedEffect(live.bonded, live.connected) {
+        if (live.connected && live.bonded) vm.ble.readStrapSharingState()
+    }
     DisposableEffect(Unit) {
         val prefs = context.getSharedPreferences(PuffinExperiment.PREFS, Context.MODE_PRIVATE)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -134,8 +150,8 @@ fun DataSourcesScreen(vm: AppViewModel) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    var hcReadCategories by remember {
-        mutableStateOf(HealthConnectImporter.selectedCategories(context))
+    var hcReadTypes by remember {
+        mutableStateOf(HealthConnectImporter.selectedTypes(context))
     }
     // A background (BLE-path) writeback updates prefs, not the VM's flow — re-read on entry so the
     // status line reflects the latest attempt whenever this screen is opened (#660).
@@ -175,7 +191,7 @@ fun DataSourcesScreen(vm: AppViewModel) {
         // (mergeActivityFileSteps(mergeDaily(imported, computed))), so this
         // matches the iOS badge count, including a strap-only user's computed-only ("-noop") days that an
         // imported-only count would miss. workoutsUnion mirrors Swift's dataVolumeSnapshot workout union.
-        whoopDays = vm.repo.daysMerged(vm.activeStrapId).size
+        whoopDays = vm.mergedDays(vm.activeStrapId).size
         whoopWorkouts = vm.repo.workoutsUnion(vm.activeStrapId, 0L, nowS).size
         whoopHasHr = vm.repo.latestHrSampleTsUnion(vm.activeStrapId) != null
         appleDays = vm.repo.appleDailyCount("apple-health", "0000-01-01", "9999-12-31")
@@ -195,39 +211,51 @@ fun DataSourcesScreen(vm: AppViewModel) {
 
     LaunchedEffect(Unit) { refreshCounts() }
 
-    // Busy flag shared by every importer's Export/Import buttons.
-    var busy by remember { mutableStateOf(false) }
+    // Busy flag shared by every importer's Export/Import buttons. Two inputs, ONE value every button
+    // reads: an import this screen started, and an import running anywhere (which a Health Connect run
+    // now is, since it outlives this screen). Leaving the page and coming back used to show live buttons
+    // over a running import, because the flag below was born with the composition.
+    var startedHere by remember { mutableStateOf(false) }
+    val importProgress by com.noop.ingest.ImportProgress.state.collectAsStateWithLifecycle()
+    // What the last import could not do, so a failure is read rather than guessed at from a count.
+    val importProblems by com.noop.ingest.ImportProgress.problems.collectAsStateWithLifecycle()
+    val busy = startedHere || importProgress != null
+    // Why the last Health Connect attempt went nowhere, on the card rather than in a toast that is gone
+    // before the wearer has read it. Null while nothing has gone wrong.
+    var hcNote by remember { mutableStateOf<String?>(null) }
+    // How the last Health Connect import ended, under its button, as iOS says how the Apple Health history import
+    // ended (package E, 2026-12-17): the days in the chosen time that now hold Health Connect data. Null until an
+    // import started here has finished; `hcDoneDays` null when the count could not be read.
+    var hcDone by remember { mutableStateOf(false) }
+    var hcDoneDays by remember { mutableStateOf<Int?>(null) }
     // ah-delete (#616): drives the "Remove Apple Health imported data" confirm dialog.
     var confirmDeleteApple by remember { mutableStateOf(false) }
+    var confirmDisconnectHc by remember { mutableStateOf(false) }
 
-    // Run an importer off the main thread, refresh the counts, then toast the result.
-    fun runImport(block: suspend () -> ImportSummary) {
-        busy = true
-        scope.launch {
-            val summary = withContext(Dispatchers.IO) {
-                runCatching { block() }.getOrElse { ImportSummary.failure("Import", it.message ?: "failed") }
-            }
-            // Mirror the import into the SAME exported strap log the WHOOP path uses (issue #421 parity),
-            // so a tester's file import is captured in a shared debug bundle. On success: brand label +
-            // per-table COUNTS only (e.g. "dailyMetric=120, sleepSession=88"). On a zero-row/failed import:
-            // the brand label + the human reason from the summary. Never a file name, a path, or any health
-            // value. Prefixed "Import: " so it's distinguishable from WHOOP / generic-HR lines. The Swift
-            // twin logs the same in DataSourcesView's import handlers.
-            if (summary.totalRows > 0) {
-                val countsText = summary.counts.entries.joinToString(", ") { "${it.key}=${it.value}" }
-                vm.ble.externalLog("Import ${summary.source}: $countsText")
-            } else {
-                vm.ble.externalLog("Import ${summary.source} failed: ${summary.message}")
-            }
-            // Import & Data Ingest test mode (Test Centre): emit the parser / per-stage / day-delta trace,
-            // tagged IMPORT, iff the mode is on. Gated zero-cost when off (one SharedPreferences bool read).
-            // The numbers are the SAME per-table counts the summary carries (Room upserts are fire-and-forget,
-            // so the persisted count equals the mapped count at this seam); emission changes nothing saved. No
-            // file name, path, or health value is in any line. Twin of the macOS DataSourcesView handlers.
-            emitImportTrace(context, vm, summary)
+    /**
+     * Run an importer off the main thread, refresh the counts, then toast the result.
+     *
+     * The scope, the strap-log mirror, the trace and the single-import slot all live in [ImportRunner]
+     * now, shared with the onboarding screen, which had a second copy of this that was still on the
+     * screen's own scope and died with the composition. What stays here is what is this screen's:
+     * the busy flag and the counts.
+     */
+    fun runImport(onFinished: (suspend (ImportSummary) -> Unit)? = null, block: suspend () -> ImportSummary) {
+        val started = ImportRunner.run(context, vm, onDone = { summary ->
             refreshCounts()
-            busy = false
+            startedHere = false
             Toast.makeText(context, summary.message, Toast.LENGTH_LONG).show()
+            onFinished?.invoke(summary)
+        }, block = block)
+        if (started) {
+            startedHere = true
+        } else {
+            // Another import holds the slot. Say WHICH step it is on rather than inventing a sentence:
+            // the running import's own label is the honest answer, and it is already translated.
+            com.noop.ingest.ImportProgress.state.value?.let {
+                Toast.makeText(context, com.noop.ingest.ImportProgress.stepLabel(context, it),
+                               Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -300,16 +328,47 @@ fun DataSourcesScreen(vm: AppViewModel) {
         }
     }
 
-    // Health Connect permission request → import once granted.
+    // Import with whatever Android grants NOW. Read again rather than taken from the dialog: its answer
+    // covers only what it asked about, so declining the new types used to cancel an import whose other
+    // types were long granted (2026-11-14). Counts and group keys in the log, never permission names.
+    fun importWithCurrentGrants(afterDialog: Boolean) {
+        scope.launch {
+            val granted = HealthConnectImporter.grantedPermissions(context)
+            val selectedPermissions = HealthConnectImporter.permissionsFor(hcReadTypes)
+            val hit = granted.count { it in selectedPermissions }
+            val without = HealthConnectImporter.categoriesWithoutGrant(hcReadTypes, granted)
+            vm.ble.externalLog("Health Connect: ${if (afterDialog) "after the permission request " else ""}" +
+                                   "$hit of ${selectedPermissions.size} selected permission(s) granted" +
+                                   if (without.isEmpty()) "" else ", still without a grant: ${without.joinToString(",")}")
+            if (HealthConnectImporter.anySelectedGranted(hcReadTypes, granted)) {
+                // An earlier refusal's note must not stay under a card whose import is now running: that is
+                // one card stating two different things about the same grant.
+                hcNote = null
+                hcDone = false
+                runImport(onFinished = { summary ->
+                    // A failed import keeps its own note and problems below; the end line says only what was kept.
+                    if (!summary.failed) {
+                        val today = java.time.LocalDate.now()
+                        val from = today.minusMonths(NoopPrefs.importMonths(context)).toString()
+                        hcDoneDays = runCatching { vm.repo.appleDailyCount("health-connect", from, today.toString()) }.getOrNull()
+                        hcDone = true
+                    }
+                }) { HealthConnectImporter.importAll(context, vm.repo, ProfileStore.from(context).heightCm) }
+            } else {
+                hcNote = context.getString(R.string.cx_hc_not_granted)
+                Toast.makeText(context, context.getString(R.string.cx_hc_not_granted), Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // Health Connect permission request → import with what is granted afterwards.
     val hcPermissionLauncher = rememberLauncherForActivityResult(
         PermissionController.createRequestPermissionResultContract(),
-    ) { granted ->
-        val selectedPermissions = HealthConnectImporter.permissionsFor(hcReadCategories)
-        if (granted.any { it in selectedPermissions }) {
-            runImport { HealthConnectImporter.import(context, vm.repo, ProfileStore.from(context).heightCm) }
-        } else {
-            Toast.makeText(context, "Health Connect access not granted.", Toast.LENGTH_LONG).show()
-        }
+    ) { _ ->
+        // Mark as asked only now. Marking before the launch counted a dialog that never appeared, which is
+        // exactly the case the log line above exists to catch.
+        HealthConnectImporter.markPermissionsAsked(context, hcReadTypes)
+        importWithCurrentGrants(afterDialog = true)
     }
 
     val healthConnectAvailable = remember {
@@ -321,29 +380,38 @@ fun DataSourcesScreen(vm: AppViewModel) {
     // where it's install-time) the VM starts the HR peripheral.
     val requestAdvertise = rememberRequestAdvertise(onGranted = { vm.setHrBroadcast(true) })
 
-    // Import directly if permissions already granted, otherwise request them first.
+    // Ask only for what was never asked, then import with what is granted.
     fun startHealthConnect() {
         scope.launch {
-            val granted = runCatching {
-                HealthConnectImporter.client(context).permissionController.getGrantedPermissions()
-            }.getOrDefault(emptySet())
+            val granted = HealthConnectImporter.grantedPermissions(context)
             // #645: a user who predates the selector has nothing stored. Recover their real scope from
-            // what Android already grants BEFORE the checkboxes are read back, or a first visit would
+            // what Android already grants BEFORE the switches are read back, or a first visit would
             // show Recovery-only and saving it would lock in the narrowing.
             HealthConnectImporter.migrateSelectionFromGrants(context, granted)
-            hcReadCategories = HealthConnectImporter.selectedCategories(context)
-            val selectedPermissions = HealthConnectImporter.permissionsFor(hcReadCategories)
-            // `any` (not `all`) is deliberate — partial grants are supported (#150). But that alone
-            // would never ASK about a permission added in an update, so a newly-read type would come
-            // back empty forever (#949). Route through the request once when the set has grown.
-            if (granted.any { it in selectedPermissions } &&
-                !HealthConnectImporter.hasUnaskedPermissions(context, hcReadCategories)
-            ) {
-                runImport { HealthConnectImporter.import(context, vm.repo, ProfileStore.from(context).heightCm) }
+            hcReadTypes = HealthConnectImporter.selectedTypes(context)
+            if (hcReadTypes.isEmpty()) return@launch
+            // A type the wearer declined in Health Connect's own screen is not asked for again on every tap
+            // (owner decision 2026-11-14): that made a partial grant feel like "allow everything or nothing".
+            // A newly selected type, and the history permission, are still asked for once; "Change in
+            // Health Connect" on the card is the way back to a declined one. The background auto-sync
+            // path asks for nothing.
+            val request = HealthConnectImporter.permissionsToRequest(context, hcReadTypes, granted)
+            vm.ble.externalLog("Health Connect: sdk=${HealthConnectImporter.sdkStatus(context)} " +
+                                   "types=${hcReadTypes.size} new to ask=${request.size}")
+            if (request.isEmpty()) {
+                importWithCurrentGrants(afterDialog = false)
             } else {
-                HealthConnectImporter.markPermissionsAsked(context, hcReadCategories)
-                hcPermissionLauncher.launch(selectedPermissions)
+                hcPermissionLauncher.launch(request)
             }
+        }
+    }
+
+    // Health Connect's own screen, where a declined type or the route permission is allowed.
+    fun openHealthConnectSettings() {
+        runCatching {
+            context.startActivity(Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS))
+        }.onFailure {
+            Toast.makeText(context, context.getString(R.string.cx_hc_not_granted), Toast.LENGTH_LONG).show()
         }
     }
 
@@ -355,11 +423,13 @@ fun DataSourcesScreen(vm: AppViewModel) {
         // #1525: this prompt already included VO2 max, so whatever the answer was, do not ask again
         // through the targeted one-shot below.
         NoopPrefs.setHcVo2MaxAsked(context, true)
-        if (granted.containsAll(HealthConnectWriter.PERMISSIONS)) {
-            vm.writebackHealthConnectNow()
-        } else {
-            vm.setHcWriteback(false)
-            Toast.makeText(context, "Health Connect write access not granted.", Toast.LENGTH_LONG).show()
+        scope.launch {
+            if (granted.containsAll(HealthConnectWriter.permissions(CoreHealthWrite.enabled(context)))) {
+                vm.writebackHealthConnectNow()
+            } else {
+                vm.setHcWriteback(false)
+                Toast.makeText(context, uiString(R.string.data_sources_hc_write_denied), Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -374,7 +444,10 @@ fun DataSourcesScreen(vm: AppViewModel) {
     val hcVo2MaxPermissionLauncher = rememberLauncherForActivityResult(
         PermissionController.createRequestPermissionResultContract(),
     ) { _ ->
+        // The same one-shot ask carries the GPS route permission for installs set up before routes went out.
         NoopPrefs.setHcVo2MaxAsked(context, true)
+        NoopPrefs.setHcRouteAsked(context, true)
+        NoopPrefs.setHcWeightAsked(context, true)
         vm.writebackHealthConnectNow()
     }
 
@@ -390,14 +463,29 @@ fun DataSourcesScreen(vm: AppViewModel) {
             // would mean every existing user, who granted the older set, fails `containsAll` and gets
             // re-prompted — and blocks their whole writeback until they accept. Out of the gate, a decline
             // costs only VO2 max, whose records are written in their own attempt.
-            if (granted.containsAll(HealthConnectWriter.PERMISSIONS + HealthConnectWriter.EXERCISE_PERMISSIONS)) {
+            // Only what the wearer left switched on is asked for (`CoreHealthWrite`).
+            val kinds = CoreHealthWrite.enabled(context)
+            val workouts = CoreHealthWrite.WORKOUTS in kinds
+            val exercise = if (workouts) HealthConnectWriter.EXERCISE_PERMISSIONS else emptySet()
+            val route = if (workouts) HealthConnectWriter.EXERCISE_ROUTE_PERMISSIONS else emptySet()
+            val weight = if (CoreHealthWrite.WEIGHT in kinds) HealthConnectWriter.WEIGHT_PERMISSIONS else emptySet()
+            if (granted.containsAll(HealthConnectWriter.permissions(kinds) + exercise)) {
                 // #1525: this branch is where an existing install lands — it granted everything that
                 // existed at the time, so it never reaches the launcher below and would never be offered
                 // VO2 max. Ask exactly once, then write regardless of the answer.
-                if (!granted.containsAll(HealthConnectWriter.VO2MAX_PERMISSIONS) &&
-                    !NoopPrefs.hcVo2MaxAsked(context)
-                ) {
-                    hcVo2MaxPermissionLauncher.launch(HealthConnectWriter.VO2MAX_PERMISSIONS)
+                // VO2 max is no longer exported (phase 3, Q76), so it is never asked for on its own.
+                val askVo2 = false
+                val askRoute = !granted.containsAll(route) &&
+                    !NoopPrefs.hcRouteAsked(context)
+                // Weigh-ins typed into NOOP (2026-11-26), asked once like VO2 max: a decline costs only them.
+                val askWeight = !granted.containsAll(weight) &&
+                    !NoopPrefs.hcWeightAsked(context)
+                if (askVo2 || askRoute || askWeight) {
+                    hcVo2MaxPermissionLauncher.launch(
+                        (if (askVo2) HealthConnectWriter.VO2MAX_PERMISSIONS else emptySet()) +
+                            (if (askRoute) route else emptySet()) +
+                            (if (askWeight) weight else emptySet()),
+                    )
                 } else {
                     vm.writebackHealthConnectNow()
                 }
@@ -406,10 +494,142 @@ fun DataSourcesScreen(vm: AppViewModel) {
                 // back too (the launcher-result handler stays keyed on the vital PERMISSIONS, so
                 // exercise writeback is opt-in + non-fatal if the user declines it). v1.71 / #412.
                 hcWritePermissionLauncher.launch(
-                    HealthConnectWriter.PERMISSIONS + HealthConnectWriter.EXERCISE_PERMISSIONS +
-                        HealthConnectWriter.VO2MAX_PERMISSIONS,
+                    HealthConnectWriter.permissions(kinds) + exercise + HealthConnectWriter.VO2MAX_PERMISSIONS +
+                        route + weight,
                 )
             }
+        }
+    }
+
+    // The steps switch asks for its own permission and goes back off when it is declined, so it never claims
+    // what does not happen.
+    var hcKinds by remember { mutableStateOf(emptyList<CoreHealthWrite.Kind>()) }
+    var hcWriteKinds by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(Unit) {
+        hcKinds = withContext(Dispatchers.IO) { CoreHealthWrite.kinds() }
+        hcWriteKinds = CoreHealthWrite.enabled(context, hcKinds)
+    }
+    fun setWriteKind(kind: String, on: Boolean) {
+        NoopPrefs.setHcWriteKind(context, kind, on)
+        hcWriteKinds = CoreHealthWrite.enabled(context, hcKinds)
+    }
+    val hcStepsPermissionLauncher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { granted ->
+        if (granted.containsAll(HealthConnectWriter.STEPS_PERMISSIONS)) {
+            vm.writebackHealthConnectNow()
+        } else {
+            setWriteKind(CoreHealthWrite.STEPS, false)
+            Toast.makeText(context, context.getString(R.string.cx_hc_not_granted), Toast.LENGTH_LONG).show()
+        }
+    }
+    fun switchWriteKind(kind: String, on: Boolean) {
+        setWriteKind(kind, on)
+        when {
+            !on -> Unit
+            kind == CoreHealthWrite.STEPS -> scope.launch {
+                val granted = runCatching {
+                    HealthConnectImporter.client(context).permissionController.getGrantedPermissions()
+                }.getOrDefault(emptySet())
+                if (granted.containsAll(HealthConnectWriter.STEPS_PERMISSIONS)) vm.writebackHealthConnectNow()
+                else hcStepsPermissionLauncher.launch(HealthConnectWriter.STEPS_PERMISSIONS)
+            }
+            else -> startWriteback()
+        }
+    }
+
+    val forgeLook = LocalHostedChrome.current != null
+    val liveStrapItem: LazyListScope.() -> Unit = {
+        // --- Live WHOOP strap over BLE ---
+        item {
+        SourceCard(
+            title = uiString(R.string.l10n_data_sources_screen_whoop_strap_live_ble_217f7df6),
+            icon = Icons.Filled.Bluetooth,
+            subtitle = uiString(R.string.data_sources_whoop_live_subtitle),
+        ) {
+            val (label, tone) = when {
+                // encryptedBond, not bonded — see strapStatusTitle. A 5/MG streaming over the open
+                // profile has bonded == true with no pairing at all, and after #1635 hello suppression it
+                // stays there for good rather than passing through.
+                //
+                // "Live HR" reads a little wide here: bonded means REACHABLE, not currently streaming. It
+                // survives the stream stopping (take the strap off mid-link and it stays true), and the
+                // unbonded offload probe is a second way in — it sets bonded on a strap that answered a
+                // command without ever having sent an HR reading. Both are the same state: reachable over
+                // the open profile, never encrypted.
+                live.encryptedBond -> uiString(R.string.data_sources_status_bonded_streaming) to StrandTone.Positive
+                live.bonded -> uiString(R.string.data_sources_status_live_hr) to StrandTone.Warning
+                live.connected -> uiString(R.string.data_sources_status_connecting) to StrandTone.Warning
+                else -> uiString(R.string.data_sources_status_disconnected) to StrandTone.Critical
+            }
+            StatePill(title = label, tone = tone, showsDot = true, pulsing = live.connected && !live.bonded)
+            val strapBroadcastTitle = uiString(R.string.raw_diag_broadcast_hr)
+            val strapBroadcastDescription = uiString(R.string.data_sources_band_broadcast_description)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(strapBroadcastTitle, style = NoopType.subhead, color = Palette.textPrimary)
+                    Text(
+                        strapBroadcastDescription,
+                        style = NoopType.footnote,
+                        color = Palette.textTertiary,
+                    )
+                }
+                Switch(
+                    checked = strapHrBroadcast,
+                    onCheckedChange = { enabled ->
+                        strapHrBroadcast = enabled
+                        puffinExperiment.broadcastHr = enabled
+                        vm.ble.setBroadcastHr(enabled)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Palette.surfaceBase,
+                        checkedTrackColor = Palette.accent,
+                        uncheckedThumbColor = Palette.textSecondary,
+                        uncheckedTrackColor = Palette.surfaceInset,
+                        uncheckedBorderColor = Palette.hairline,
+                    ),
+                    modifier = Modifier.semantics {
+                        contentDescription = strapBroadcastTitle
+                    },
+                )
+            }
+            // What the STRAP says, never what the switch above says. The two are different facts and this
+            // is the one that matters: the flag lives on the strap and survives a reinstall, a new phone,
+            // or an off that never reached it, so a switch reading off is no evidence at all.
+            val strapSharing by vm.ble.strapSharingOn.collectAsStateWithLifecycle()
+            Text(
+                when (strapSharing) {
+                    true -> uiString(R.string.strap_sharing_status_on)
+                    false -> uiString(R.string.strap_sharing_status_off)
+                    null -> uiString(R.string.strap_sharing_status_unknown)
+                },
+                style = NoopType.footnote,
+                color = if (strapSharing == true) Palette.statusWarningForeground else Palette.textTertiary,
+            )
+            // Hidden only once the strap itself has said it is not sharing. While that is unknown the
+            // button stays, because "we have not asked" is the state a stranded strap sits in and the one
+            // where a wearer most needs something to press.
+            if (strapSharing != false) {
+                // Deliberately NOT followed by a read: the write runs its own 121 read-back and
+                // finishBroadcastHrWrite records the state from it. A second read here would put two
+                // requests for the same key on the wire at once, and each handler would take the first
+                // reply as the answer to its own.
+                NoopButton(
+                    uiString(R.string.strap_sharing_stop_button),
+                    kind = NoopButtonKind.Secondary,
+                    onClick = { vm.ble.stopStrapSharingOnStrap() },
+                )
+                Text(
+                    uiString(R.string.strap_sharing_stop_caption),
+                    style = NoopType.footnote,
+                    color = Palette.textTertiary,
+                )
+            }
+        }
         }
     }
 
@@ -420,25 +640,25 @@ fun DataSourcesScreen(vm: AppViewModel) {
     // confirm dialogs below the scaffold are untouched.
     LazyScreenScaffold(
         title = uiString(R.string.l10n_data_sources_screen_data_sources_5e43d6bb),
-        subtitle = "Everything stays on this phone. Bring your history in once, then it's yours.",
+        subtitle = uiString(R.string.data_sources_intro),
     ) {
+        if (forgeLook) liveStrapItem()
+
         // --- WHOOP data (cached history) ---
         item {
         SourceCard(
             title = uiString(R.string.l10n_data_sources_screen_whoop_history_db101974),
             icon = Icons.Filled.MonitorHeart,
-            subtitle = "Recovery, strain, sleep and workouts, stored locally. Import a full " +
-                "WHOOP data export (.zip) from app.whoop.com → Data Management and it " +
-                "backfills your whole history in about a minute. Working now on Android.",
+            subtitle = uiString(R.string.data_sources_whoop_subtitle),
         ) {
             StatePill(
-                title = if (whoopHasHr) "Streaming locally" else "No samples yet",
+                title = if (whoopHasHr) uiString(R.string.data_sources_streaming_locally) else uiString(R.string.data_sources_no_samples),
                 tone = if (whoopHasHr) StrandTone.Positive else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = whoopDays?.let { "$it days" } ?: "—",
-                secondary = whoopWorkouts?.let { "$it workouts stored" } ?: "Counting…",
+                primary = whoopDays?.let { uiPlural(R.plurals.data_sources_days_count, it, it) } ?: "—",
+                secondary = whoopWorkouts?.let { uiPlural(R.plurals.data_sources_workouts_stored, it, it) } ?: uiString(R.string.data_sources_counting),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_whoop_export_zip_16f4176b),
@@ -455,25 +675,22 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_apple_health_b19b87da),
             icon = Icons.Filled.FavoriteBorder,
             tint = Palette.metricCyan,
-            subtitle = "Import HR, HRV, sleep, SpO₂ and steps from an Apple Health export. On " +
-                "an iPhone: Health app → tap your photo → Export All Health Data, then " +
-                "import the .zip here. Working now on Android.",
+            subtitle = uiString(R.string.data_sources_apple_subtitle),
         ) {
             val hasApple = (appleDays ?: 0) > 0 || (appleWorkouts ?: 0) > 0
             StatePill(
-                title = if (hasApple) "Imported" else "Nothing imported",
+                title = if (hasApple) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasApple) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = appleDays?.let { "$it days" } ?: "—",
-                secondary = appleWorkouts?.let { "$it workouts" } ?: "Counting…",
+                primary = appleDays?.let { uiPlural(R.plurals.data_sources_days_count, it, it) } ?: "—",
+                secondary = appleWorkouts?.let { uiPlural(R.plurals.data_sources_workouts_count, it, it) } ?: uiString(R.string.data_sources_counting),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_apple_health_export_533fca27),
                 icon = Icons.Filled.FileUpload,
                 enabled = !busy,
-                tint = Palette.metricCyan,
                 modifier = Modifier.fillMaxWidth(),
             ) { appleImportLauncher.launch(arrayOf("*/*")) }
             // ah-delete (#616): a destructive "Remove imported data" action wired to
@@ -484,7 +701,7 @@ fun DataSourcesScreen(vm: AppViewModel) {
                     label = uiString(R.string.l10n_data_sources_screen_remove_imported_data_813e4695),
                     icon = Icons.Filled.DeleteOutline,
                     enabled = !busy,
-                    tint = Palette.statusCritical,
+                    destructive = true,
                     modifier = Modifier.fillMaxWidth(),
                 ) { confirmDeleteApple = true }
             }
@@ -496,32 +713,83 @@ fun DataSourcesScreen(vm: AppViewModel) {
         SourceCard(
             title = uiString(R.string.l10n_data_sources_screen_health_connect_be6bca3e),
             icon = Icons.Filled.MonitorHeart,
-            subtitle = "Pull steps, heart rate, HRV, sleep, SpO₂, weight and workouts straight from " +
-                "Android's Health Connect. No file needed. On-device; it never overwrites richer " +
-                "WHOOP data, and writes nothing unless you opt in to sharing back below.",
+            subtitle = uiString(R.string.data_sources_hc_subtitle),
         ) {
             val hasHc = (hcDays ?: 0) > 0 || (hcWorkouts ?: 0) > 0
             if (hasHc) {
                 StatePill(title = uiString(R.string.l10n_data_sources_screen_imported_434eb26f), tone = StrandTone.Accent, showsDot = true)
                 CountLine(
-                    primary = hcDays?.let { "$it days" } ?: "—",
-                    secondary = hcWorkouts?.let { "$it workouts" } ?: "Counting…",
+                    primary = hcDays?.let { uiPlural(R.plurals.data_sources_days_count, it, it) } ?: "—",
+                    secondary = hcWorkouts?.let { uiPlural(R.plurals.data_sources_workouts_count, it, it) } ?: uiString(R.string.data_sources_counting),
                 )
             }
             if (healthConnectAvailable) {
+                // Re-read when an import finishes (busy flips back), since the import is what counts them.
+                val routesAwaitingConsent = remember(busy) { HealthConnectImporter.routesAwaitingConsent(context) }
                 HealthConnectCategorySelector(
-                    selected = hcReadCategories,
-                    onSelectionChange = { categories ->
-                        hcReadCategories = categories
-                        HealthConnectImporter.setSelectedCategories(context, categories)
+                    selected = hcReadTypes,
+                    onSelectionChange = { types ->
+                        hcReadTypes = types
+                        HealthConnectImporter.setSelectedTypes(context, types)
                     },
+                    routesAwaitingConsent = routesAwaitingConsent,
+                    onOpenHealthConnect = { openHealthConnectSettings() },
                 )
+                // How far back the import reads, above the button that starts it. Remembered, because
+                // the periodic auto-sync has no screen to ask from and must use the same answer.
+                ImportDepthChooser(enabled = !busy)
                 BackupButton(
                     label = uiString(R.string.l10n_data_sources_screen_import_from_health_connect_35d55e21),
                     icon = Icons.Filled.FileUpload,
-                    enabled = !busy,
+                    enabled = !busy && hcReadTypes.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth(),
                 ) { startHealthConnect() }
+                hcNote?.let {
+                    Text(it, style = NoopType.footnote, color = Palette.statusWarningForeground,
+                         modifier = Modifier.fillMaxWidth())
+                }
+                if (hcDone && importProgress == null) {
+                    Text(hcDoneDays?.let { uiPlural(R.plurals.w2_hc_import_done_days, it, it) }
+                             ?: uiString(R.string.w2_hc_import_done),
+                         style = NoopType.footnote, color = Palette.textSecondary,
+                         modifier = Modifier.fillMaxWidth())
+                }
+                // Where the import has got to, on the page it was started from. The same sentence the
+                // notification carries, built by the same resolver, so the two cannot word it differently.
+                importProgress?.let { progress ->
+                    Text(
+                        com.noop.ingest.ImportProgress.stepLabel(context, progress),
+                        style = NoopType.footnote,
+                        color = Palette.textSecondary,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                // What the last import could not do. It stays until the next one starts, because a toast
+                // is gone before it has been read and this is the half of the outcome that asks for a
+                // decision: a type Health Connect refused is a switch to change or a grant to give.
+                if (importProblems.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(Metrics.space4)) {
+                        Text(
+                            uiString(R.string.forge_import_problems_title),
+                            style = NoopType.subhead,
+                            color = Palette.statusWarningForeground,
+                        )
+                        importProblems.forEach { problem ->
+                            val type = problem.kindKey?.let { key ->
+                                HealthConnectImporter.ImportType.entries.firstOrNull { it.storageKey == key }
+                            }
+                            // The reason is Health Connect's own sentence, kept as it came: it is the only
+                            // part a reader can act on or quote in a report, and it is not ours to reword.
+                            Text(
+                                type?.let {
+                                    uiString(R.string.forge_import_problem_line, uiString(it.titleRes()), problem.reason)
+                                } ?: problem.reason,
+                                style = NoopType.footnote,
+                                color = Palette.textSecondary,
+                            )
+                        }
+                    }
+                }
 
                 // Auto-sync: pull new Health Connect data when you open NOOP, if it's been longer than
                 // the chosen interval — no manual taps. On-open only (no background worker): it avoids a
@@ -568,14 +836,14 @@ fun DataSourcesScreen(vm: AppViewModel) {
                         SegmentedPillControl(
                             items = listOf(6, 12, 24),
                             selection = hcSyncHours,
-                            label = { "${it}h" },
+                            label = { uiString(R.string.data_sources_hours_short, it) },
                             onSelect = { vm.setHcSyncHours(it) },
                         )
                     }
                     Text(
                         uiString(
                             R.string.l10n_data_sources_screen_last_sync_b793ffab,
-                            if (hcLastSync == 0L) "not yet"
+                            if (hcLastSync == 0L) uiString(R.string.data_sources_not_yet)
                             else DateUtils.getRelativeTimeSpanString(hcLastSync).toString(),
                         ),
                         style = NoopType.footnote,
@@ -616,6 +884,7 @@ fun DataSourcesScreen(vm: AppViewModel) {
                         },
                     )
                 }
+                if (hcWriteback) HealthConnectWriteSwitches(hcKinds, hcWriteKinds, ::switchWriteKind)
                 // #660: surface the last writeback OUTCOME so a silently-failing share (revoked
                 // permission, provider error) is visible instead of a healthy-looking toggle. Only
                 // while enabled and after at least one attempt (empty status = never tried).
@@ -641,8 +910,17 @@ fun DataSourcesScreen(vm: AppViewModel) {
                         )
                     }
                 }
+                // Disconnecting on its own, as iOS's Apple Health page: reading and writing stop at once and the
+                // permissions go back; what is stored stays. A confirm dialog gates it.
+                BackupButton(
+                    label = stringResource(R.string.forge_hc_disconnect),
+                    icon = Icons.Filled.LinkOff,
+                    enabled = !busy,
+                    destructive = true,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { confirmDisconnectHc = true }
             } else {
-                RoadmapNote("Health Connect isn't set up on this device. Install it from Google Play, then return here to import.")
+                RoadmapNote(uiString(R.string.data_sources_hc_not_set_up))
             }
         }
         }
@@ -653,19 +931,17 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_nutrition_csv_1c1315d9),
             icon = Icons.Filled.Restaurant,
             tint = Palette.metricAmber,
-            subtitle = "Import daily calories, protein, carbs, fat and body weight from a " +
-                "nutrition CSV: a MyFitnessPal or Cronometer export, or any spreadsheet " +
-                "with a date column plus those values. Meal-level rows are summed per day.",
+            subtitle = uiString(R.string.data_sources_nutrition_subtitle),
         ) {
             val hasNutrition = (nutritionDays ?: 0) > 0 || (nutritionWeighIns ?: 0) > 0
             StatePill(
-                title = if (hasNutrition) "Imported" else "Nothing imported",
+                title = if (hasNutrition) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasNutrition) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = nutritionDays?.let { "$it days logged" } ?: "—",
-                secondary = nutritionWeighIns?.let { "$it weigh-ins" } ?: "Counting…",
+                primary = nutritionDays?.let { uiPlural(R.plurals.data_sources_days_logged, it, it) } ?: "—",
+                secondary = nutritionWeighIns?.let { uiPlural(R.plurals.data_sources_weigh_ins, it, it) } ?: uiString(R.string.data_sources_counting),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_nutrition_csv_2c748273),
@@ -682,20 +958,17 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_xiaomi_mi_band_edeab3bc),
             icon = Icons.Filled.Watch,
             tint = Palette.metricPurple,
-            subtitle = "Import a Mi Band / Smart Band 8, 9 or 10's full history (steps, heart rate, " +
-                "resting HR, sleep stages, SpO₂, stress and sleep score) straight from the Mi Fitness " +
-                "app's on-device database. Fully offline; no Xiaomi account or Bluetooth. Export the Mi " +
-                "Fitness folder (or its .db / a .zip of it) from your phone and choose it here.",
+            subtitle = uiString(R.string.data_sources_xiaomi_subtitle),
         ) {
             val hasXiaomi = (xiaomiDays ?: 0) > 0
             StatePill(
-                title = if (hasXiaomi) "Imported" else "Nothing imported",
+                title = if (hasXiaomi) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasXiaomi) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = xiaomiDays?.let { "$it days imported" } ?: "—",
-                secondary = if (xiaomiDays == null) "Counting…" else "Mi Band / Smart Band 8 · 9 · 10",
+                primary = xiaomiDays?.let { uiPlural(R.plurals.data_sources_days_imported, it, it) } ?: "—",
+                secondary = if (xiaomiDays == null) uiString(R.string.data_sources_counting) else "Mi Band / Smart Band 8 · 9 · 10",
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_mi_band_export_e587801c),
@@ -706,26 +979,57 @@ fun DataSourcesScreen(vm: AppViewModel) {
         }
         }
 
+        // --- intervals.icu (the wearer's own account; the page under Settings opens from here) ---
+        if (onOpenIntervalsICU != null) item {
+        SourceCard(
+            title = uiString(R.string.icu_title),
+            icon = Icons.Filled.Sync,
+            tint = Palette.accent,
+            subtitle = uiString(R.string.icu_ds_subtitle),
+        ) {
+            var icuConnected by remember { mutableStateOf(false) }
+            var icuName by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(Unit) {
+                withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    icuConnected = com.noop.core.CoreIntervalsICU.connected(context)
+                    icuName = com.noop.core.CoreIntervalsICU.athleteName(context)
+                }
+            }
+            StatePill(
+                title = when {
+                    !icuConnected -> uiString(R.string.icu_not_connected)
+                    icuName != null -> uiString(R.string.icu_connected_as, icuName ?: "")
+                    else -> uiString(R.string.icu_connected)
+                },
+                tone = if (icuConnected) StrandTone.Accent else StrandTone.Neutral,
+                showsDot = true,
+            )
+            BackupButton(
+                label = uiString(R.string.icu_open),
+                icon = Icons.Filled.Sync,
+                enabled = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) { onOpenIntervalsICU() }
+        }
+        }
+
         // --- Lifting log (Hevy CSV / Liftosaur JSON) ---
         item {
         SourceCard(
             title = uiString(R.string.l10n_data_sources_screen_lifting_log_hevy_liftosaur_11df48df),
             icon = Icons.Filled.FitnessCenter,
             tint = DomainTheme.Effort.color,
-            subtitle = "Import your strength-training history from a Hevy CSV export or a Liftosaur " +
-                "JSON export. Each workout becomes a Strength session with a training-volume " +
-                "estimate (weight × reps). It's a volume figure, not a measured strain, so it never " +
-                "changes your Effort.",
+            subtitle = uiString(R.string.data_sources_lifting_subtitle),
         ) {
             val hasLifting = (liftingWorkouts ?: 0) > 0
             StatePill(
-                title = if (hasLifting) "Imported" else "Nothing imported",
+                title = if (hasLifting) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasLifting) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = liftingWorkouts?.let { "$it workouts" } ?: "—",
-                secondary = "volume load shown per session",
+                primary = liftingWorkouts?.let { uiPlural(R.plurals.data_sources_workouts_count, it, it) } ?: "—",
+                secondary = uiString(R.string.data_sources_lifting_secondary),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_lifting_log_8fac7b68),
@@ -742,19 +1046,17 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_workout_file_gpx_tcx_fit_5469c068),
             icon = Icons.Filled.Map,
             tint = Palette.metricAmber,
-            subtitle = "Import a single exported workout file from any brand (Garmin, Coros, Suunto, " +
-                "Wahoo, Polar, Strava, Apple) straight off your phone. GPS route, distance, heart rate " +
-                "and calories come in where the file has them. Fully offline; nothing leaves your phone.",
+            subtitle = uiString(R.string.data_sources_activity_subtitle),
         ) {
             val hasFiles = (activityFiles ?: 0) > 0
             StatePill(
-                title = if (hasFiles) "Imported" else "Nothing imported",
+                title = if (hasFiles) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasFiles) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = activityFiles?.let { "$it workouts" } ?: "—",
-                secondary = "GPX · TCX · FIT (one workout per file)",
+                primary = activityFiles?.let { uiPlural(R.plurals.data_sources_workouts_count, it, it) } ?: "—",
+                secondary = uiString(R.string.data_sources_activity_secondary),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_workout_file_a3a28e06),
@@ -771,21 +1073,17 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_oura_fitbit_garmin_export_7b21682f),
             icon = Icons.Filled.Watch,
             tint = Palette.metricPurple,
-            subtitle = "Import your own data export from Oura, Fitbit or Garmin: sleep, resting heart " +
-                "rate, HRV, steps and more, where the export has them. Download it from the brand's app " +
-                "(Oura: Account → Export Data; Fitbit: Google Takeout; Garmin: Export Your Data), then " +
-                "choose the file here. Fully offline; nothing leaves your phone. Each brand's own " +
-                "readiness or sleep score is kept for reference only. Your scores stay yours.",
+            subtitle = uiString(R.string.data_sources_wearable_subtitle),
         ) {
             val hasDays = (wearableDays ?: 0) > 0
             StatePill(
-                title = if (hasDays) "Imported" else "Nothing imported",
+                title = if (hasDays) uiString(R.string.cx_imported) else uiString(R.string.cx_nothing_imported),
                 tone = if (hasDays) StrandTone.Accent else StrandTone.Neutral,
                 showsDot = true,
             )
             CountLine(
-                primary = wearableDays?.let { "$it day metrics" } ?: "—",
-                secondary = "Oura JSON · Fitbit Takeout · Garmin GDPR (daily metrics + sleep)",
+                primary = wearableDays?.let { uiPlural(R.plurals.data_sources_day_metrics, it, it) } ?: "—",
+                secondary = uiString(R.string.data_sources_wearable_secondary),
             )
             BackupButton(
                 label = uiString(R.string.l10n_data_sources_screen_import_wearable_export_0545c430),
@@ -802,24 +1100,20 @@ fun DataSourcesScreen(vm: AppViewModel) {
             title = uiString(R.string.l10n_data_sources_screen_broadcast_hr_from_this_phone_10e5605c),
             icon = Icons.Filled.MonitorHeart,
             tint = DomainTheme.Effort.color,
-            subtitle = "Re-share your live strap heart rate over Bluetooth as a standard heart-rate " +
-                "sensor, so a gym treadmill, bike, Zwift, Peloton or any fitness app nearby can read " +
-                "it. Works on any WHOOP (4.0 or 5.0/MG) because your phone does the broadcasting. " +
-                "If your strap or watch already broadcasts heart rate directly to another device, " +
-                "you can leave this off. Local Bluetooth only. Nothing leaves your phone. Off by default.",
+            subtitle = uiString(R.string.data_sources_broadcast_subtitle),
         ) {
             if (hrBroadcast) {
                 val (label, tone) =
-                    if (hrBroadcastAdvertising) "Broadcasting" to StrandTone.Positive
-                    else "Starting…" to StrandTone.Warning
+                    if (hrBroadcastAdvertising) uiString(R.string.data_sources_broadcasting) to StrandTone.Positive
+                    else uiString(R.string.data_sources_starting) to StrandTone.Warning
                 StatePill(title = label, tone = tone, showsDot = true, pulsing = !hrBroadcastAdvertising)
                 CountLine(
-                    primary = if (hrBroadcastAdvertising) "Standard HR sensor (0x180D)" else "—",
+                    primary = if (hrBroadcastAdvertising) uiString(R.string.data_sources_standard_hr_sensor) else "—",
                     secondary = when {
                         hrBroadcastSubscribers > 0 ->
-                            "$hrBroadcastSubscribers ${if (hrBroadcastSubscribers == 1) "device" else "devices"} reading"
-                        live.heartRate != null -> "Sharing ${live.heartRate} bpm · waiting for a device"
-                        else -> "No live heart rate yet · open Live to pair your strap"
+                            uiPlural(R.plurals.data_sources_devices_reading, hrBroadcastSubscribers, hrBroadcastSubscribers)
+                        live.heartRate != null -> uiString(R.string.data_sources_sharing_bpm, live.heartRate.toString())
+                        else -> uiString(R.string.data_sources_no_live_hr)
                     },
                 )
             } else {
@@ -828,7 +1122,7 @@ fun DataSourcesScreen(vm: AppViewModel) {
                 StatePill(title = uiString(R.string.l10n_data_sources_screen_off_e3de5ab0), tone = StrandTone.Neutral, showsDot = false)
             }
             hrBroadcastStatus?.let { note ->
-                Text(note, style = NoopType.footnote, color = Palette.statusWarning)
+                Text(note, style = NoopType.footnote, color = Palette.statusWarningForeground)
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -882,72 +1176,15 @@ fun DataSourcesScreen(vm: AppViewModel) {
                     Text(
                         uiString(R.string.l10n_data_sources_screen_broadcast_hr_is_on_your_strap_0ad5368a),
                         style = NoopType.caption,
-                        color = Palette.statusWarning,
+                        color = Palette.statusWarningForeground,
                     )
                 }
             }
         }
         }
 
-        // --- Live WHOOP strap over BLE ---
-        item {
-        SourceCard(
-            title = uiString(R.string.l10n_data_sources_screen_whoop_strap_live_ble_217f7df6),
-            icon = Icons.Filled.Bluetooth,
-            subtitle = uiString(R.string.data_sources_whoop_live_subtitle),
-        ) {
-            val (label, tone) = when {
-                // encryptedBond, not bonded — see strapStatusTitle. A 5/MG streaming over the open
-                // profile has bonded == true with no pairing at all, and after #1635 hello suppression it
-                // stays there for good rather than passing through.
-                //
-                // "Live HR" reads a little wide here: bonded means REACHABLE, not currently streaming. It
-                // survives the stream stopping (take the strap off mid-link and it stays true), and the
-                // unbonded offload probe is a second way in — it sets bonded on a strap that answered a
-                // command without ever having sent an HR reading. Both are the same state: reachable over
-                // the open profile, never encrypted.
-                live.encryptedBond -> "Bonded, streaming." to StrandTone.Positive
-                live.bonded -> "Live HR (not fully paired)" to StrandTone.Warning
-                live.connected -> "Connected, pairing…" to StrandTone.Warning
-                else -> "Not connected. Open Live to pair." to StrandTone.Critical
-            }
-            StatePill(title = label, tone = tone, showsDot = true, pulsing = live.connected && !live.bonded)
-            val strapBroadcastTitle = uiString(R.string.raw_diag_broadcast_hr)
-            val strapBroadcastDescription = uiString(R.string.data_sources_band_broadcast_description)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(strapBroadcastTitle, style = NoopType.subhead, color = Palette.textPrimary)
-                    Text(
-                        strapBroadcastDescription,
-                        style = NoopType.footnote,
-                        color = Palette.textTertiary,
-                    )
-                }
-                Switch(
-                    checked = strapHrBroadcast,
-                    onCheckedChange = { enabled ->
-                        strapHrBroadcast = enabled
-                        puffinExperiment.broadcastHr = enabled
-                        vm.ble.setBroadcastHr(enabled)
-                    },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Palette.surfaceBase,
-                        checkedTrackColor = Palette.accent,
-                        uncheckedThumbColor = Palette.textSecondary,
-                        uncheckedTrackColor = Palette.surfaceInset,
-                        uncheckedBorderColor = Palette.hairline,
-                    ),
-                    modifier = Modifier.semantics {
-                        contentDescription = strapBroadcastTitle
-                    },
-                )
-            }
-        }
-        }
+        // The live strap card sits last in the classic look and first under the Forge Settings (iOS draws it first there).
+        if (!forgeLook) liveStrapItem()
 
         // Keep the final control clear of the app and system navigation bars on shorter phones.
         item { Spacer(Modifier.height(96.dp)) }
@@ -957,6 +1194,31 @@ fun DataSourcesScreen(vm: AppViewModel) {
     // ah-delete (#616): strongly-worded confirm before purging the "apple-health" source. On confirm,
     // deletes every Apple-Health-sourced row (deviceId-keyed tables) in one transaction via the registry,
     // re-counts so the card flips back to "Nothing imported", and toasts the result.
+    if (confirmDisconnectHc) {
+        AlertDialog(
+            onDismissRequest = { confirmDisconnectHc = false },
+            containerColor = Palette.surfaceOverlay,
+            title = { Text(stringResource(R.string.forge_hc_disconnect_title), style = NoopType.title2, color = Palette.textPrimary) },
+            text = { Text(stringResource(R.string.forge_hc_disconnect_body), style = NoopType.subhead, color = Palette.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDisconnectHc = false
+                    scope.launch {
+                        val revoked = vm.disconnectHealthConnect()
+                        Toast.makeText(context, context.getString(
+                            if (revoked) R.string.forge_hc_disconnected else R.string.forge_hc_disconnect_partial),
+                            Toast.LENGTH_LONG).show()
+                    }
+                }) { Text(uiString(R.string.l10n_coach_screen_disconnect_ed28e068), color = Palette.statusCritical) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisconnectHc = false }) {
+                    Text(uiString(R.string.l10n_data_sources_screen_cancel_77dfd213), color = Palette.textSecondary)
+                }
+            },
+        )
+    }
+
     if (confirmDeleteApple) {
         AlertDialog(
             onDismissRequest = { confirmDeleteApple = false },
@@ -974,7 +1236,7 @@ fun DataSourcesScreen(vm: AppViewModel) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmDeleteApple = false
-                    busy = true
+                    startedHere = true
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) { vm.deletePairedDeviceData("apple-health") }
@@ -982,8 +1244,8 @@ fun DataSourcesScreen(vm: AppViewModel) {
                         vm.ble.externalLog("Import apple-health: imported data removed")
                         refreshCounts()
                         vm.loadWorkouts()
-                        busy = false
-                        Toast.makeText(context, "Removed Apple Health imported data.", Toast.LENGTH_LONG).show()
+                        startedHere = false
+                        Toast.makeText(context, uiString(R.string.data_sources_apple_removed), Toast.LENGTH_LONG).show()
                     }
                 }) {
                     Text(uiString(R.string.l10n_data_sources_screen_remove_e963907d), style = NoopType.body, color = Palette.statusCritical)
@@ -1010,7 +1272,10 @@ private fun SourceCard(
 ) {
     // A frosted, domain-tinted card: a tinted source glyph chip + title, the explainer line, then
     // the source's status pill + connect/import action(s). Replaces the old flat surface.
-    NoopCard(padding = 18.dp, tint = tint) {
+    // Under the Forge Settings (iOS `card(...)` in the Forge skin): no tint on the card, a solid 40 dp tile in the source's
+    // colour with the glyph on it, and the title in the semibold subhead. The classic look keeps its frosted tint.
+    val forge = LocalHostedChrome.current != null
+    NoopCard(padding = 18.dp, tint = if (forge) null else tint) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1018,19 +1283,23 @@ private fun SourceCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(tint.copy(alpha = 0.14f)),
+                        .size(if (forge) 40.dp else 30.dp)
+                        .clip(RoundedCornerShape(if (forge) 11.dp else 9.dp))
+                        .background(if (forge) tint else tint.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         icon,
                         contentDescription = null,
-                        tint = tint,
+                        tint = if (forge) Color.White else tint,
                         modifier = Modifier.size(16.dp),
                     )
                 }
-                Text(title, style = NoopType.headline, color = Palette.textPrimary)
+                Text(
+                    title,
+                    style = if (forge) NoopType.subhead.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold) else NoopType.headline,
+                    color = Palette.textPrimary,
+                )
             }
             Text(subtitle, style = NoopType.subhead, color = Palette.textSecondary)
             content()
@@ -1062,27 +1331,16 @@ private fun BackupButton(
     icon: ImageVector,
     enabled: Boolean,
     modifier: Modifier = Modifier,
-    tint: Color = Palette.accent,
+    destructive: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
-    val ink = if (enabled) tint else tint.copy(alpha = Palette.disabledOpacity)
-    Row(
-        modifier = modifier
-            .height(48.dp)
-            .clip(shape)
-            .background(tint.copy(alpha = 0.14f))
-            .border(1.dp, ink.copy(alpha = 0.4f), shape)
-            .let { if (enabled) it.clickable(onClick = onClick) else it }
-            .padding(horizontal = 14.dp)
-            .semantics { contentDescription = label },
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, contentDescription = null, tint = ink, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = NoopType.headline, color = ink)
-    }
+    // The iOS card buttons (`NoopButtonStyle(.primary)` / `.destructive`): a filled button, no rim.
+    NoopButton(
+        text = label, leadingIcon = icon,
+        // iOS draws the import buttons as secondary buttons in the Forge skin (`importButtonKind`).
+        kind = if (destructive) NoopButtonKind.Destructive else if (LocalHostedChrome.current != null) NoopButtonKind.Secondary else NoopButtonKind.Primary,
+        fullWidth = true, enabled = enabled, modifier = modifier, onClick = onClick,
+    )
 }
 
 /**

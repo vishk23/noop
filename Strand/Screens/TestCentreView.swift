@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import StrandDesign
 import StrandAnalytics
 import StrandImport
@@ -6,6 +7,7 @@ import OuraProtocol
 import PolarProtocol
 import WhoopStore
 import WhoopProtocol
+import StrandCore
 
 /// Settings -> Test Centre. The single home for every diagnostic, log and test control (spec section 7).
 ///
@@ -17,13 +19,23 @@ import WhoopProtocol
 /// link in. No em-dash in any string here.
 struct TestCentreView: View {
     @EnvironmentObject var model: AppModel
-    @EnvironmentObject var live: LiveState
+    /// The nights behind the HRV readiness line and the active device: watched here, so the page does not depend on the
+    /// model publishing for some other reason after a refresh.
+    @EnvironmentObject var repo: Repository
+    /// Read, not watched. `LiveState` publishes with every heart rate and R-R value, and watching it ran this
+    /// whole page again several times a second while it was open. `liveFacts` runs it again only when one of
+    /// the strap facts this page prints moves (connection, bond, worn, the 5/MG probe results).
+    private var live: LiveState { model.live }
+    @StateObject private var liveFacts = SettingsLiveGate()
 
     /// The Report orchestrator: assembles the redacted bundle, runs the mandatory review gate, shares.
     @StateObject private var report = TestCentreReport()
 
-    /// Re-read activation on appear so a toggle flip elsewhere reflects here.
+    /// Re-read activation on appear so a toggle flip elsewhere reflects here. Rebuilds the test-mode rows
+    /// only: it used to rebuild the whole page on every appear, also on coming back from one of its own pages.
     @State private var refreshToken = 0
+    /// Puts the strap log together for "Save…" and shows how far it is.
+    @StateObject private var logBuilder = LogBuilder()
 
     // Section 2: recalibrate confirm.
     @State private var showRecalibrateConfirm = false
@@ -49,6 +61,7 @@ struct TestCentreView: View {
     @AppStorage(PuffinFrameRecorder.enabledKey) private var puffinCapture = false
     @AppStorage(PuffinExperiment.deepDataKey) private var deepDataEnabled = false
     @AppStorage(PuffinExperiment.broadcastHrKey) private var broadcastHrEnabled = false
+    @AppStorage(PuffinExperiment.standardHrServiceKey) private var standardHrServiceEnabled = false
     @AppStorage(PuffinExperiment.ecgRawDataKey) private var ecgRawDataEnabled = false
 
     /// The strap model the user last picked, the same key SettingsView's showFiveMGControls gate reads.
@@ -160,6 +173,10 @@ struct TestCentreView: View {
     /// SettingsView gate (#22): a confident 4.0 owner never sees controls that cannot touch their strap.
     private var is5MG: Bool { selectedWhoopModelRaw == WhoopModel.whoop5mg.rawValue }
 
+    /// True while the Apple Watch is the active device: the strap probes (connection, battery, raw data,
+    /// 5/MG diagnostics) have nothing to talk to, so they stay out of the page.
+    private var watchActive: Bool { repo.activeDeviceIsAppleWatch }
+
     /// The "whole app" report profile for the section-3 manual Report button. master is not a registry
     /// mode (it has no wear-and-capture flow), so the deep-link self-applies the test:all label via this.
     static let masterReportMode = TestMode(
@@ -169,12 +186,24 @@ struct TestCentreView: View {
 
     var body: some View {
         ScreenScaffold(title: "Test Centre",
-                       subtitle: "Turn on a test for the thing that's wrong, wear the strap, then tap Report. All on \(Platform.deviceNounPhrase).") {
+                       subtitle: classicOnlySubtitle("Turn on a test for the thing that's wrong, wear the strap, then tap Report. All on \(Platform.deviceNounPhrase).")) {
+            if NoopVisualStyle.skin == .forge {
+                VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+                    SettingsSymbolBanner(
+                        symbol: "stethoscope", tint: .indigo,
+                        text: Text("Turn on a test for the thing that's wrong, wear the strap, then tap “Report a bug with my log”. Everything stays on \(Platform.deviceNounPhrase)."))
+                    forgeBody
+                }
+            } else {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
                 domainModesCard.staggeredAppear(index: 0)
                 diagnosticToolsCard.staggeredAppear(index: 1)
-                if is5MG { rawDataCollectorCard.staggeredAppear(index: 2) }
-                if is5MG { fiveMGProtocolDiagnosticsCard.staggeredAppear(index: 3) }
+                // Shown for every family since 2026-11-15: the 4.0's raw-data variant is decoded
+                // (`Whoop5RawImu`, the 1917-byte REALTIME_RAW_DATA shape) but has never been seen on
+                // real 4.0 hardware, and a card nobody can reach is a decoder nobody can confirm.
+                // The card says so rather than implying it works.
+                if !watchActive { rawDataCollectorCard.staggeredAppear(index: 2) }
+                if is5MG, !watchActive { fiveMGProtocolDiagnosticsCard.staggeredAppear(index: 3) }
                 if ouraPaired { ouraCard.staggeredAppear(index: 2) }
                 exportCard.staggeredAppear(index: 2)
                 experimentalAlgorithmsCard.staggeredAppear(index: 3)
@@ -182,10 +211,16 @@ struct TestCentreView: View {
                 replicationTrialCard.staggeredAppear(index: 4)
                 #endif
             }
+            }
         }
-        .id(refreshToken)
+        .pagePicture("stethoscope", accent: "wrench.and.screwdriver.fill", tint: .indigo, forgeUsesBanner: true)
         .onAppear {
+            liveFacts.attach(model.live)
             refreshToken &+= 1
+            // What the page-wide rebuild used to re-read: the scheduled export may have been changed in Settings.
+            debugExportOn = ScheduledDebugExport.isEnabled
+            debugExportMinutes = ScheduledDebugExport.timeMinutes
+            debugExportKeep = ScheduledDebugExport.keepCount
             ScheduledDebugExport.activateIfEnabled()
         }
         .sheet(item: $report.pending) { _ in
@@ -217,17 +252,24 @@ struct TestCentreView: View {
     @ViewBuilder private var domainModesCard: some View {
         NoopCard {
             VStack(alignment: .leading, spacing: NoopMetrics.space3) {
-                Text("TEST MODES")
-                    .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textSecondary)
-                Text("Each test logs extra detail for one part of the app while you wear the strap, then bundles it for a bug report.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                let modes = TestCentreLayout.visibleModes(is5MG: is5MG)
-                ForEach(Array(modes.enumerated()), id: \.element.id) { idx, mode in
-                    if idx > 0 { Divider().overlay(StrandPalette.hairline) }
-                    TestModeRow(mode: mode, report: report)
+                if NoopVisualStyle.skin != .forge {
+                    Text("TEST MODES")
+                        .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textSecondary)
                 }
+                Text("Each test logs extra detail for one part of the app while you wear the strap, then bundles it for a bug report.")
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                let modes = TestCentreLayout.visibleModes(is5MG: is5MG && !watchActive)
+                    .filter { !watchActive || ($0.domain != .connection && $0.domain != .battery) }
+                VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                    ForEach(Array(modes.enumerated()), id: \.element.id) { idx, mode in
+                        if idx > 0 { Divider().overlay(StrandPalette.hairline) }
+                        TestModeRow(mode: mode, report: report, live: live, model: model)
+                    }
+                }
+                .id(refreshToken)
+                LogBuildStatus(builder: report.builder)
             }
         }
     }
@@ -237,12 +279,21 @@ struct TestCentreView: View {
     @ViewBuilder private var rawDataCollectorCard: some View {
         NoopCard {
             VStack(alignment: .leading, spacing: NoopMetrics.space3) {
-                Text("5/MG RAW DATA COLLECTOR")
-                    .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                if NoopVisualStyle.skin != .forge {
+                    Text("RAW DATA COLLECTOR")
+                        .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
                 Text("Record, review, export, and delete bounded 100 Hz motion sessions. Normal sync is unchanged.")
                     .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
+                if !is5MG {
+                    // Attribute what we know and no more: the command sequence for a 4.0 is in the
+                    // code, the decoder knows its frame shape, and nobody here owns one to try it on.
+                    Text("On a WHOOP 4.0 this has never been confirmed on real hardware. If nothing records, that result is worth a bug report with your strap log. That is how the 4.0 side gets fixed.")
+                        .font(StrandFont.caption).foregroundStyle(StrandPalette.statusWarningForeground)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 NavigationLink {
                     RawDataCollectorView()
                 } label: {
@@ -251,7 +302,7 @@ struct TestCentreView: View {
                 .buttonStyle(NoopButtonStyle(.primary, fullWidth: true))
                 Text(live.connected ? "WHOOP 5/MG connected." : "Connect your WHOOP 5/MG to start a raw-data session.")
                     .font(StrandFont.caption)
-                    .foregroundStyle(live.connected ? StrandPalette.textSecondary : StrandPalette.statusWarning)
+                    .foregroundStyle(live.connected ? StrandPalette.textSecondary : StrandPalette.statusWarningForeground)
             }
         }
     }
@@ -259,9 +310,11 @@ struct TestCentreView: View {
     @ViewBuilder private var fiveMGProtocolDiagnosticsCard: some View {
         NoopCard {
             VStack(alignment: .leading, spacing: NoopMetrics.space3) {
-                Text("5/MG PROTOCOL DIAGNOSTICS")
-                    .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                if NoopVisualStyle.skin != .forge {
+                    Text("5/MG PROTOCOL DIAGNOSTICS")
+                        .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
                 Text("Developer tools for unmapped protocol features. None of these are required for normal WHOOP 5/MG recording, history sync, or the bounded Raw Data Collector.")
                     .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -276,6 +329,13 @@ struct TestCentreView: View {
                     .toggleStyle(.switch).tint(StrandPalette.accent)
                     .onChangeCompat(of: broadcastHrEnabled) { model.ble.setBroadcastHr($0) }
                 Text("Writes the reversible 5/MG advertising flag for Garmin, Zwift, and compatible gym equipment.")
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+
+                Divider().overlay(StrandPalette.hairline)
+                Toggle("Standard heart-rate service on the strap", isOn: $standardHrServiceEnabled)
+                    .toggleStyle(.switch).tint(StrandPalette.accent)
+                    .onChangeCompat(of: standardHrServiceEnabled) { model.ble.setStandardHrService($0) }
+                Text("The strap's own switch for the channel a connected device reads (0x180D). NOOP's live heart rate, its R-R intervals and its link watchdog all ride it, so switching it off takes those away. It is here because the sharing switch above no longer turns it off for you, and what this app can switch on it must be able to switch back.")
                     .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
 
                 Divider().overlay(StrandPalette.hairline)
@@ -342,18 +402,13 @@ struct TestCentreView: View {
                     Spacer()
                     Button("Copy") { PlatformPasteboard.copy(live.exportableLogText()) }
                         .buttonStyle(.plain).font(StrandFont.mono).foregroundStyle(StrandPalette.accent)
-                    Button("Save…") {
-                        Task {
-                            let extra = await DebugDataDiagnostics.dynamicLines(repo: model.repo)
-                            FileExport.exportText(live.exportableLogText(extraHeaderLines: extra),
-                                                  suggestedName: FileExport.timestampedName("noop-strap-log", ext: "txt"))
-                        }
-                    }
+                    Button("Save…") { saveStrapLog() }
                     .buttonStyle(.plain).font(StrandFont.mono).foregroundStyle(StrandPalette.accent)
                 }
                 Text("Grab this when you report a bug. It tells me what the app saw.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                LogBuildStatus(builder: logBuilder)
 
                 Divider().overlay(StrandPalette.hairline)
 
@@ -363,7 +418,7 @@ struct TestCentreView: View {
                     showRecalibrateConfirm = true
                 }
                 Text("Re-anchors every baseline that feeds Charge to your recent nights. No stored day is deleted.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Divider().overlay(StrandPalette.hairline)
@@ -622,6 +677,10 @@ struct TestCentreView: View {
         model.ouraFeatureStatuses[Int(feature)]?.mode == 1
     }
 
+    /// The strap log with its diagnostic header, offered through the share sheet. Says so while it is being put
+    /// together and ignores a second tap meanwhile.
+    private func saveStrapLog() { logBuilder.shareLog(live: live, repo: repo) }
+
     // MARK: - Section 3: Export and auto-export (manual Report + scheduled export)
 
     @ViewBuilder private var exportCard: some View {
@@ -635,12 +694,13 @@ struct TestCentreView: View {
                     // A generic "whole app" report: the master profile so the deep-link self-applies the
                     // test:all label. master is not in the registry (it is not a wear-and-capture mode), so
                     // build the lightweight mode inline.
-                    report.start(mode: TestCentreView.masterReportMode, live: live, repo: model.repo)
+                    report.start(mode: TestCentreView.masterReportMode, live: live, repo: repo)
                 }
                 Text("Builds a redacted .zip, shows you exactly what it contains, then opens a prefilled GitHub issue. You attach the file on the next screen.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                LogBuildStatus(builder: report.builder)
                 if let status = report.lastStatus {
                     Text(status)
                         .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
@@ -663,48 +723,135 @@ struct TestCentreView: View {
 
                 Divider().overlay(StrandPalette.hairline)
 
-                // Scheduled daily auto-export, the same ScheduledDebugExport reads/writes as the Settings
-                // Diagnostics card. iOS BGAppRefresh is best-effort, the honest caption is kept.
-                Toggle(isOn: $debugExportOn) {
-                    Text("Daily auto-export of the strap log")
-                        .font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
-                }
-                .toggleStyle(.switch).tint(StrandPalette.accent)
-                .onChangeCompat(of: debugExportOn) { on in ScheduledDebugExport.setEnabled(on) }
-
-                if debugExportOn {
-                    HStack {
-                        Text("Time of day").font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
-                        Spacer()
-                        DatePicker("", selection: debugExportTimeBinding, displayedComponents: .hourAndMinute)
-                            .labelsHidden()
-                            .accessibilityLabel("Daily auto-export time")
-                    }
-                    // Retention (#650): how many scheduled-export generations to keep. Wired to
-                    // ScheduledDebugExport.keepCount; the next write prunes the oldest beyond this count.
-                    HStack {
-                        Text("Keep last exports").font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
-                        Spacer()
-                        Picker("Keep last exports", selection: $debugExportKeep) {
-                            ForEach(ScheduledDebugExport.keepOptions, id: \.self) { n in Text("\(n)").tag(n) }
-                        }
-                        .labelsHidden().pickerStyle(.menu).tint(StrandPalette.accent)
-                        .onChangeCompat(of: debugExportKeep) { n in ScheduledDebugExport.keepCount = n }
-                    }
-                    Text("Older scheduled exports beyond this many are pruned automatically, oldest first.")
-                        .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    NoopButton("Run now", systemImage: "square.and.arrow.down.on.square", kind: .secondary) {
-                        runScheduledExportNow()
-                    }
-                    Text("On iPhone this is best-effort (iOS decides when background tasks run). Everything stays on \(Platform.deviceNounPhrase).")
-                        .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                autoExportControls
                 // Manual clear (#650): always available, even with the toggle off, since files written
                 // while it was on can outlive that toggle flip.
                 NoopButton("Clear scheduled exports", systemImage: "trash", kind: .destructive) {
                     showClearExportsConfirm = true
+                }
+            }
+        }
+    }
+
+    /// The scheduled export's switch and, while it is on, its time and how many files it keeps.
+    @ViewBuilder private var autoExportControls: some View {
+        // Scheduled daily auto-export, the same ScheduledDebugExport reads/writes as the Settings
+        // Diagnostics card. iOS BGAppRefresh is best-effort, the honest caption is kept.
+        Toggle(isOn: $debugExportOn) {
+            Text("Daily auto-export of the strap log")
+                .font(SettingsRowFont.value).foregroundStyle(StrandPalette.textPrimary)
+        }
+        .toggleStyle(.switch).appleInspiredTint("testCentre")
+        .onChangeCompat(of: debugExportOn) { on in ScheduledDebugExport.setEnabled(on) }
+
+        if debugExportOn {
+            HStack {
+                Text("Time of day").font(SettingsRowFont.value).foregroundStyle(StrandPalette.textPrimary)
+                Spacer()
+                DatePicker("", selection: debugExportTimeBinding, displayedComponents: .hourAndMinute)
+                    .labelsHidden()
+                    .accessibilityLabel("Daily auto-export time")
+            }
+            // Retention (#650): how many scheduled-export generations to keep. Wired to
+            // ScheduledDebugExport.keepCount; the next write prunes the oldest beyond this count.
+            HStack {
+                Text("Keep last exports").font(SettingsRowFont.value).foregroundStyle(StrandPalette.textPrimary)
+                Spacer()
+                Picker("Keep last exports", selection: $debugExportKeep) {
+                    ForEach(ScheduledDebugExport.keepOptions, id: \.self) { n in Text("\(n)").tag(n) }
+                }
+                .labelsHidden().pickerStyle(.menu).appleInspiredTint("testCentre")
+                .onChangeCompat(of: debugExportKeep) { n in ScheduledDebugExport.keepCount = n }
+            }
+            Text("Older scheduled exports beyond this many are pruned automatically, oldest first.")
+                .settingsCaption()
+            NoopButton("Run now", systemImage: "square.and.arrow.down.on.square", kind: .secondary) {
+                runScheduledExportNow()
+            }
+            Text("On iPhone this is best-effort (iOS decides when background tasks run). Everything stays on \(Platform.deviceNounPhrase).")
+                .settingsCaption()
+        }
+    }
+
+    // MARK: - New design
+
+    /// The same tools by what the reader came to do: report something, run a test, repair, try something new.
+    /// The long explanations stay on the pages the rows open.
+    @ViewBuilder private var forgeBody: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+            SettingsSubGroup(title: "Report a problem") {
+                // Each status sits in its action's row: on its own, an idle status (it draws nothing) still became an
+                // empty row of the card, with a hairline under it.
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    Menu {
+                        Button("Copy") { PlatformPasteboard.copy(live.exportableLogText()) }
+                        Button("Save…") { saveStrapLog() }
+                    } label: {
+                        SettingsSubRowLabel(title: "Strap log", hint: Text("Grab this when you report a bug. It tells me what the app saw."))
+                    }
+                    .buttonStyle(.plain)
+                    LogBuildStatus(builder: logBuilder)
+                }
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    SettingsSubAction(title: "Report a bug with my log",
+                                      hint: Text("Builds a redacted .zip and shows you what it contains.")) {
+                        report.start(mode: TestCentreView.masterReportMode, live: live, repo: repo)
+                    }
+                    LogBuildStatus(builder: report.builder)
+                }
+                if let status = report.lastStatus {
+                    Text(status).settingsCaption()
+                }
+                if let reportText = report.copyableReport {
+                    SettingsSubAction(title: "Copy report.txt") { PlatformPasteboard.copy(reportText) }
+                }
+                autoExportControls
+                SettingsSubAction(title: "Clear scheduled exports", role: .destructive) { showClearExportsConfirm = true }
+            }
+            SettingsSubGroup(title: "Testing") {
+                SettingsSubLink(title: "Test modes", hint: Text("Per area: strap, sleep, workouts and more")) {
+                    ScreenScaffold(title: "Test modes") { domainModesCard }
+                }
+                SettingsSubLink(title: "Training sensors", hint: Text("New, please test")) { SensorTestView() }
+                if !watchActive {
+                    SettingsSubLink(title: "Raw-data collector",
+                                    hint: Text(is5MG ? "5.0 and MG" : "4.0, unconfirmed on real hardware")) {
+                        RawDataCollectorView()
+                    }
+                }
+                if is5MG, !watchActive {
+                    SettingsSubLink(title: "Protocol diagnostics", hint: Text("5.0 and MG")) {
+                        ScreenScaffold(title: "Protocol diagnostics") { fiveMGProtocolDiagnosticsCard }
+                    }
+                }
+            }
+            SettingsSubGroup(title: "Maintenance") {
+                SettingsSubAction(title: "Recalibrate Charge baseline",
+                                  hint: Text("Asks first. No stored day is deleted.")) {
+                    showRecalibrateConfirm = true
+                }
+                SettingsSubAction(title: "Backfill skin-temp absolutes",
+                                  hint: Text("Fills gaps only, never overwrites a reading.")) {
+                    runSkinTempBackfill()
+                }
+                .disabled(skinTempBackfillRunning)
+                if let status = skinTempBackfillStatus {
+                    Text(status).settingsCaption()
+                }
+                SettingsSubAction(title: "Copy environment dump") { PlatformPasteboard.copy(live.exportableLogText()) }
+                if let identity = polarIdentity {
+                    SettingsSubToggle(title: "Polar debug logging", hint: Text(identity), isOn: $polarDebugLogging)
+                }
+            }
+            SettingsSubGroup(title: "Experimental",
+                             footer: Text("Experimental writes to a device ask before they run and can be undone.")) {
+                SettingsSubLink(title: "Experimental algorithms", hint: Text("Opt-in, off by default")) {
+                    ScreenScaffold(title: "Experimental algorithms") { experimentalAlgorithmsCard }
+                }
+                if ouraPaired {
+                    SettingsSubLink(title: "Oura ring options", hint: Text("Experimental")) {
+                        ScreenScaffold(title: "Oura ring options") { ouraCard }
+                    }
                 }
             }
         }
@@ -717,22 +864,39 @@ struct TestCentreView: View {
     /// Android twin reads. Hosts the HR-from-PPG sub-lag interpolation variant. Twin of the Android
     /// ExperimentalAlgorithmsCard.
     @ViewBuilder private var experimentalAlgorithmsCard: some View {
+        if NoopVisualStyle.skin == .forge {
+            VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+                Text("Research-grade alternatives / precision tweaks. Opt-in, off by default, non-clinical.")
+                    .settingsCaption()
+                    .padding(.horizontal, NoopMetrics.space4)
+                SettingsSubGroup(footer: Text("When NOOP reconstructs heart rate from the WHOOP 5/MG v26 optical waveform (the seconds the strap stored no HR), refine the autocorrelation peak with a parabolic sub-lag fit so the estimate is not quantized to roughly 16 bpm steps near a high HR. It only fills seconds the strap never reported; it never overrides a stored HR. 5/MG only, off by default.")) {
+                    SettingsSubToggle(title: "HR-from-PPG sub-lag interpolation (v26 gap-fill)", isOn: $ppgHrSubLagInterpEnabled)
+                }
+                SettingsSubGroup(footer: Text("A read-only Plews/Altini smallest-worthwhile-change reading of your nightly HRV: it shows whether your 7-night HRV baseline sits above, inside, or below your personal normal band. It changes nothing else - the Charge ring is identical whether this is on or off. This is rough / early testing, not yet validated against varying real data (n=1).")) {
+                    SettingsSubToggle(title: "HRV readiness (Plews/Altini)", isOn: $hrvReadinessEnabled)
+                    // The toggle's own effect, shown in place, as in the shipped design.
+                    if hrvReadinessEnabled { hrvReadinessReadout }
+                }
+            }
+        } else {
         NoopCard {
             VStack(alignment: .leading, spacing: NoopMetrics.space3) {
-                Text("EXPERIMENTAL ALGORITHMS")
-                    .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
-                    .foregroundStyle(StrandPalette.textSecondary)
+                if NoopVisualStyle.skin != .forge {
+                    Text("EXPERIMENTAL ALGORITHMS")
+                        .font(StrandFont.overline).tracking(StrandFont.overlineTracking)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                }
                 Text("Research-grade alternatives / precision tweaks. Opt-in, off by default, non-clinical.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Toggle(isOn: $ppgHrSubLagInterpEnabled) {
                     Text("HR-from-PPG sub-lag interpolation (v26 gap-fill)")
                         .font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
                 }
-                .toggleStyle(.switch).tint(StrandPalette.accent)
+                .toggleStyle(.switch).appleInspiredTint("testCentre")
                 Text("When NOOP reconstructs heart rate from the WHOOP 5/MG v26 optical waveform (the seconds the strap stored no HR), refine the autocorrelation peak with a parabolic sub-lag fit so the estimate is not quantized to roughly 16 bpm steps near a high HR. It only fills seconds the strap never reported; it never overrides a stored HR. 5/MG only, off by default.")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Divider().overlay(StrandPalette.hairline)
@@ -741,9 +905,9 @@ struct TestCentreView: View {
                     Text("HRV readiness (Plews/Altini)")
                         .font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
                 }
-                .toggleStyle(.switch).tint(StrandPalette.accent)
+                .toggleStyle(.switch).appleInspiredTint("testCentre")
                 Text("A read-only Plews/Altini smallest-worthwhile-change reading of your nightly HRV: it shows whether your 7-night HRV baseline sits above, inside, or below your personal normal band. It changes nothing else - the Charge ring is identical whether this is on or off. This is rough / early testing, not yet validated against varying real data (n=1).")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 // The toggle's OWN effect, shown in place: when on, the live Plews/Altini reading. Nothing
@@ -751,54 +915,27 @@ struct TestCentreView: View {
                 if hrvReadinessEnabled { hrvReadinessReadout }
             }
         }
+        }
     }
 
-    /// The inline, opt-in HRV-readiness reading rendered under the "HRV readiness (Plews/Altini)" toggle when
-    /// the flag is on, so the toggle's own effect is visible in place. Reads the SAME repo-merged nightly
-    /// `DailyMetric.avgHrv` series (oldest-first) the recovery UI has and runs it through the pure
-    /// `HRVReadiness` engine; it never touches the default Charge ring or analyzeDay. Below
-    /// `HRVReadiness.minNights` valid nights it shows the honest calibrating count, never a fabricated tier.
-    /// Twin of the Android `HrvReadinessReadoutTC`.
+    /// The reading under the "HRV readiness (Plews/Altini)" toggle: the one the HRV page states (`HRVWeek`), with the
+    /// engine's extra note on a falling spread. It never touches the Charge ring or `analyzeDay`. Twin of the Android
+    /// `HrvReadinessReadoutTC`.
     @ViewBuilder private var hrvReadinessReadout: some View {
-        let result = HRVReadiness.evaluate(avgHrv: model.repo.days.map { $0.avgHrv })
+        let nights = repo.days.compactMap { day in day.avgHrv.map { (day: day.day, ms: $0) } }
+        let outcome = HRVWeek.read(nights, today: Repository.logicalDayKey(Date()))
         VStack(alignment: .leading, spacing: 2) {
-            if let r = result {
-                let label = hrvTierLabel(r.tier)
-                Text("HRV readiness (experimental): \(label.word)")
-                    .font(StrandFont.subhead).foregroundStyle(label.color)
-                let base = Int(r.baseline7Ms.rounded())
-                let lo = Int(r.normalLowMs.rounded())
-                let hi = Int(r.normalHighMs.rounded())
-                let watch = r.overreachingWatch ? ", overreaching watch" : ""
+            Text(HRVWeekText.line(outcome))
+                .font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
+            if case .reading(let r) = outcome {
+                let base = Int(r.weekMs.rounded())
+                let lo = Int(r.lowMs.rounded())
+                let hi = Int(r.highMs.rounded())
+                let watch = HRVReadiness.evaluate(avgHrv: nights.map(\.ms))?.overreachingWatch == true ? ", overreaching watch" : ""
                 Text("7-night baseline \(base) ms, normal \(lo) to \(hi) ms\(watch)")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text("HRV readiness (experimental)")
-                    .font(StrandFont.subhead).foregroundStyle(StrandPalette.textTertiary)
-                Text("Calibrating (\(hrvValidNightCount)/\(HRVReadiness.minNights) nights)")
-                    .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
             }
-        }
-    }
-
-    /// Tier -> (label word, colour). A plain function (NOT a result-builder switch) so the readiness switch
-    /// never lands inside the `@ViewBuilder` body above. Twin of the Android `when (result.tier)` mapping.
-    private func hrvTierLabel(_ tier: ReadinessTier) -> (word: String, color: Color) {
-        switch tier {
-        case .primed:     return ("primed", StrandPalette.statusPositive)
-        case .normal:     return ("normal", StrandPalette.textPrimary)
-        case .suppressed: return ("suppressed", StrandPalette.statusWarning)
-        }
-    }
-
-    /// Valid-night count for the calibrating readout, counted the same way the engine's gate does (the shared
-    /// `Baselines.hrvCfg` bounds) so the "N/minNights" it shows matches when a reading will first appear.
-    private var hrvValidNightCount: Int {
-        let cfg = Baselines.hrvCfg
-        return model.repo.days.reduce(0) { acc, d in
-            if let v = d.avgHrv, cfg.minVal <= v && v <= cfg.maxVal { return acc + 1 }
-            return acc
         }
     }
 
@@ -864,7 +1001,7 @@ struct TestCentreView: View {
         Baselines.recalibrateRecoveryBaselines()
         Task {
             await model.intelligence.analyzeRecent()
-            await model.repo.refresh()
+            await repo.refresh()
         }
         infoTitle = String(localized: "Charge baseline recalibrating")
         infoMessage = String(localized: "NOOP will re-learn your baseline from tonight's data onward. Your history is kept, and it takes a few nights to settle.")
@@ -892,25 +1029,19 @@ struct TestCentreView: View {
         skinTempBackfillRunning = true
         skinTempBackfillStatus = String(localized: "Backfilling…")
         Task { @MainActor in
-            guard let store = await model.repo.storeHandle() else {
+            guard let store = await repo.storeHandle() else {
                 skinTempBackfillStatus = String(localized: "No on-device store yet.")
                 skinTempBackfillRunning = false
                 return
             }
             let walker = SkinTempBackfillWalker(store: store)
             let result = await walker.runBackfill()
-            let anchorNote = result.windowAnchorRaw != nil
-                ? "anchor from current window"
-                : "no 4.0 anchor (5/MG or too few worn samples)"
-            let endNote = result.reachedEnd ? "reached end" : "hit page budget"
-            let line = "skin-temp backfill (#1853): filled \(result.filledCount), " +
-                       "declined \(result.declinedCount), no raw data \(result.noRawDataCount) " +
-                       "(\(anchorNote), \(endNote))"
+            let line = result.summary
             live.append(log: line)
             skinTempBackfillStatus = line
             skinTempBackfillRunning = false
             // Refresh so the newly-filled absolutes show in the charts/explorer.
-            await model.repo.refresh()
+            await repo.refresh()
         }
     }
 
@@ -956,31 +1087,75 @@ struct TestCentreView: View {
 private struct TestModeRow: View {
     let mode: TestMode
     @ObservedObject var report: TestCentreReport
-    @EnvironmentObject var live: LiveState
-    @EnvironmentObject var model: AppModel
+    /// Read, not watched: the row changes when the log does (`logRevision`), not with every heart rate.
+    let live: LiveState
+    let model: AppModel
     @State private var on: Bool = false
+    /// The last `logRevision` seen, which starts a recount of the captured days.
+    @State private var logRevision: UInt64 = 0
+    /// Distinct days this mode captured, counted off the main thread; nil until the first count lands.
+    @State private var capturedDays: Int?
+    /// When the last count ran, so a busy log recounts at most every `recountInterval` seconds.
+    @State private var lastCountAt: TimeInterval?
+
+    /// The count reads the whole strap log from disk, so it is never redone for each new line.
+    private static let recountInterval: TimeInterval = 10
+
+    /// The modes that have a live readout panel below their blurb.
+    private static let panelDomains: Set<TestDomain> = [
+        .sleep, .battery, .connection, .recovery, .hrv, .steps, .workouts, .dataImport, .display,
+    ]
+
+    private struct CountKey: Equatable {
+        let on: Bool
+        let revision: UInt64
+    }
 
     private var elapsed: Double? {
         TestCentre.startedAt(mode.domain).map { Date().timeIntervalSince($0) }
     }
 
     /// The HONEST per-mode captured-day count for a guided row (#965): distinct days THIS mode produced its
-    /// own trace on, read from the same shareable log the report exports, so each active mode accumulates
-    /// its OWN count instead of every guided row sharing one elapsed-clock number. nil for a toggle mode
-    /// (no "K of N") and when the mode is off. Recomputes with `live.log`, which the coalesced `logRevision` invalidates (#2547), so the row updates as
-    /// new capture days land.
+    /// own trace on, read from the same strap log the report exports, so each active mode accumulates its
+    /// OWN count instead of every guided row sharing one elapsed-clock number. nil for a toggle mode (no
+    /// "K of N") and when the mode is off. Counted by `recountCapturedDays` when the coalesced `logRevision`
+    /// moves (#2547), so the row updates as new capture days land.
     private var capturedUnits: Int? {
         guard on, case .guided = mode.capture else { return nil }
-        return CaptureAccumulator.capturedDays(domain: mode.domain,
-                                               reportText: live.exportableLogText(),
-                                               tzOffsetSeconds: TimeZone.current.secondsFromGMT())
+        return capturedDays
+    }
+
+    /// Counts the captured days off the main thread. This used to run in `body`: it built the whole export
+    /// (diagnostics header plus every run's log, read from disk) and split it into lines for every guided
+    /// row that was on, each time `LiveState` published, which is several times a second while a strap
+    /// streams. The header lines carry no capture trace, so only the log body is read.
+    private func recountCapturedDays() async {
+        guard on, case .guided = mode.capture else { capturedDays = nil; return }
+        if let last = lastCountAt {
+            let wait = Self.recountInterval - (ProcessInfo.processInfo.systemUptime - last)
+            if wait > 0 {
+                // Cancelled when a newer revision arrives; that task waits out the same window.
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                if Task.isCancelled { return }
+            }
+        }
+        lastCountAt = ProcessInfo.processInfo.systemUptime
+        let domain = mode.domain
+        let tz = TimeZone.current.secondsFromGMT()
+        let count = await Task.detached(priority: .utility) {
+            CaptureAccumulator.capturedDays(domain: domain, reportText: LiveState.archive.exportText(),
+                                            tzOffsetSeconds: tz)
+        }.value
+        // Kept even when a newer revision cancelled this task meanwhile: the count is fresh, and dropping it
+        // would leave a steadily logging strap with no count at all.
+        if on { capturedDays = count }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Image(systemName: mode.icon)
-                    .foregroundStyle(StrandPalette.accent).frame(width: 24)
+                    .appleInspiredMenuIcon("testCentre")
                 VStack(alignment: .leading, spacing: 2) {
                     Text(mode.title).font(StrandFont.body).foregroundStyle(StrandPalette.textPrimary)
                     Text(TestCentreLayout.statusText(for: mode, active: on, elapsedSeconds: elapsed,
@@ -990,7 +1165,7 @@ private struct TestModeRow: View {
                 Spacer()
                 Toggle("", isOn: $on)
                     .labelsHidden()
-                    .tint(StrandPalette.accent)
+                    .appleInspiredTint("testCentre")
                     .accessibilityLabel("\(mode.title) test mode")
                     .onChangeCompat(of: on) { isOn in
                         if isOn { TestCentre.activate(mode.domain) } else { TestCentre.deactivate(mode.domain) }
@@ -1003,36 +1178,25 @@ private struct TestModeRow: View {
                     }
             }
             Text(mode.blurb)
-                .font(StrandFont.caption).foregroundStyle(StrandPalette.textTertiary)
+                .font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             // Live readout (Group E/F): the per-mode panel binding the registry's liveReadout ids. Shown
             // only while the mode is on, so an inactive row stays compact.
-            if on, mode.domain == .sleep {
-                SleepReadoutPanel(live: live)
-            }
-            if on, mode.domain == .battery {
-                BatteryReadoutPanel(live: live)
-            }
-            if on, mode.domain == .connection {
-                ConnectionReadoutPanel(live: live)
-            }
-            if on, mode.domain == .recovery {
-                RecoveryReadoutPanel(live: live)
-            }
-            if on, mode.domain == .hrv {
-                HrvReadoutPanel(live: live)
-            }
-            if on, mode.domain == .steps {
-                StepsReadoutPanel(live: live)
-            }
-            if on, mode.domain == .workouts {
-                WorkoutsReadoutPanel(live: live)
-            }
-            if on, mode.domain == .dataImport {
-                ImportReadoutPanel(live: live)
-            }
-            if on, mode.domain == .display {
-                DisplayReadoutPanel(live: live)
+            if on, Self.panelDomains.contains(mode.domain) {
+                ThrottledLiveReadout(live: live) { live, tick in
+                    switch mode.domain {
+                    case .sleep: SleepReadoutPanel(live: live, revision: tick)
+                    case .battery: BatteryReadoutPanel(live: live, revision: tick)
+                    case .connection: ConnectionReadoutPanel(live: live, revision: tick)
+                    case .recovery: RecoveryReadoutPanel(live: live, revision: tick)
+                    case .hrv: HrvReadoutPanel(live: live, revision: tick)
+                    case .steps: StepsReadoutPanel(live: live, revision: tick)
+                    case .workouts: WorkoutsReadoutPanel(live: live, revision: tick)
+                    case .dataImport: ImportReadoutPanel(live: live, revision: tick)
+                    case .display: DisplayReadoutPanel(live: live, revision: tick)
+                    default: EmptyView()
+                    }
+                }
             }
             HStack {
                 Spacer()
@@ -1044,19 +1208,26 @@ private struct TestModeRow: View {
                     .buttonStyle(.plain).font(StrandFont.mono).foregroundStyle(StrandPalette.accent)
             }
         }
+        .onReceive(live.$logRevision) { revision in
+            // Only a guided row that is on counts anything; the others need not run again per log line.
+            if on, case .guided = mode.capture { logRevision = revision }
+        }
+        .task(id: CountKey(on: on, revision: logRevision)) { await recountCapturedDays() }
         .onAppear {
             on = TestCentre.active(mode.domain)
-            // If the Display mode was already on when the screen appears, (re)start its frame monitor and
-            // wire the sink, so a monitor that was torn down (e.g. the screen left and came back) resumes.
+            // If the Display mode was already on when the screen appears (left on across a relaunch, or
+            // toggled on before this row was built), wire the sink and start the monitor. Re-entering the
+            // screen mid-capture re-points the sink at the live LiveState and is otherwise a no-op:
+            // `start()` is idempotent, so a running capture is never restarted and never re-emits its
+            // one-shot device-metrics / data-volume lines.
             if mode.domain == .display, on { startDisplayMonitor() }
         }
-        .onDisappear {
-            // Leaving the screen tears the frame monitor down so no display link survives a navigation
-            // away. The mode flag stays on (the user's test is still active); the monitor resumes on
-            // .onAppear above. This keeps the perpetual-display-link contract: a link exists only while the
-            // Test Centre is on screen with the mode on.
-            if mode.domain == .display { DisplayPerformanceMonitor.shared.stop() }
-        }
+        // NO .onDisappear teardown for the Display monitor. Leaving this screen is exactly what the tester
+        // does next: the mode is turned on HERE and the stutter is reproduced THERE (Today, a chart, a long
+        // scroll). Stopping on disappear meant every exported window described this static list instead of
+        // the screen being complained about. The monitor's life is owned by the mode toggle above (and by
+        // backgrounding, handled inside the monitor), so it keeps sampling across navigation and is torn
+        // down the moment the mode goes off.
     }
 
     /// Wire the Display monitor's sink to the redacting `.display` log and start it. The sink is set every
@@ -1079,7 +1250,9 @@ private struct TestModeRow: View {
 /// fired tonight, bound from the pure `SleepReadout` source over LiveState's live buffers + tagged log
 /// tail. No hardcoded colours; uses the same tokens as the surrounding Test Centre rows.
 private struct SleepReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let hrDensity = SleepReadout.hrDensityPerMinute(hr: live.recentHrSamples)
@@ -1102,7 +1275,9 @@ private struct SleepReadoutPanel: View {
 /// diverges from the headline number. No hardcoded colours; uses the same ReadoutRow tokens as the Sleep
 /// panel above. No em-dash in any string here.
 private struct BatteryReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1120,7 +1295,9 @@ private struct BatteryReadoutPanel: View {
 /// Recovery / HRV panels, so the BLE layer needs no new published properties. No hardcoded colours; uses the
 /// same ReadoutRow tokens as the other panels. No em-dash in any string here.
 private struct ConnectionReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let tail = live.taggedTail(domain: .connection)
@@ -1141,7 +1318,7 @@ private struct ConnectionReadoutPanel: View {
         // #987: clock latch + frame liveness. The correlated device clock is parsed from the same log the
         // export ships (pure ConnectionReadout parsers), the last-frame stamp off the non-published
         // LiveState field FrameRouter writes.
-        let deviceClock = ConnectionReadout.clockCorrelatedDevice(logLines: live.log)
+        let deviceClock = live.clockCorrelatedDevice
         let rtcWarning = ConnectionReadout.rtcWarning(deviceClockUnix: deviceClock,
                                                       strapNewestUnix: live.strapRange?.newestUnix,
                                                       batteryPct: live.batterySamples.last?.soc)
@@ -1162,7 +1339,7 @@ private struct ConnectionReadoutPanel: View {
                 // single most common "no history" root cause and the fix is in the sentence.
                 Text(rtcWarning)
                     .font(StrandFont.caption)
-                    .foregroundStyle(StrandPalette.statusWarning)
+                    .foregroundStyle(StrandPalette.statusWarningForeground)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(rtcWarning)
             }
@@ -1177,7 +1354,9 @@ private struct ConnectionReadoutPanel: View {
 /// emitter writes, so the panel never diverges from the headline Charge number. No hardcoded colours;
 /// uses the same ReadoutRow tokens as the Sleep / Battery panels. No em-dash in any string here.
 private struct RecoveryReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let last = TestReadout.lastChargeBreakdown(taggedTail: live.taggedTail(domain: .recovery))
@@ -1193,7 +1372,9 @@ private struct RecoveryReadoutPanel: View {
 /// pure `TestReadout.lastHrvComputation`, parsed from the SAME tagged lines the HRV emitter writes, so the
 /// panel reads the same outcome the snapshot screen showed. No hardcoded colours. No em-dash here.
 private struct HrvReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let last = TestReadout.lastHrvComputation(taggedTail: live.taggedTail(domain: .hrv))
@@ -1210,7 +1391,9 @@ private struct HrvReadoutPanel: View {
 /// so the analytics layer needs no new published properties. No hardcoded colours; uses the same ReadoutRow
 /// tokens as the other panels. No em-dash in any string here.
 private struct StepsReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let tail = live.taggedTail(domain: .steps)
@@ -1229,7 +1412,9 @@ private struct StepsReadoutPanel: View {
 /// off the tagged tail mirrors the Recovery / HRV / Steps panels, so the app layer needs no new published
 /// properties. No hardcoded colours; uses the same ReadoutRow tokens as the other panels. No em-dash here.
 private struct WorkoutsReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let summary = WorkoutsReadout.lastSessionSummary(taggedTail: live.taggedTail(domain: .workouts))
@@ -1246,7 +1431,9 @@ private struct WorkoutsReadoutPanel: View {
 /// panels, so the import layer needs no new published properties. No hardcoded colours; uses the same
 /// ReadoutRow tokens as the other panels. No em-dash in any string here.
 private struct ImportReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let summary = ImportReadout.lastImportSummary(taggedTail: live.taggedTail(domain: .dataImport))
@@ -1263,7 +1450,9 @@ private struct ImportReadoutPanel: View {
 /// tagged tail mirrors the other app-level panels, so the monitor needs no new published property. No
 /// hardcoded colours; uses the same ReadoutRow tokens as the other panels. No em-dash in any string here.
 private struct DisplayReadoutPanel: View {
-    @ObservedObject var live: LiveState
+    let live: LiveState
+    /// Changes when the panel should read `live` again (see `ThrottledLiveReadout`).
+    var revision: UInt64 = 0
 
     var body: some View {
         let tail = live.taggedTail(domain: .display)
@@ -1274,6 +1463,36 @@ private struct DisplayReadoutPanel: View {
             ReadoutRow(label: String(localized: "Frame summary"), value: frames ?? String(localized: "no window yet"))
         }
         .padding(.top, 2)
+    }
+}
+
+/// Draws a Test Centre live readout at most once a second. The panels read buffers that move with every heart
+/// rate and filter the in-memory log; watching `LiveState` directly ran them several times a second.
+private struct ThrottledLiveReadout<Content: View>: View {
+    let live: LiveState
+    @ViewBuilder let content: (LiveState, UInt64) -> Content
+    @StateObject private var ticker = LiveReadoutTicker()
+
+    var body: some View {
+        content(live, ticker.tick)
+            .onAppear { ticker.attach(live) }
+    }
+}
+
+/// Passes on `LiveState`'s changes, at most one a second.
+@MainActor
+private final class LiveReadoutTicker: ObservableObject {
+    @Published private(set) var tick: UInt64 = 0
+    private var subscription: AnyCancellable?
+
+    /// Starts passing changes on. A second call is ignored, so it can sit in `onAppear`.
+    func attach(_ live: LiveState) {
+        guard subscription == nil else { return }
+        subscription = live.objectWillChange
+            .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick &+= 1 }
+            }
     }
 }
 
@@ -1311,7 +1530,7 @@ private struct ReportReviewSheet: View {
                     // the fix, BEFORE the user ships a report a maintainer can't act on.
                     Text("Heads up: this test mode is off, so the report has no capture for it. For a useful report, turn the mode on, reproduce the problem while wearing the strap, then report again.")
                         .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.statusWarning)
+                        .foregroundStyle(StrandPalette.statusWarningForeground)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 NoopCard {

@@ -33,6 +33,85 @@ class WorkoutEditingTest {
         strain = strain,
     )
 
+    // MARK: - one session under two sport names (#2929)
+
+    /**
+     * The Swift suite's cases, verbatim (`WorkoutSourceTests`): a session another app copied back into
+     * the health store under its own sport name collapses into NOOP's own row, and NOOP's row is kept.
+     * Both pairs are real ones from a strap database.
+     */
+    @Test
+    fun crossSport_healthCopyUnderAnotherNameCollapsesIntoNoopsRow() {
+        val strap = row("my-whoop", 1_000, 1_780, "Spazieren", "whoop")
+        val health = row("apple-health", 1_000, 1_780, "Walking", "apple-health")
+        assertTrue(WorkoutEditing.crossSportSameSession(strap, health))
+        assertEquals(listOf("Spazieren"), WorkoutEditing.dedupCrossSource(listOf(strap, health)).map { it.sport })
+        assertEquals(listOf("Spazieren"), WorkoutEditing.dedupCrossSource(listOf(health, strap)).map { it.sport })
+
+        val logged = row("my-whoop", 10_000, 12_400, "Treadmill run", "manual")
+        val copy = row("apple-health", 10_030, 12_430, "Running", "apple-health")
+        assertEquals(listOf("Treadmill run"), WorkoutEditing.dedupCrossSource(listOf(logged, copy)).map { it.sport })
+    }
+
+    /** What is NOT one session under two names — the Swift suite's counter-cases. */
+    @Test
+    fun crossSport_whatIsNotOneSession() {
+        val ride = row("my-whoop", 20_000, 21_620, "Radfahren", "whoop")
+        val strength = row("apple-health", 21_164, 21_944, "Strength Training", "apple-health")
+        assertFalse(WorkoutEditing.crossSportSameSession(ride, strength))
+        assertEquals(2, WorkoutEditing.dedupCrossSource(listOf(ride, strength)).size)
+
+        val healthA = row("apple-health", 30_000, 32_000, "Strength Training", "apple-health")
+        val healthB = row("apple-health", 30_000, 32_000, "Functional strength training", "apple_health")
+        assertFalse(WorkoutEditing.crossSportSameSession(healthA, healthB))
+        assertEquals(2, WorkoutEditing.dedupCrossSource(listOf(healthA, healthB)).size)
+
+        val hevy = row("hevy", 40_000, 42_000, "Strength Training", "hevy")
+        val health = row("apple-health", 40_000, 42_000, "Workout", "apple-health")
+        assertFalse(WorkoutEditing.crossSportSameSession(hevy, health))
+        assertEquals(2, WorkoutEditing.dedupCrossSource(listOf(hevy, health)).size)
+
+        val crumb = row("my-whoop", 50_000, 50_100, "Walking", "whoop")
+        val long = row("apple-health", 50_060, 53_000, "Running", "apple-health")
+        assertFalse(WorkoutEditing.crossSportSameSession(crumb, long))
+        assertEquals(2, WorkoutEditing.dedupCrossSource(listOf(crumb, long)).size)
+    }
+
+    /** The side table, which is where this enum is narrower than Swift's. */
+    @Test
+    fun crossSport_sideTable() {
+        assertEquals(WorkoutEditing.CrossSportSide.PHONE_HEALTH, WorkoutEditing.crossSportSide("apple-health"))
+        assertEquals(WorkoutEditing.CrossSportSide.PHONE_HEALTH, WorkoutEditing.crossSportSide("apple_health"))
+        assertEquals(WorkoutEditing.CrossSportSide.PHONE_HEALTH, WorkoutEditing.crossSportSide("health-connect"))
+        assertEquals(WorkoutEditing.CrossSportSide.NOOP_OWN, WorkoutEditing.crossSportSide("whoop"))
+        assertEquals(WorkoutEditing.CrossSportSide.NOOP_OWN, WorkoutEditing.crossSportSide("my-whoop-noop"))
+        assertEquals(WorkoutEditing.CrossSportSide.NOOP_OWN, WorkoutEditing.crossSportSide("manual"))
+        assertEquals(WorkoutEditing.CrossSportSide.NOOP_OWN, WorkoutEditing.crossSportSide("detected-confirmed"))
+        assertEquals(WorkoutEditing.CrossSportSide.NOOP_OWN, WorkoutEditing.crossSportSide("native-training-1"))
+        assertEquals(WorkoutEditing.CrossSportSide.OTHER_IMPORT, WorkoutEditing.crossSportSide("hevy"))
+        assertEquals(WorkoutEditing.CrossSportSide.OTHER_IMPORT, WorkoutEditing.crossSportSide("oura-api"))
+        assertEquals(WorkoutEditing.CrossSportSide.OTHER_IMPORT, WorkoutEditing.crossSportSide("lifting"))
+        assertEquals(WorkoutEditing.CrossSportSide.OTHER_IMPORT, WorkoutEditing.crossSportSide("activity-file"))
+    }
+
+    /**
+     * A day of ordinary walks, each from both sources under both spellings, collapses to one row per
+     * walk and never folds two walks into one. Same case as the Swift suite.
+     */
+    @Test
+    fun crossSport_backToBackWalksKeepOneRowEach() {
+        val rows = ArrayList<WorkoutRow>()
+        for (i in 0 until 40) {
+            val start = 100_000L + i * 3_600L
+            rows.add(row("my-whoop", start, start + 1_800, "Spazieren", "whoop"))
+            rows.add(row("apple-health", start + 5, start + 1_805, "Walking", "apple-health"))
+        }
+        val kept = WorkoutEditing.dedupCrossSource(rows)
+        assertEquals(40, kept.size)
+        assertTrue(kept.all { it.sport == "Spazieren" })
+        assertEquals((0 until 40).map { 100_000L + it * 3_600L }, kept.map { it.startTs })
+    }
+
     // MARK: - classify
 
     @Test
@@ -49,9 +128,29 @@ class WorkoutEditingTest {
     }
 
     @Test
+    fun classify_aConfirmedSuggestionIsTheWearersOwn() {
+        // It fell through to APPLE: the menu offered only "Duplicate as manual" and the session could not be deleted.
+        assertEquals(WorkoutSource.MANUAL, WorkoutEditing.classify("detected-confirmed"))
+        assertEquals(WorkoutSource.MANUAL, WorkoutEditing.classify(WorkoutEditing.CONFIRMED_SUGGESTION_SOURCE))
+    }
+
+    @Test
     fun displaySport_renamesDetectedToken() {
         assertEquals("Activity", WorkoutEditing.displaySport("detected"))
         assertEquals("Running", WorkoutEditing.displaySport("Running"))
+        // A catalogue name stays whole; an imported camel-case one is still split.
+        assertEquals("CrossFit", WorkoutEditing.displaySport("CrossFit"))
+        // The core's catalogue is not loaded on the JVM, so the wearer's language is handed in.
+        val german = { name: String -> if (name == "Running") "Laufen" else name }
+        assertEquals("Running", WorkoutEditing.storedSport(" running ", german))
+        assertEquals("Running", WorkoutEditing.storedSport("laufen", german))
+        assertEquals("Wheelbarrow race", WorkoutEditing.storedSport("Wheelbarrow race", german))
+        assertTrue(isRunningDay("2026-12-02", today = "2026-12-01"))
+        assertTrue(isRunningDay("2026-12-01", today = "2026-12-01"))
+        assertFalse(isRunningDay("2026-11-30", today = "2026-12-01"))
+        assertFalse(isRunningDay(null, today = "2026-12-01"))
+        assertEquals("Hurling/Camogie", WorkoutEditing.displaySport("Hurling/Camogie"))
+        assertEquals("Traditional Strength Training", WorkoutEditing.displaySport("TraditionalStrengthTraining"))
     }
 
     // MARK: - dismissed markers (durable #107 filter)
@@ -596,15 +695,31 @@ class WorkoutEditingTest {
 
     // MARK: - dedup perf refactor: bucketed collapse == naive walk (byte-identical)
 
-    /** The ORIGINAL O(n²) collapse, kept here verbatim as the oracle the bucketed version must match. */
+    /**
+     * The ORIGINAL O(n²) collapse, kept here verbatim as the oracle the bucketed version must match,
+     * followed by the same-shaped naive pass for one session stored under two sport names (#2929): every
+     * kept row compared with every other, first match wins, NOOP's row kept. Both passes are written as
+     * the plainest thing that could be meant, so a divergence says the fast version carries an order
+     * dependency the plain reading does not.
+     */
     private fun naiveDedupCrossSource(rows: List<WorkoutRow>): List<WorkoutRow> {
         val input = WorkoutEditing.dropDetectedShadows(rows)
-        val kept = ArrayList<WorkoutRow>(input.size)
+        val sameSport = ArrayList<WorkoutRow>(input.size)
         outer@ for (row in input) {
-            for (i in kept.indices) {
-                if (WorkoutEditing.sameActivity(kept[i], row)) {
-                    kept[i] = WorkoutEditing.preferred(kept[i], row)
+            for (i in sameSport.indices) {
+                if (WorkoutEditing.sameActivity(sameSport[i], row)) {
+                    sameSport[i] = WorkoutEditing.preferred(sameSport[i], row)
                     continue@outer
+                }
+            }
+            sameSport.add(row)
+        }
+        val kept = ArrayList<WorkoutRow>(sameSport.size)
+        cross@ for (row in sameSport) {
+            for (i in kept.indices) {
+                if (WorkoutEditing.crossSportSameSession(kept[i], row)) {
+                    kept[i] = WorkoutEditing.preferredCrossSport(kept[i], row)
+                    continue@cross
                 }
             }
             kept.add(row)
@@ -627,11 +742,15 @@ class WorkoutEditingTest {
         )
         val sources = listOf("apple-health", "whoop", "my-whoop", "manual", "my-whoop-noop", "lifting", "activity-file")
         val rnd = java.util.Random(20260713L)
+        var crossSportMerges = 0
         repeat(2000) {
             val n = rnd.nextInt(14)
             val rows = ArrayList<WorkoutRow>(n)
             repeat(n) {
-                val start = 1_000L + rnd.nextInt(20) * 300L          // clustered starts -> real overlaps
+                // 30-second steps, so starts land INSIDE the cross-sport tolerance as well as outside it.
+                // At 300-second steps the cross-sport pass almost never fired and this oracle passed
+                // without exercising it (#2929).
+                val start = 1_000L + rnd.nextInt(20) * 30L           // clustered starts -> real overlaps
                 val dur = 300L + rnd.nextInt(12) * 300L
                 rows.add(
                     WorkoutRow(
@@ -654,6 +773,26 @@ class WorkoutEditingTest {
             assertEquals("bucketed dedup diverged from naive for input: $rows", expected, actual)
             // The trace twin must return the exact same kept list the plain path does.
             assertEquals(actual, WorkoutEditing.dedupCrossSourceTrace(rows).first)
+            if (actual.size < naiveSameSportOnly(rows).size) crossSportMerges++
         }
+        assertTrue(
+            "the inputs must actually produce cross-sport pairs to merge, saw $crossSportMerges",
+            crossSportMerges > 100,
+        )
+    }
+
+    /** The same-sport half of the oracle alone, to tell whether a case exercised the cross-sport pass. */
+    private fun naiveSameSportOnly(rows: List<WorkoutRow>): List<WorkoutRow> {
+        val kept = ArrayList<WorkoutRow>()
+        outer@ for (row in WorkoutEditing.dropDetectedShadows(rows)) {
+            for (i in kept.indices) {
+                if (WorkoutEditing.sameActivity(kept[i], row)) {
+                    kept[i] = WorkoutEditing.preferred(kept[i], row)
+                    continue@outer
+                }
+            }
+            kept.add(row)
+        }
+        return kept
     }
 }

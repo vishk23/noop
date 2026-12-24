@@ -92,6 +92,20 @@ final class AutoWorkoutDetectorTests: XCTestCase {
         XCTAssertEqual(out.count, 2)
     }
 
+    func testGapWithoutWearBreaksTheSpan() {
+        // Two 20 min efforts at 120 with the strap off the wrist (no samples at all) for two hours in
+        // between. The empty gap is not a dip the wearer bridged: two workouts, never one 2 h 40 min span.
+        let start = 6_500_000
+        let a = block(start, 20 * 60, 120)
+        let b = block(start + 20 * 60 + 2 * 3600, 20 * 60, 120)
+        let hr = block(start - 300, 300, 65) + a + b + block(start + 40 * 60 + 2 * 3600, 300, 65)
+        let out = AutoWorkoutDetector.detect(hr: hr, restingBpm: 60)
+        XCTAssertEqual(out.count, 2, "empty gap merged the efforts: \(out.map(\.durationMin))")
+        XCTAssertTrue(out.allSatisfy { $0.durationMin <= 20 })
+        let (traced, _) = AutoWorkoutDetector.detectTrace(hr: hr, restingBpm: 60)
+        XCTAssertEqual(traced, out)
+    }
+
     func testWindowOverlappingSavedWorkoutIsExcluded() {
         // A clean 20 min bout, but a saved workout already covers the middle of it → suggestion suppressed.
         let start = 7_000_000

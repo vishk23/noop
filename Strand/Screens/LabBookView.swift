@@ -10,8 +10,9 @@ import WhoopStore
 //
 // "Your own logbook." NOOP gives you a private place to KEEP the numbers you already
 // get from your doctor or pharmacy — bloods, blood pressure, body measurements — and
-// SEE them next to your wearable signals, entirely on this device. NOOP never tests
-// you, never reads a result for you, and never tells you what a number means medically.
+// SEE them next to your wearable signals, entirely on this device. A user may locally extract
+// recognisable text from a selected PDF or photo, but NOOP never tests, diagnoses or tells them what a
+// number means medically.
 // (Spec: docs/superpowers/specs/2026-06-19-v5-health-records-design.md.)
 //
 // This screen is SELF-CONTAINED: it takes the repo via the environment (the same one
@@ -46,13 +47,21 @@ struct LabBookView: View {
     // Markers CSV import (LabMarkerCsvImport, Phase 2).
     @State private var showingCsvImporter = false   // macOS .fileImporter presentation
     @State private var csvImporting = false
-    @State private var csvSummary: String?
-    @State private var csvFailed = false
+    /// The page's one line about what just happened: an import, or a hand-typed entry the store
+    /// refused. One line rather than one per source, so the page cannot say two things at once.
+    @State private var lastNotice: String?
+    @State private var lastNoticeFailed = false
+    @State private var showingReportImporter = false
+    @State private var reportImporting = false
+    @State private var reportSummary: String?
+    @State private var reportFailed = false
+    @State private var reportCandidates: [LabReportTextCandidate] = []
+    @State private var showingReportReview = false
 
     var body: some View {
         ScreenScaffold(
-            title: "Lab Book",
-            subtitle: "Your bloods, BP and body numbers. Kept private, on \(Platform.deviceNounPhrase).",
+            title: "Health records",
+            subtitle: classicOnlySubtitle("Your bloods, BP and body numbers. Kept private, on \(Platform.deviceNounPhrase)."),
             onRefresh: { await load() },
             // PERF: the column ends in one `categorySection` per marker category (bloods / BP / body / …),
             // each carrying its own sparkline-bearing cards. The LazyVStack path builds the off-screen
@@ -64,18 +73,37 @@ struct LabBookView: View {
             topBackground: liquidScaffoldSky()
         ) {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
-                headerCard
-                importCard
+                if NoopVisualStyle.skin == .forge {
+                    forgeHead
+                } else {
+                    headerCard
+                    importCard
+                }
+                BloodPressureCard()
                 if !loaded {
-                    ComingSoon(what: "Reading your logbook…", symbol: "books.vertical")
+                    ComingSoon.loading("Reading your logbook…", title: "Reading your logbook", symbol: "books.vertical")
                 } else if markers.isEmpty {
                     emptyState
                 } else {
                     ForEach(orderedCategories, id: \.self) { category in
-                        categorySection(category)
+                        if NoopVisualStyle.skin == .forge {
+                            forgeCategory(category)
+                        } else {
+                            categorySection(category)
+                        }
                     }
                 }
-                disclaimerNote
+                if NoopVisualStyle.skin == .forge {
+                    Button { showingDisclaimer = true } label: {
+                        Label("What your health records are (and aren't)", systemImage: "info.circle")
+                            .font(StrandFont.footnote)
+                            .foregroundStyle(StrandPalette.textSecondary)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    disclaimerNote
+                }
             }
         }
         .task(id: repo.refreshSeq) { await load() }
@@ -101,12 +129,157 @@ struct LabBookView: View {
             case .success(let urls):
                 if let url = urls.first { importMarkersCsv(url: url) }
             case .failure(let error):
-                NSLog("Import: markers CSV picker failed - \(error.localizedDescription)")
+                lastNotice = said(ImportFailure(error))
+                lastNoticeFailed = true
+            }
+        }
+        .fileImporter(isPresented: $showingReportImporter,
+                      allowedContentTypes: [.pdf, .image],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first { prepareLabReport(url: url) }
+            case .failure(let error):
+                reportSummary = said(ImportFailure(error))
+                reportFailed = true
+            }
+        }
+        .sheet(isPresented: $showingReportReview) {
+            LabReportReviewView(candidates: reportCandidates) { date, candidates in
+                await saveReportCandidates(candidates, on: date)
             }
         }
     }
 
     // MARK: - Header (count + scope + actions)
+
+    // MARK: - New design
+
+    @State private var forgeQuery = ""
+
+    private var forgeAddButton: some View {
+        NoopButton("Add a reading", systemImage: "plus", kind: .primary, fullWidth: true) {
+            showingEditor = true
+        }
+    }
+
+    private var forgeImportMenu: some View {
+        Menu {
+            Button { presentCsvImporter() } label: {
+                Label("Choose CSV…", systemImage: "tray.and.arrow.down")
+            }
+            Button { presentReportImporter() } label: {
+                Label("Review PDF or photo…", systemImage: "doc.text.magnifyingglass")
+            }
+        } label: {
+            Label(csvImporting || reportImporting ? "Importing…" : "Import", systemImage: "square.and.arrow.down")
+                .font(StrandFont.subhead.weight(.semibold))
+                .foregroundStyle(StrandPalette.textPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(StrandPalette.surfaceInset, in: Capsule())
+        }
+        .disabled(csvImporting || reportImporting)
+    }
+
+    /// What the page is in one line, the two ways in, and the search once there is enough to search.
+    private var forgeHead: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+            NoopCard {
+                VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                    Text(countLine).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                    // Side by side while both names fit whole; stacked when a language's longer name
+                    // ("Messwert hinzufügen") would otherwise be cut short in half the card.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: NoopMetrics.space2) { forgeAddButton; forgeImportMenu }
+                        VStack(spacing: NoopMetrics.space2) { forgeAddButton; forgeImportMenu }
+                    }
+                    if let s = lastNotice {
+                        Text(s).font(StrandFont.footnote)
+                            .foregroundStyle(lastNoticeFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let s = reportSummary {
+                        Text(s).font(StrandFont.footnote)
+                            .foregroundStyle(reportFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if Set(markers.map(\.markerKey)).count > 6 {
+                HStack(spacing: NoopMetrics.space2) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(StrandPalette.textTertiary)
+                    TextField("Search", text: $forgeQuery)
+                        .font(StrandFont.subhead)
+                }
+                .padding(.horizontal, NoopMetrics.space3)
+                .frame(minHeight: 44)
+                .background(StrandPalette.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder private func forgeCategory(_ category: LabMarkerCategory) -> some View {
+        let query = forgeQuery.trimmingCharacters(in: .whitespaces)
+        let keys = markerKeys(in: category).filter {
+            query.isEmpty || displayName(for: $0).localizedCaseInsensitiveContains(query)
+        }
+        if !keys.isEmpty {
+            VStack(alignment: .leading, spacing: NoopMetrics.gap) {
+                ForgeSectionHeading(LocalizedStringKey(category.displayName))
+                NoopCard {
+                    VStack(spacing: NoopMetrics.space2) {
+                        ForEach(Array(keys.enumerated()), id: \.element) { index, key in
+                            if index > 0 { Divider().overlay(StrandPalette.hairline) }
+                            forgeMarkerRow(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One marker: its name and the range it is read against, the course, the latest value and its rating.
+    private func forgeMarkerRow(_ key: String) -> some View {
+        let series = readings(for: key)
+        let numeric = series.compactMap(\.value)
+        let latest = series.last
+        let range = latest.flatMap { LabReferenceRanges.range(markerKey: key, unit: $0.unit, referenceText: $0.referenceText) }
+        let status = latest?.value.flatMap { range?.status(of: $0) }
+        return Button { detailKey = key } label: {
+            HStack(spacing: NoopMetrics.space3) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(String(localized: String.LocalizationValue(displayName(for: key))))
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.textPrimary)
+                        .multilineTextAlignment(.leading)
+                    Text(range.flatMap { LabBookFormat.rangeCaption($0, key: key, unit: latest?.unit ?? "") } ?? lastTakenCaption(latest))
+                        .font(StrandFont.caption)
+                        .foregroundStyle(StrandPalette.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: NoopMetrics.space2)
+                if numeric.count > 1 {
+                    Sparkline(values: numeric, gradient: Gradient(colors: [StrandPalette.metricCyan.opacity(0.5), StrandPalette.metricCyan]),
+                              showsHover: false)
+                        .frame(width: 56, height: 24)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(UnitFormatter.localizedMark(latestLabel(latest, key: key)))
+                        .font(StrandFont.number(15).monospacedDigit())
+                        .foregroundStyle(StrandPalette.textPrimary)
+                        .lineLimit(1)
+                    if let status { ForgeLabStatusChip(status: status) }
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(LiquidPressStyle())
+        .accessibilityElement(children: .combine)
+    }
 
     private var headerCard: some View {
         NoopCard(tint: StrandPalette.metricCyan) {
@@ -132,9 +305,9 @@ struct LabBookView: View {
                             .foregroundStyle(StrandPalette.textTertiary)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("What Lab Book is (and isn't)")
+                    .accessibilityLabel("What your health records are (and aren't)")
                 }
-                Text("It's a notebook, not a lab. NOOP lines up the numbers you enter. It doesn't test, read, or judge them. Not medical advice.")
+                Text("It's a notebook, not a lab. NOOP can help you review recognised text, but it doesn't test or judge your readings. Not medical advice.")
                     .font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Button {
@@ -195,9 +368,30 @@ struct LabBookView: View {
                     .accessibilityLabel("Choose a markers CSV file to import")
                     if csvImporting { ProgressView().controlSize(.small) }
                 }
-                if let s = csvSummary {
+                if let s = lastNotice {
                     Text(s).font(StrandFont.subhead)
-                        .foregroundStyle(csvFailed ? StrandPalette.statusWarning : StrandPalette.statusPositive)
+                        .foregroundStyle(lastNoticeFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider().overlay(StrandPalette.hairline)
+                Text("Have a lab PDF or photo? NOOP can find recognisable values locally, then shows them for your approval. It does not interpret the report or upload it.")
+                    .font(StrandFont.subhead)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button {
+                        presentReportImporter()
+                    } label: {
+                        Label(reportImporting ? "Reading…" : "Review PDF or photo…", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(.noopSecondary)
+                    .disabled(reportImporting)
+                    .accessibilityLabel("Choose a lab report PDF or photo to review locally")
+                    if reportImporting { ProgressView().controlSize(.small) }
+                }
+                if let s = reportSummary {
+                    Text(s).font(StrandFont.subhead)
+                        .foregroundStyle(reportFailed ? StrandPalette.statusWarningForeground : StrandPalette.statusPositive)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -217,14 +411,118 @@ struct LabBookView: View {
         #endif
     }
 
+    private func presentReportImporter() {
+        #if os(iOS)
+        Task {
+            guard let url = await DocumentPicker.importFile([.pdf, .image]) else { return }
+            prepareLabReport(url: url)
+        }
+        #else
+        showingReportImporter = true
+        #endif
+    }
+
+    /// Extract text locally from a PDF or a photo, form only conservative known-marker candidates, and
+    /// show the review sheet. The file path/name and extracted prose are never stored or sent to the coach.
+    private func prepareLabReport(url: URL) {
+        reportImporting = true
+        reportSummary = nil
+        reportFailed = false
+        Task {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let type = UTType(filenameExtension: url.pathExtension)
+                let text: String
+                if type?.conforms(to: .pdf) == true {
+                    #if canImport(PDFKit)
+                    text = try LabReportPDFTextExtractor.text(from: url)
+                    #else
+                    reportSummary = String(localized: "PDF text review isn't available in this build.")
+                    reportFailed = true
+                    reportImporting = false
+                    return
+                    #endif
+                } else {
+                    #if canImport(Vision)
+                    text = try await LabReportImageTextExtractor.text(from: url)
+                    #else
+                    reportSummary = String(localized: "Photo text review isn't available in this build.")
+                    reportFailed = true
+                    reportImporting = false
+                    return
+                    #endif
+                }
+                let result = LabReportTextImport.parse(text: text)
+                guard !result.textTooLarge else {
+                    reportSummary = String(localized: "The extracted text is too large to review locally.")
+                    reportFailed = true
+                    reportImporting = false
+                    return
+                }
+                guard !result.candidates.isEmpty else {
+                    reportSummary = String(localized: "No recognisable readings were found. You can add them manually instead.")
+                    reportFailed = true
+                    reportImporting = false
+                    return
+                }
+                reportCandidates = result.candidates
+                showingReportReview = true
+                reportSummary = String(localized: "Found \(result.candidates.count) readings to review. Nothing has been saved yet.")
+            } catch {
+                // The two readers name their own causes; anything else is the file's.
+                reportSummary = (error as? LocalizedError)?.errorDescription ?? said(ImportFailure(error))
+                reportFailed = true
+            }
+            reportImporting = false
+        }
+    }
+
+    /// The review sheet is the only write boundary for a report. The report itself is not retained; only
+    /// user-confirmed marker values enter the existing private Lab Book with generic provenance.
+    private func saveReportCandidates(_ candidates: [LabReportTextCandidate], on date: Date) async {
+        guard !candidates.isEmpty, let store = await repo.storeHandle() else {
+            reportSummary = String(localized: "Couldn't open the local store.")
+            reportFailed = true
+            return
+        }
+        let day = LabBookFormat.dayKey(date)
+        let epoch = LabBookFormat.noonEpoch(day)
+        let rows = candidates.map { candidate in
+            LabMarkerRow(id: "\(candidate.markerKey)-\(epoch)-\(UUID().uuidString.prefix(8))",
+                         deviceId: repo.deviceId, markerKey: candidate.markerKey,
+                         category: candidate.category.rawValue, day: day, takenAt: epoch,
+                         value: candidate.value, valueText: nil, unit: candidate.unit,
+                         source: LabReportTextImport.sourceId, note: nil, referenceText: nil)
+        }
+        do {
+            try await store.upsertLabMarkers(rows)
+            await repo.refresh()
+            await load()
+            reportSummary = String(localized: "Saved \(rows.count) reviewed readings to your health records.")
+            reportFailed = false
+            logImport("Lab Book PDF: \(rows.count) user-confirmed readings")
+        } catch {
+            reportSummary = String(localized: "Couldn't save the reviewed readings locally.")
+            reportFailed = true
+            logImport("Lab Book PDF save failed")
+        }
+    }
+
+    /// The words for a failed import, with its technical text put in the log.
+    private func said(_ failure: ImportFailure) -> String {
+        logImport("Lab Book failed: \(failure.problem.rawValue) (\(failure.technical))")
+        return ImportProblemText.message(failure.problem, .markers)
+    }
+
     /// Parse a markers CSV (LabMarkerCsvImport) and upsert the readings into the Lab Book
     /// under this device id with the `lab-csv` provenance tag; the daily `lab-book`
     /// projection rides the store's upsert, then a refresh lets Compare/Explore/Coach see
     /// the new markers.
     private func importMarkersCsv(url: URL) {
         csvImporting = true
-        csvSummary = nil
-        csvFailed = false
+        lastNotice = nil
+        lastNoticeFailed = false
         Task {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -238,21 +536,21 @@ struct LabBookView: View {
                                      : LabMarkerCsvImport.parse(data: data)
                 let sourceId = isWhoop ? WhoopBiomarkerExportParser.sourceId : LabMarkerCsvImport.sourceId
                 guard !result.fileTooLarge else {
-                    csvSummary = String(localized: "That file is too large for a markers CSV import.")
-                    csvFailed = true
+                    lastNotice = ImportProblemText.message(.tooLarge, .markers)
+                    lastNoticeFailed = true
                     csvImporting = false
                     return
                 }
                 guard result.importedReadings > 0 else {
-                    csvSummary = String(localized: "No usable rows found. Check the file has date, marker and value columns.")
-                    csvFailed = true
+                    lastNotice = ImportProblemText.message(.nothingUsable, .markers)
+                    lastNoticeFailed = true
                     logImport("Lab Book CSV: no usable rows (\(result.skippedRows) skipped)")
                     csvImporting = false
                     return
                 }
                 guard let store = await repo.storeHandle() else {
-                    csvSummary = String(localized: "Couldn't open the local store.")
-                    csvFailed = true
+                    lastNotice = said(ImportFailure(problem: .storeUnavailable, technical: "store not open"))
+                    lastNoticeFailed = true
                     csvImporting = false
                     return
                 }
@@ -294,13 +592,12 @@ struct LabBookView: View {
                                     ? String(localized: "1 not measured")
                                     : String(localized: "\(result.notMeasured) not measured"))
                 }
-                csvSummary = msg
-                csvFailed = false
+                lastNotice = msg
+                lastNoticeFailed = false
                 logImport("Lab Book CSV: \(result.importedReadings) readings, \(result.distinctMarkers) markers, \(result.skippedRows) rejected")
             } catch {
-                csvSummary = String(localized: "Import failed: \(error.localizedDescription)")
-                csvFailed = true
-                logImport("Lab Book CSV failed: \(error.localizedDescription)")
+                lastNotice = said(ImportFailure(error))
+                lastNoticeFailed = true
             }
             csvImporting = false
         }
@@ -411,7 +708,7 @@ struct LabBookView: View {
 
     private var disclaimerNote: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Lab Book is a private notebook, not a medical service. NOOP stores and lines up the numbers you enter. It doesn't test, read, diagnose, or advise. Your records never leave \(Platform.deviceNounPhrase); there's no account or cloud, so it isn't \"HIPAA-covered.\" Always rely on your doctor or pharmacist to interpret results.")
+            Text("Your health records are a private notebook, not a medical service. NOOP stores and lines up the numbers you confirm. It can recognise text locally for review, but it doesn't test, diagnose, or advise. Your records never leave \(Platform.deviceNounPhrase); there's no account or cloud, so it isn't \"HIPAA-covered.\" Always rely on your doctor or pharmacist to interpret results.")
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -419,7 +716,7 @@ struct LabBookView: View {
                 .buttonStyle(.plain)
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.accent)
-                .accessibilityLabel("Read the full Lab Book note")
+                .accessibilityLabel("Read the full note about your health records")
         }
     }
 
@@ -435,6 +732,30 @@ struct LabBookView: View {
         key.replacingOccurrences(of: "_", with: " ").capitalized
     }
 
+    /// A reading's day in the reader's language and date order ("14. Mai 2026", "May 14, 2026").
+    /// `LabBookFormat.day` stays pinned to English for the coach's tool output; a screen formats here.
+    static func localDay(epoch: Int) -> String {
+        Date(timeIntervalSince1970: TimeInterval(epoch))
+            .formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: AppLanguage.activeLocale))
+    }
+
+    /// A stored `yyyy-MM-dd` day key in the reader's language, read and written in UTC so the day never
+    /// shifts with the device zone (the same reason as `LabBookFormat.dayFromKey`). The raw key when it
+    /// does not parse.
+    static func localDay(key: String) -> String {
+        guard let date = utcDayKeyParser.date(from: key), let utc = TimeZone(identifier: "UTC") else { return key }
+        return date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted,
+                                               locale: AppLanguage.activeLocale, timeZone: utc))
+    }
+
+    private static let utcDayKeyParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
     /// Readings for one marker, oldest-first (the store already returns them sorted by takenAt).
     private func readings(for key: String) -> [LabMarkerRow] {
         markers.filter { $0.markerKey == key }
@@ -448,7 +769,7 @@ struct LabBookView: View {
 
     private func lastTakenCaption(_ row: LabMarkerRow?) -> String {
         guard let row else { return String(localized: "no readings yet") }
-        return String(localized: "last taken \(LabBookFormat.day(row.takenAt))")
+        return String(localized: "last taken \(Self.localDay(epoch: row.takenAt))")
     }
 
     private var detailBinding: Binding<MarkerKeyID?> {
@@ -465,16 +786,37 @@ struct LabBookView: View {
         // Read by category so we cover them all; markers are stored under the strap device id.
         var all: [LabMarkerRow] = []
         for category in LabMarkerCategory.allCases {
-            let rows = (try? await store.labMarkers(deviceId: repo.deviceId, category: category.rawValue)) ?? []
+            let rows = (try? await store.labRecords(deviceId: repo.deviceId, category: category.rawValue)) ?? []
             all.append(contentsOf: rows)
         }
         markers = all.sorted { $0.takenAt < $1.takenAt }
+        #if DEBUG
+        // Screenshot QA of the ratings: `--demo-lab` shows a few blood values, nothing is stored.
+        if ProcessInfo.processInfo.arguments.contains("--demo-lab") {
+            let now = Int(Date().timeIntervalSince1970)
+            func row(_ key: String, _ value: Double, _ unit: String, _ age: Int, _ reference: String? = nil) -> LabMarkerRow {
+                LabMarkerRow(id: "demo-\(key)-\(age)", deviceId: repo.deviceId, markerKey: key, category: "bloodPanel",
+                             day: Repository.localDayKey(Date(timeIntervalSince1970: TimeInterval(now - age * 86_400))),
+                             takenAt: now - age * 86_400, value: value, valueText: nil, unit: unit,
+                             source: "manual", note: nil, referenceText: reference)
+            }
+            markers = [row("ldl", 3.9, "mmol/L", 200), row("ldl", 3.6, "mmol/L", 20), row("hba1c", 36, "mmol/mol", 20),
+                       row("vitamin_d", 42, "nmol/L", 200), row("vitamin_d", 38, "nmol/L", 20),
+                       row("ferritin", 120, "µg/L", 20, "30 - 200"), row("tsh", 2.1, "mIU/L", 20)]
+        }
+        #endif
         loaded = true
     }
 
     private func save(_ drafts: [LabMarkerRow]) async {
         guard !drafts.isEmpty, let store = await repo.storeHandle() else { return }
-        try? await store.upsertLabMarkers(drafts)
+        // A reading typed by hand is the one thing on this page nobody can get back: the page reloads
+        // from the store, so a refused write used to leave the sheet closed and the row simply absent.
+        let kept = (try? await store.upsertLabMarkers(drafts)) != nil
+        if !kept {
+            lastNotice = String(localized: "That reading was not saved. Note the number and try again.")
+            lastNoticeFailed = true
+        }
         await repo.refresh()   // re-resolves the lab-book projection into Compare/Explore/Coach
         await load()
     }
@@ -504,92 +846,6 @@ extension LabMarkerCategory {
         case .appointmentNote: return String(localized: "Notes")
         case .other:           return String(localized: "Custom")
         }
-    }
-}
-
-// MARK: - Shared formatting (decimals from the catalog; UTC day labels)
-
-enum LabBookFormat {
-    /// Format a numeric value with the marker's catalog decimals. A custom (non-catalog) marker has no
-    /// declared precision, so it is shown at its own precision via `plain` rather than a fixed 1 decimal,
-    /// which rounded plateletcrit 0.27 to "0.3" and urine specific gravity 1.020 to "1.0".
-    static func value(_ v: Double, key: String) -> String {
-        guard v.isFinite else { return "—" }
-        guard let decimals = MarkerCatalog.definition(for: key)?.decimals else { return plain(v) }
-        return decimals == 0 ? String(Int(v.rounded())) : String(format: "%.\(decimals)f", v)
-    }
-
-    /// Up to 3 decimals with trailing zeros dropped ("0.27", "1.02", "140"), always with a "." separator
-    /// whatever the device locale (`String(format:)` without a locale is POSIX). A value that rounds to
-    /// zero prints "0", never "-0"; a non-finite value prints "—". Twin: `LabValueFormat.plain` (Android);
-    /// both are pinned by the same expected strings in `LabBookFormatTests` / `LabValueFormatTest`.
-    static func plain(_ v: Double) -> String {
-        guard v.isFinite else { return "—" }
-        var s = String(format: "%.3f", v)
-        while s.hasSuffix("0") { s.removeLast() }
-        if s.hasSuffix(".") { s.removeLast() }
-        return s == "-0" ? "0" : s
-    }
-
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "d MMM yyyy"
-        return f
-    }()
-
-    /// "12 Jun 2026" for a takenAt epoch-seconds value.
-    static func day(_ epoch: Int) -> String {
-        dayFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
-    }
-
-    /// "12 Jun 2026" rendered from a stored `yyyy-MM-dd` day string, LOCATION-INDEPENDENTLY: the day key
-    /// is parsed in UTC and reformatted in UTC, so the history date never shifts with the device zone the
-    /// way `day(takenAt)` (a local render of a stored instant) can near midnight. Falls back to the raw
-    /// string if it doesn't parse.
-    static func dayFromKey(_ day: String) -> String {
-        guard let date = utcKeyFormatter.date(from: day) else { return day }
-        return utcDayFormatter.string(from: date)
-    }
-
-    /// "d MMM yyyy" pinned to UTC, paired with `utcKeyFormatter` so `dayFromKey` round-trips a UTC day.
-    private static let utcDayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")
-        f.dateFormat = "d MMM yyyy"
-        return f
-    }()
-
-    /// The `yyyy-MM-dd` day key the projection uses (LOCAL day of the reading).
-    private static let keyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-    static func dayKey(_ date: Date) -> String { keyFormatter.string(from: date) }
-
-    /// A `yyyy-MM-dd` parser PINNED to UTC, so a day string always maps to the same instant regardless
-    /// of the device zone. The local-zone `keyFormatter` above returns nil for a day whose LOCAL midnight
-    /// is skipped by a DST transition (e.g. Chile/Cuba, 06 Sep) - which used to collapse `noonEpoch` to
-    /// epoch 0 and collide different days on the natural key. UTC never skips midnight.
-    private static let utcKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    /// Epoch seconds of UTC noon on a `yyyy-MM-dd` day — the deterministic, LOCATION-INDEPENDENT `takenAt`
-    /// for CSV-imported readings, so re-importing the same file (even after travel to another zone) upserts
-    /// in place instead of minting a duplicate (natural key deviceId+markerKey+takenAt+source). Pinned to
-    /// UTC so a DST-skipped local midnight can never collapse the key to epoch 0. 0 only for a genuinely
-    /// unparseable day string. History dates render from the stored `day` string, not this takenAt.
-    static func noonEpoch(_ day: String) -> Int {
-        guard let midnight = utcKeyFormatter.date(from: day) else { return 0 }
-        return Int(midnight.timeIntervalSince1970) + 12 * 3600
     }
 }
 
@@ -632,7 +888,9 @@ private struct MarkerDetailView: View {
                 trendSection
                 if !numericReadings.isEmpty { compareSection }
                 historySection
-                Text("These are your own numbers shown back to you. NOOP doesn't decide whether any value is normal, high or low.")
+                Text(NoopVisualStyle.skin == .forge
+                     ? "A rating compares with your report's own range when you typed one in, otherwise with a general adult range. It can differ from your lab's and is no diagnosis. Ask your doctor about a result."
+                     : "These are your own numbers shown back to you. NOOP doesn't decide whether any value is normal, high or low.")
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -759,7 +1017,7 @@ private struct MarkerDetailView: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "plus.circle.fill")
-                Text(signal?.title ?? "Choose a signal")
+                Text(signal?.title ?? String(localized: "Choose a signal"))
                     .font(StrandFont.subhead)
             }
             .foregroundStyle(StrandPalette.accent)
@@ -817,8 +1075,8 @@ private struct MarkerDetailView: View {
                     .foregroundStyle(tint)
             }
             Text(LabBookSignals.insightSentence(markerName: displayName,
-                                                 signalName: signal?.title ?? "the signal",
-                                                 r: c.r))
+                                                 signalName: signal?.title ?? String(localized: "the signal"),
+                                                 r: c.r, clear: SignificanceRule.isClear(c)))
                 .font(StrandFont.subhead)
                 .foregroundStyle(StrandPalette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -854,13 +1112,19 @@ private struct MarkerDetailView: View {
         }
     }
 
+    /// The health store a reading came from; nil for one entered in NOOP.
+    private static func importedFrom(_ row: LabMarkerRow) -> LocalizedStringKey? {
+        guard WhoopStore.healthMarkerSources.contains(row.source) else { return nil }
+        return row.source == "health-connect" ? "From Health Connect" : "From Apple Health"
+    }
+
     private func historyRow(_ row: LabMarkerRow) -> some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(valueLabel(row))
                     .font(StrandFont.number(16))
                     .foregroundStyle(StrandPalette.textPrimary)
-                Text(LabBookFormat.dayFromKey(row.day))
+                Text(LabBookView.localDay(key: row.day))
                     .font(StrandFont.footnote)
                     .foregroundStyle(StrandPalette.textTertiary)
                 if let note = row.note, !note.isEmpty {
@@ -871,15 +1135,22 @@ private struct MarkerDetailView: View {
                 }
             }
             Spacer(minLength: 8)
-            Button(role: .destructive) {
-                Task { await onDelete(row.id) }
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 13))
-                    .foregroundStyle(StrandPalette.statusCritical)
+            // A reading from the phone's health store is changed there; deleting it here would bring it back.
+            if let origin = Self.importedFrom(row) {
+                Text(origin)
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textTertiary)
+            } else {
+                Button(role: .destructive) {
+                    Task { await onDelete(row.id) }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13))
+                        .foregroundStyle(StrandPalette.statusCritical)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Delete this reading")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Delete this reading")
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .combine)
@@ -967,7 +1238,7 @@ enum LabBookSignals {
     }
 
     static func signedR(_ r: Double) -> String {
-        (r >= 0 ? "+" : "−") + String(format: "%.2f", abs(r))
+        (r >= 0 ? "+" : "−") + UnitFormatter.localizedMark(String(format: "%.2f", abs(r)))
     }
 
     static func strengthWord(_ r: Double) -> String {
@@ -987,8 +1258,10 @@ enum LabBookSignals {
 
     /// "When LDL is higher, HRV tends to be lower." — descriptive, no causal language.
     /// Whole-phrase variants per direction so translators never see a stitched verb fragment.
-    static func insightSentence(markerName: String, signalName: String, r: Double) -> String {
-        guard abs(r) >= 0.3 else {
+    /// Whether a relationship is said to be there at all is the app's one rule (`SignificanceRule`, Q53), passed in
+    /// as `clear`; only its direction comes from `r`.
+    static func insightSentence(markerName: String, signalName: String, r: Double, clear: Bool) -> String {
+        guard clear else {
             return String(localized: "Over your readings, \(markerName) and \(signalName.lowercased()) move largely independently. No clear relationship.")
         }
         return r < 0
@@ -1008,9 +1281,9 @@ private struct LabBookDisclaimerView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ScreenScaffold(title: "About Lab Book", subtitle: "A private notebook, not a medical service.") {
+        ScreenScaffold(title: "About your health records", subtitle: "A private notebook, not a medical service.") {
             VStack(alignment: .leading, spacing: NoopMetrics.gap) {
-                bullet(String(localized: "NOOP stores and lines up the numbers you enter yourself. It does not test you, read your results, give medical advice, or diagnose anything."))
+                bullet(String(localized: "NOOP stores and lines up the numbers you confirm yourself. It can recognise text locally for review, but does not give medical advice or diagnose anything."))
                 bullet(String(localized: "Anything you see here (including any side-by-side trend) is your own information shown back to you. It's an association, never a cause, and never a medical finding."))
                 bullet(String(localized: "NOOP never decides whether a value is \"normal,\" \"high,\" or \"low.\" Any reference range shown is exactly what you typed from your own report."))
                 bullet(String(localized: "Your records never leave \(Platform.deviceNounPhrase). There's no account, no cloud, no NOOP server. Because NOOP is an independent app you run yourself (not a healthcare provider), it isn't \"HIPAA-covered,\" and that protection doesn't apply here; the safety comes from the data being local-only and yours."))
@@ -1059,3 +1332,46 @@ private func labBookPreviewRepo() -> Repository {
         .preferredColorScheme(.dark)
 }
 #endif
+
+/// High, in range or low as a small word in a colour that means it.
+struct ForgeLabStatusChip: View {
+    let status: LabRangeStatus
+
+    private var color: Color {
+        switch status {
+        case .inRange: return StrandPalette.statusPositive
+        case .low, .high: return StrandPalette.statusWarningForeground
+        }
+    }
+
+    var body: some View {
+        Group {
+            switch status {
+            case .low: Text("low")
+            case .inRange: Text("in range")
+            case .high: Text("high")
+            }
+        }
+        .font(StrandFont.caption.weight(.semibold))
+        .foregroundStyle(color)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+extension LabBookFormat {
+    /// "range 4.0 to 5.6" or "up to 3.0", whichever bounds the range has, and whose range it is.
+    static func rangeCaption(_ range: LabReferenceRange, key: String, unit: String) -> String? {
+        func mark(_ number: Double) -> String { UnitFormatter.localizedMark(value(number, key: key)) }
+        let text: String
+        switch (range.lower, range.upper) {
+        case let (low?, high?): text = String(localized: "range \(mark(low)) to \(mark(high))")
+        case let (nil, high?): text = String(localized: "up to \(mark(high))")
+        case let (low?, nil): text = String(localized: "from \(mark(low))")
+        case (nil, nil): return nil
+        }
+        return range.origin == .ownReport ? String(localized: "\(text) · your report") : text
+    }
+}
+

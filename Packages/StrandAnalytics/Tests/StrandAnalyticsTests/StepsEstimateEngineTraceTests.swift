@@ -48,6 +48,31 @@ final class StepsEstimateEngineTraceTests: XCTestCase {
         XCTAssertFalse(lines.contains { $0.contains("\u{2014}") })
     }
 
+    /// The trace applies the production counting rule in full: a delta too fast for its interval, a tick the
+    /// strap classed as not walking, and a tick inside a session without footfalls are left out of the total
+    /// exactly as analyzeDay leaves them out.
+    func testTraceTotalFollowsTheFullCountingRule() {
+        let samples = [
+            StepSample(ts: noonUtc, counter: 100, activityClass: 1),
+            StepSample(ts: noonUtc + 60, counter: 150, activityClass: 1),    // 50 walking: kept
+            StepSample(ts: noonUtc + 61, counter: 450, activityClass: 1),    // 300 ticks in 1 s: implausible
+            StepSample(ts: noonUtc + 121, counter: 470, activityClass: 0),   // not walking
+            StepSample(ts: noonUtc + 181, counter: 500, activityClass: 2),   // 30 inside the swim below
+            StepSample(ts: noonUtc + 241, counter: 540, activityClass: 2),   // 40 running: kept
+        ]
+        let swim = [(noonUtc + 150)..<(noonUtc + 200)]
+        let production = AnalyticsEngine.analyzeDay(day: dayUtc, steps: samples, daySteps: samples,
+                                                    stepExclusions: swim, profile: profile).daily.steps
+        XCTAssertEqual(production, 90)
+        let lines = StepsEstimateEngine.rawCounterTrace(
+            daySteps: samples, dayKey: dayUtc, tzOffsetSeconds: 0, ticksPerStep: profile.stepTicksPerStep,
+            excluding: swim)
+        let total = lines.first { $0.hasPrefix("stepsRaw total ") }!
+        XCTAssertTrue(total.contains("rawTicks=90"), total)
+        XCTAssertTrue(total.contains("scaledSteps=\(production!)"), total)
+        XCTAssertTrue(lines.contains { $0.contains("stepsRaw deltas kept=2 dropped=0") }, "\(lines)")
+    }
+
     func testDroppedDeltaIsCountedAndExcluded() {
         // 100 -> 150 (kept, 50) -> 1000 (delta 850 >= 512, DROPPED as a sync-gap) -> 1050 (kept, 50).
         let samples = [step(0, 100), step(60, 150), step(120, 1_000), step(180, 1_050)]

@@ -34,6 +34,8 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.noop.R
+import androidx.glance.LocalSize
+import androidx.glance.appwidget.SizeMode
 import com.noop.ui.MainActivity
 import java.text.DateFormat
 import java.util.Date
@@ -42,11 +44,14 @@ import com.noop.ui.ClockPrefs
 
 /** Compact home-screen widget: Rest, Charge and Effort icon cells plus live HR and strap battery. */
 class NoopCompactGlanceWidget : GlanceAppWidget() {
+    // The real size, so the status line is left out where it would be cut off.
+    override val sizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val snap = runCatching { WidgetSnapshotStore.load(context) }.getOrDefault(WidgetSnapshot())
+        WidgetSnapshotStore.refreshScores(context)
         val dark = WidgetTheme.isDark(context)
-        provideContent { CompactWidgetContent(snap, dark) }
+        val first = WidgetSnapshotStore.first(context)
+        provideContent { CompactWidgetContent(WidgetSnapshotStore.current(first), dark) }
     }
 
     override fun onCompositionError(
@@ -82,9 +87,12 @@ private fun compactEffortColor(dark: Boolean): ColorProvider =
 
 @Composable
 private fun CompactWidgetContent(snap: WidgetSnapshot, dark: Boolean) {
+    val context = androidx.glance.LocalContext.current
     val surface = compactWidgetSurface(dark)
     val textPrimary = compactWidgetTextPrimary(dark)
     val textSecondary = compactWidgetTextSecondary(dark)
+    // The line under the pulse needs its own room; a lower widget leaves it out rather than cutting it in half.
+    val roomForStatus = LocalSize.current.height >= 110.dp
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
@@ -101,25 +109,26 @@ private fun CompactWidgetContent(snap: WidgetSnapshot, dark: Boolean) {
             verticalAlignment = Alignment.Bottom,
         ) {
             CompactScoreCell(
-                label = uiString(R.string.l10n_noop_compact_glance_widget_rest_cbaaa181),
+                label = uiString(R.string.fw_rest),
                 iconRes = R.drawable.ic_widget_rest,
                 pct = snap.restPct,
                 color = snap.restPct?.let { compactBandColor(it, dark) } ?: textSecondary,
-                modifier = GlanceModifier.defaultWeight(),
+                modifier = GlanceModifier.defaultWeight().clickable(openScoreAction(context, "rest")),
             )
             CompactScoreCell(
-                label = uiString(R.string.l10n_noop_compact_glance_widget_charge_49a8cb83),
+                label = uiString(R.string.fw_charge),
                 iconRes = R.drawable.ic_widget_charge,
                 pct = snap.recoveryPct,
                 color = snap.recoveryPct?.let { compactBandColor(it, dark) } ?: textSecondary,
-                modifier = GlanceModifier.defaultWeight(),
+                modifier = GlanceModifier.defaultWeight().clickable(openScoreAction(context, "charge")),
             )
             CompactScoreCell(
-                label = uiString(R.string.l10n_noop_compact_glance_widget_effort_660752e7),
+                label = uiString(R.string.fw_effort),
                 iconRes = R.drawable.ic_widget_effort,
                 pct = snap.effortPct,
+                shown = effortText(snap.effortScore),
                 color = snap.effortPct?.let { compactEffortColor(dark) } ?: textSecondary,
-                modifier = GlanceModifier.defaultWeight(),
+                modifier = GlanceModifier.defaultWeight().clickable(openScoreAction(context, "effort")),
             )
         }
         Spacer(modifier = GlanceModifier.height(6.dp))
@@ -154,16 +163,17 @@ private fun CompactWidgetContent(snap: WidgetSnapshot, dark: Boolean) {
                 style = TextStyle(color = textPrimary, fontSize = 13.sp),
             )
         }
-        Spacer(modifier = GlanceModifier.height(1.dp))
-        Text(
-            text = when {
-                snap.connected -> "Connected"
+        if (roomForStatus) Spacer(modifier = GlanceModifier.height(1.dp))
+        if (roomForStatus) Text(
+            // In the first nights this line says when Charge comes; the empty score alone read as a fault.
+            text = snap.chargeWait(context) ?: when {
+                snap.connected -> uiString(R.string.forge_strap_connected)
                 snap.updatedAtMs > 0L ->
                     java.text.SimpleDateFormat(   // #1821: the reader's chosen clock
                         ClockFormat.hourMinutePattern(ClockPrefs.uses24Hour(androidx.glance.LocalContext.current)),
                         java.util.Locale.getDefault(),
                     ).format(Date(snap.updatedAtMs))
-                else -> "Open NOOP to connect"
+                else -> uiString(R.string.widget_open_to_connect)
             },
             style = TextStyle(color = textSecondary, fontSize = 11.sp),
         )
@@ -175,6 +185,7 @@ private fun CompactScoreCell(
     label: String,
     iconRes: Int,
     pct: Int?,
+    shown: String? = null,
     color: ColorProvider,
     modifier: GlanceModifier = GlanceModifier,
 ) {
@@ -189,7 +200,7 @@ private fun CompactScoreCell(
             colorFilter = ColorFilter.tint(color),
         )
         Text(
-            text = pct?.let { "$it%" } ?: "—",
+            text = shown ?: pct?.let { "$it%" } ?: "—",
             style = TextStyle(color = color, fontSize = 21.sp, fontWeight = FontWeight.Bold),
         )
     }

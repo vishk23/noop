@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
 """Audit user-facing text for translation gaps across both platforms.
 
-Two independent problems, both covered here:
+The gate (`--ci <base>` on every push and pull request, `--strict` before a release) checks every way
+English can reach a translated screen that a static check can see:
 
-1. Hardcoded literals — a `Text("Charge")`-style call that never goes through
-   any localization mechanism at all (Kotlin has no auto-extraction like
-   SwiftUI's LocalizedStringKey, so any literal in a Compose Text/title/label
-   call is unlocalized by construction). Reported as HARDCODED.
-2. Catalog drift — a string IS wired through localization (a SwiftUI
-   LocalizedStringKey, or an Android stringResource key) but a target
-   language's translation is missing from the String Catalog / strings.xml.
-   Reported as MISSING_<LANG>.
+1. Hardcoded literals: a `Text("Charge")`-style call that never goes through any localization mechanism
+   (Kotlin has no auto-extraction like SwiftUI's LocalizedStringKey). Ratcheted per (file, literal) in
+   `Tools/i18n_audit_baseline.json`.
+2. Coverage: every String Catalog entry and every Android string exists in EVERY offered language. The
+   languages are read from `AppLanguageCatalog` (StrandCore) and the generated Android picker
+   (`AppLanguage.kt`), never from a list in this file.
+3. Echoes, per key: a translation equal to the ENGLISH VALUE (not only the key), in every plural, device
+   and substitution variation, single words included. Allowed only by the glossary
+   (`docs/fork/i18n/glossary.json`), by a reasoned entry in `Tools/i18n_allow.json`, or by the backlog
+   (`Tools/i18n_backlog.json`), which may only shrink.
+4. Format placeholders, and Android string resources leaning on edge whitespace.
+5. Stale catalog entries: an entry Xcode marks `stale` must still be referenced from source.
+6. The shared core: `String(localized:)` keys in the core packages need a catalog entry, and plain English
+   sentences there are ratcheted per site in `Tools/i18n_core_baseline.json`.
 
-Target languages: de, es, fr, pt-PT (the focus set). English is the source
-language and is not checked for itself.
-
-Read-only. Prints a report; does not modify any file. Re-runnable, and the
-same logic is meant to be wired into a CI check later (see i18n-coverage.yml)
-so this stops being a manual step.
+Rules, file formats and the translation workflow: `docs/fork/i18n/README.md`.
 
 Usage: python3 Tools/i18n_audit.py [--platform ios|android|all] [--full]
+       python3 Tools/i18n_audit.py --ci BASE_REF | --strict
+       python3 Tools/i18n_audit.py --backlog-export LANG | --glossary-report [LANG] | --prune
 """
 from __future__ import annotations
 
@@ -28,24 +32,117 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
-LANGS = ["de", "es", "fr", "pt-PT"]
-ANDROID_LOCALE_DIRS = {
-    "de": "values-de",
-    "es": "values-es",
-    "fr": "values-fr",
-    "pt-PT": "values-pt-rPT",
-}
 
-# A file's text (or None if absent) at some point in time — either the
-# working tree (`_disk_read`) or a git ref (`ref_reader`). Every scan_*/
-# *_gaps function accepts one so `ci_check` can compute the same violations
-# at HEAD and at `base_ref` and diff the two.
-Reader = Callable[[Path], str | None]
+# ---------------------------------------------------------------------------
+# Offered languages: one source for both platforms
+# ---------------------------------------------------------------------------
+#
+# The audit used to carry its own `LANGS` (five "focus" languages) and gated the other four against a
+# soft ceiling, so Italian, Russian and both Chinese could gain gaps unnoticed until the ceiling broke.
+# The languages the app offers are declared once, in `AppLanguageCatalog`; Android offers the subset its
+# generated picker lists (`Tools/gen_app_languages.py`). Every one of them is hard-checked.
+
+LANGUAGE_CATALOG_PATH = ROOT / "Packages/StrandCore/Sources/StrandCore/AppLanguageCatalog.swift"
+ANDROID_LANGUAGE_PATH = ROOT / "android/app/src/main/java/com/noop/ui/AppLanguage.kt"
+
+
+@dataclass(frozen=True)
+class OfferedLanguage:
+    tag: str                    # BCP-47 tag the picker stores
+    apple: str                  # how the String Catalogs spell it (`zh-Hans` for the tag `zh`)
+    android: str | None         # `values-<qualifier>` qualifier, None for English
+    english_name: str
+    autonym: str = ""
+
+    @property
+    def latin(self) -> bool:
+        """Written in Latin script, judged by the language's own name ("Deutsch" yes, "Русский" no)."""
+        return any(ch.isalpha() and unicodedata.name(ch, "").startswith("LATIN") for ch in self.autonym)
+
+
+def _matching_paren(text: str, open_index: int) -> int:
+    """Index of the `)` closing the `(` at `open_index`, string literals skipped."""
+    depth = 0
+    i = open_index
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < len(text) and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(text)
+
+
+def offered_languages(path: Path = LANGUAGE_CATALOG_PATH) -> list[OfferedLanguage]:
+    """Every language `AppLanguageCatalog.offered` declares, in its order (English first)."""
+    text = path.read_text(encoding="utf-8")
+    start = text.find("static let offered")
+    if start < 0:
+        raise ValueError(f"no `static let offered` in {path}")
+    out: list[OfferedLanguage] = []
+    for match in re.finditer(r"\.init\(", text[start:]):
+        open_index = start + match.end() - 1
+        body = text[open_index + 1:_matching_paren(text, open_index)]
+        args = {name: value for name, value, _nil in
+                re.findall(r'(\w+):\s*(?:"((?:[^"\\]|\\.)*)"|(nil))', body)}
+        if "tag" not in args:
+            continue
+        out.append(OfferedLanguage(
+            tag=args["tag"],
+            apple=args.get("appleCatalogCode") or args["tag"],
+            android=args.get("androidQualifier") or None,
+            english_name=args.get("englishName", args["tag"]),
+            autonym=args.get("autonym", ""),
+        ))
+    if not out:
+        raise ValueError(f"no languages found in {path}; the catalogue's shape changed")
+    return out
+
+
+def android_offered_tags(path: Path = ANDROID_LANGUAGE_PATH) -> list[str] | None:
+    """Tags the generated Android picker offers, or None when there is no Android tree."""
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    begin, end = text.find("BEGIN generated"), text.find("END generated")
+    block = text[begin:end] if 0 <= begin < end else text
+    return re.findall(r'^\s*[A-Z][A-Z0-9_]*\("([^"]+)"', block, re.M)
+
+
+def _language_tables() -> tuple[list[OfferedLanguage], dict[str, str], str | None]:
+    try:
+        offered = offered_languages()
+    except (OSError, ValueError) as error:
+        return [], {}, str(error)
+    android_tags = android_offered_tags()
+    android_dirs = {
+        lang.apple: f"values-{lang.android}"
+        for lang in offered
+        if lang.android and android_tags is not None and lang.tag in android_tags
+    }
+    return offered, android_dirs, None
+
+
+OFFERED, ANDROID_LOCALE_DIRS, LANGUAGE_ERROR = _language_tables()
+#: Every offered target language, as the String Catalogs spell it, in the catalogue's order.
+LANGS = [lang.apple for lang in OFFERED if lang.tag != "en"]
+LANGUAGE_NAMES = {lang.apple: lang.english_name for lang in OFFERED}
+#: Languages in Latin script. An echo there must match the English case for case (German capitalises its
+#: nouns, so "1 Minute" for "1 minute" is a translation); elsewhere case is ignored ("sauna" in ru is English).
+LATIN_LANGS = {lang.apple for lang in OFFERED if lang.latin}
 
 # Strings that are legitimately identical across all languages (symbols,
 # format-only placeholders, brand name, units) — mirrors the exclude
@@ -214,6 +311,13 @@ def _brace_is_transparent(text: str, brace_idx: int, span_start: int) -> bool:
     return False
 
 
+#: A literal that is the first argument of these calls is a key, not copy: `StudioText.t` reads the shared
+#: catalogue through the core, and the JSON accessors name a field of a core view model.
+_CATALOGUE_OR_FIELD_CALL = re.compile(
+    r"(?:\bStudioText\.t|\.(?:optString|optJSONObject|optJSONArray|optInt|optLong|optDouble|optBoolean|"
+    r"getString|getInt|getJSONObject|getJSONArray|has|isNull|str|int|dbl|bool))\(\s*\Z")
+
+
 def _extract_literals(text: str, start: int, end: int) -> list[tuple[int, str]]:
     """(offset, content) for every literal directly reachable within
     text[start:end] — descending transparently through `(`/`[` and through
@@ -222,7 +326,9 @@ def _extract_literals(text: str, start: int, end: int) -> list[tuple[int, str]]:
     nearest preceding non-whitespace token is `+`: string concatenation
     (typically `uiString(R.string.x) + "hardcoded suffix"`) is a real but
     DIFFERENT, larger bug (partial localization via an engineered prefix) —
-    deliberately out of scope here, tracked separately."""
+    deliberately out of scope here, tracked separately. Also skips a literal
+    that is a whole subscript key (`labels["errorTitle"]`): it names a word
+    the shared core already translated, it is not shown itself."""
     out: list[tuple[int, str]] = []
     i = start
     while i < end:
@@ -232,7 +338,15 @@ def _extract_literals(text: str, start: int, end: int) -> list[tuple[int, str]]:
             prev = i - 1
             while prev >= start and text[prev].isspace():
                 prev -= 1
-            if prev < start or text[prev] != "+":
+            after = j
+            while after < end and text[after].isspace():
+                after += 1
+            is_key = prev >= start and text[prev] == "[" and after < len(text) and text[after] == "]"
+            # A catalogue key read through `StudioText.t` (the core's `l10n.format`, checked to exist by
+            # `Tools/check_studio_parity.py`), or a field name of a core view model (`optString("title")`):
+            # neither is shown as written.
+            is_key = is_key or _CATALOGUE_OR_FIELD_CALL.search(text, max(0, i - 48), i) is not None
+            if (prev < start or text[prev] != "+") and not is_key:
                 out.append((i, text[i + 1:j - 1]))
             i = j
             continue
@@ -274,11 +388,19 @@ ANDROID_DIRS = [
 # `Snackbar(`/`TopAppBar(` do not currently appear anywhere in this codebase;
 # kept for whatever future call sites use them, since `Text(` always does
 # take its content as the first argument here.
-ANDROID_CALL_PATTERN = re.compile(r"\b(?:Text|Snackbar|TopAppBar|setContentTitle|setContentText)\s*\(")
-ANDROID_KWARG_PATTERN = re.compile(r"\b(?:title|label|text|contentDescription|placeholder)\s*=\s*")
-ANDROID_UI_STRING_PATTERN = re.compile(
-    r"\buiString\s*\(\s*R\.string\.([A-Za-z_][A-Za-z0-9_]*)"
-)
+# The Compose constructors whose FIRST argument is copy. The second group is this fork's own:
+# `SectionHeader("Night detail", …)` is how every Forge screen writes its section titles, and
+# none of them was visible here, so 32 headings on Health, Sleep, Stress, Insights, Compare and
+# Workouts shipped in English on every device while this gate printed OK. Only components whose
+# first argument is the copy are listed, because that is all `record` reads.
+ANDROID_CALL_PATTERN = re.compile(r"\b(?:Text|Snackbar|TopAppBar|setContentTitle|setContentText"
+                                  r"|SectionHeader|ToggleRow|LinkRow|SettingRow|SettingsCard"
+                                  r"|PageTitle|Hosted)\s*\(")
+# `overline` and `trailing` are the two lines a `SectionHeader` carries beside its title. Adding
+# them is not tidiness: with only the titles translated, a German phone showed a German heading
+# over an English overline, which reads worse than leaving both alone.
+ANDROID_KWARG_PATTERN = re.compile(
+    r"\b(?:title|label|text|contentDescription|placeholder|overline|trailing)\s*=\s*")
 
 # `contentDescription = <expr>` is UI accessibility text wherever it is ASSIGNED. Unlike the general
 # kwargs it most often sits inside a `Modifier.semantics { }` lambda, whose `{` is NOT an argument
@@ -430,14 +552,13 @@ def _visible_val_initializer(
 _PRECEDED_BY_ARG_BOUNDARY = re.compile(r"[(,]\s*\Z")
 
 
-def scan_android(read: Reader | None = None) -> list[tuple[str, int, str]]:
-    read = read or _disk_read
+def scan_android() -> list[tuple[str, int, str]]:
     findings = []
     for base in ANDROID_DIRS:
         if not base.exists():
             continue
         for path in sorted(base.rglob("*.kt")):
-            raw = read(path) or ""
+            raw = path.read_text(encoding="utf-8", errors="replace")
             text = _mask_comments(raw)
             seen: set[int] = set()
 
@@ -487,77 +608,97 @@ def scan_android(read: Reader | None = None) -> list[tuple[str, int, str]]:
     return findings
 
 
-def android_ui_string_concatenations(
-    read: Reader | None = None,
-) -> list[tuple[str, int, str]]:
-    """Localized Android resources immediately concatenated with another value.
-
-    Literal tails expose only the prefix to translators; dynamic tails also fix the
-    sentence order in Kotlin instead of letting a locale's positional format control
-    it. Both forms must be represented by one complete formatted resource.
-    """
-    read = read or _disk_read
-    findings: list[tuple[str, int, str]] = []
-    for base in ANDROID_DIRS:
-        if not base.exists():
-            continue
-        for path in sorted(base.rglob("*.kt")):
-            raw = read(path) or ""
-            text = _mask_comments(raw)
-            for match in ANDROID_UI_STRING_PATTERN.finditer(text):
-                open_paren = text.find("(", match.start(), match.end())
-                depth = 1
-                close_paren = open_paren + 1
-                while close_paren < len(text) and depth:
-                    if text[close_paren] == '"':
-                        close_paren = _skip_string_literal(text, close_paren)
-                        continue
-                    if text[close_paren] == "(":
-                        depth += 1
-                    elif text[close_paren] == ")":
-                        depth -= 1
-                        if depth == 0:
-                            break
-                    close_paren += 1
-                cursor = close_paren + 1
-                while cursor < len(text) and text[cursor].isspace():
-                    cursor += 1
-                if cursor >= len(text) or text[cursor] != "+":
-                    continue
-                findings.append((
-                    path.relative_to(ROOT).as_posix(),
-                    text.count("\n", 0, match.start()) + 1,
-                    match.group(1),
-                ))
-    return findings
-
-
 # Keys that are deliberately identical in every language, so their absence from a locale file is not
-# a gap. ONE definition: both the hard-gated focus locales and the #844 discovered ones subtract this,
-# and a second copy would let the two paths disagree the moment anyone adds a key here.
+# a gap. ONE definition, so the coverage gate and the per-key model below cannot disagree.
 ANDROID_EXEMPT_KEYS = {"app_name"}  # brand name
 
+ANDROID_RES = ROOT / "android/app/src/main/res"
+ANDROID_CATALOG = "android/app/src/main/res"
+#: Suffix of the score names in the app language (`strings_score_names.xml`, commit 049de67). A locale
+#: needs them only when it carries its own score-name table; without one the English names are the
+#: owner's default, not a gap (decision E2 in docs/fork/I18N_CI_PLAN.md).
+NATIVE_SUFFIX = "__native"
 
-def android_strings_xml_gaps(read: Reader | None = None) -> dict[str, set[str]]:
-    """Keys present in the base values/strings.xml but missing from an
-    existing values-<locale>/strings.xml. (Doesn't invent missing locale dirs —
-    see the audit summary for languages with NO directory at all.)"""
-    read = read or _disk_read
-    base_path = ROOT / "android/app/src/main/res/values/strings.xml"
-    # <plurals> count too: converting a hand-rolled singular/plural PAIR into one <plurals> would
-    # otherwise DROP those keys out of this gate's view entirely, so a locale could silently lose them —
-    # fixing the plural model must not open a coverage hole (see #540 for the same class of blind spot).
-    base_keys = set(re.findall(r'<(?:string|plurals) name="([^"]+)"', read(base_path) or ""))
+
+def android_translatable_base_keys(path: Path) -> set[str]:
+    """String and plural keys Android actually offers to locale resources."""
+    root = ET.parse(path).getroot()
+    return {
+        item.attrib["name"]
+        for item in root
+        if item.tag in {"string", "plurals"} and "name" in item.attrib
+        and item.attrib.get("translatable") != "false"
+    }
+
+
+@dataclass(frozen=True)
+class AndroidEntry:
+    file: str                   # file name inside the values folder, e.g. "strings.xml"
+    tag: str                    # string | plurals | string-array
+    forms: dict                 # variation -> text ("" for a string, "plural.<q>", "item.<i>")
+
+
+def android_entries(folder: Path) -> dict[str, AndroidEntry]:
+    """Every translatable string, plural and string array in one `values*` folder, all files merged.
+
+    Android merges every XML file of a folder, so reading only `strings.xml` (as this audit once did)
+    left `steps_view.xml` and the score-name table unchecked in every locale.
+    """
+    out: dict[str, AndroidEntry] = {}
+    for path in sorted(folder.glob("*.xml")):
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+        for node in root:
+            name = node.attrib.get("name")
+            if not name or node.tag not in {"string", "plurals", "string-array"}:
+                continue
+            if node.attrib.get("translatable") == "false":
+                continue
+            if node.tag == "string":
+                forms = {"": "".join(node.itertext())}
+            elif node.tag == "plurals":
+                forms = {f"plural.{item.attrib.get('quantity', '')}": "".join(item.itertext())
+                         for item in node.findall("item")}
+            else:
+                forms = {f"item.{index}": "".join(item.itertext())
+                         for index, item in enumerate(node.findall("item"))}
+            out[name] = AndroidEntry(path.name, node.tag, forms)
+    return out
+
+
+def _android_base() -> dict[str, AndroidEntry]:
+    base = ROOT / "android/app/src/main/res/values"
+    return android_entries(base) if (base / "strings.xml").is_file() else {}
+
+
+def android_required_keys(base: dict[str, AndroidEntry], locale: dict[str, AndroidEntry]) -> set[str]:
+    """Base keys a locale must carry. `__native` score names only when the locale has its own table."""
+    has_native_table = any(name.endswith(NATIVE_SUFFIX) for name in locale)
+    return {
+        name for name in base
+        if name not in ANDROID_EXEMPT_KEYS and (has_native_table or not name.endswith(NATIVE_SUFFIX))
+    }
+
+
+def android_strings_xml_gaps() -> dict[str, set[str]]:
+    """Per offered Android language: base keys missing from its `values-<qualifier>/` folder.
+
+    A missing Android string falls back to English at run time without any warning, so this is the
+    Android half of the coverage gate. Every XML file of the folder counts, not only `strings.xml`.
+    """
+    base = _android_base()
+    if not base:
+        return {}   # no Android tree in this checkout: nothing to compare
     gaps: dict[str, set[str]] = {}
-    for lang in LANGS:
-        locale_dir = ANDROID_LOCALE_DIRS[lang]
-        lang_path = ROOT / f"android/app/src/main/res/{locale_dir}/strings.xml"
-        lang_text = read(lang_path)
-        if lang_text is None:
+    for lang, locale_dir in ANDROID_LOCALE_DIRS.items():
+        folder = ROOT / "android/app/src/main/res" / locale_dir
+        if not (folder / "strings.xml").exists():
             gaps[lang] = {"<entire %s/ directory is missing>" % locale_dir}
             continue
-        lang_keys = set(re.findall(r'<(?:string|plurals) name="([^"]+)"', lang_text))
-        missing = (base_keys - ANDROID_EXEMPT_KEYS) - lang_keys
+        locale = android_entries(folder)
+        missing = android_required_keys(base, locale) - set(locale)
         if missing:
             gaps[lang] = missing
     return gaps
@@ -592,64 +733,46 @@ def android_edge_whitespace() -> dict[str, list[str]]:
 ANDROID_FORMAT_PATTERN = re.compile(r"%[1-9]\d*\$[-+0 #,(]*\d*(?:\.\d+)?([sdif])")
 
 
-def android_format_gaps(read: Reader | None = None) -> dict[str, list[str]]:
-    """Resource keys whose translated Formatter arguments differ from English."""
-    read = read or _disk_read
-    paths = {
-        "en": ROOT / "android/app/src/main/res/values/strings.xml",
-        **{
-            lang: ROOT / f"android/app/src/main/res/{ANDROID_LOCALE_DIRS[lang]}/strings.xml"
-            for lang in LANGS
-        },
-    }
+def android_format_gaps() -> dict[str, list[str]]:
+    """Resource keys whose translated Formatter arguments differ from English, per offered language.
+
+    A placeholder the translation drops or invents is a crash or a wrong number at run time, so this
+    holds every offered language at zero, not only a focus set.
+    """
+    base = _android_base()
+    if not base:
+        return {}
+
     def signature(value: str) -> list[str]:
         return sorted(ANDROID_FORMAT_PATTERN.findall(value))
 
-    values: dict[str, dict[str, str]] = {}
-    plural_items: dict[str, dict[str, list[str]]] = {}
-    for lang, path in paths.items():
-        text = read(path)
-        if text is None:
-            continue
-        root = ET.fromstring(text)
-        entries = {node.attrib["name"]: node.text or "" for node in root.findall("string")}
-        items_by_key: dict[str, list[str]] = {}
-        # <plurals> carry their format args on the <item> CHILDREN, so a plain findall("string") leaves
-        # every plural's placeholders unchecked.
-        #
-        # Compare ONE REPRESENTATIVE form across languages, never the concatenated set: the signature is a
-        # MULTISET, so folding would make it depend on how many quantity categories a language HAS —
-        # Polish (one/few/many/other) would read as a format mismatch against English (one/other) purely
-        # for having more forms, and this gate would reject the very thing <plurals> exist to support.
-        # `other` is the CLDR fallback every language defines, so it is the stable representative.
-        # A dropped placeholder in a NON-representative form is caught by the intra-plural check below.
-        for node in root.findall("plurals"):
-            items = node.findall("item")
-            texts = [i.text or "" for i in items]
-            rep = next((i.text or "" for i in items if i.attrib.get("quantity") == "other"),
-                       texts[0] if texts else "")
-            entries[node.attrib["name"]] = rep
-            items_by_key[node.attrib["name"]] = texts
-        values[lang] = entries
-        plural_items[lang] = items_by_key
+    def representative(entry: AndroidEntry) -> str:
+        # Compare ONE representative form across languages, never the concatenated set: the signature is a
+        # MULTISET, so folding would make it depend on how many quantity categories a language HAS (Polish
+        # one/few/many/other against English one/other). `other` is the CLDR fallback every language has.
+        if entry.tag == "plurals":
+            return entry.forms.get("plural.other", next(iter(entry.forms.values()), ""))
+        return "".join(entry.forms.values())
 
     gaps: dict[str, list[str]] = {}
-    for lang in LANGS:
-        if lang not in values:
+    for lang, locale_dir in ANDROID_LOCALE_DIRS.items():
+        folder = ROOT / "android/app/src/main/res" / locale_dir
+        if not folder.is_dir():
             continue
-        mismatched = [
-            key for key, source in values["en"].items()
-            if signature(source) != signature(values[lang].get(key, ""))
-        ]
-        # Every quantity form of ONE plural must carry the same placeholders as its siblings. This is a
-        # within-language invariant, so it stays correct no matter how many categories the language has —
-        # it catches the "translator dropped %1$d from just the `one` form" case that the representative
-        # comparison above cannot see.
-        for key, texts in plural_items.get(lang, {}).items():
-            if len({tuple(signature(x)) for x in texts}) > 1 and key not in mismatched:
+        locale = android_entries(folder)
+        mismatched = []
+        for key, entry in locale.items():
+            source = base.get(key)
+            if source is None:
+                continue
+            if signature(representative(source)) != signature(representative(entry)):
+                mismatched.append(key)
+            # Every quantity form of ONE plural must carry the same placeholders as its siblings: catches
+            # the translator who dropped %1$d from just the `one` form, which the comparison above cannot.
+            elif entry.tag == "plurals" and len({tuple(signature(x)) for x in entry.forms.values()}) > 1:
                 mismatched.append(key)
         if mismatched:
-            gaps[lang] = mismatched
+            gaps[lang] = sorted(mismatched)
     return gaps
 
 
@@ -671,13 +794,28 @@ CATALOGS = [
         ROOT / "NOOPWatchComplications/Localizable.xcstrings",
     ),
     (
-        [ROOT / "Strand", ROOT / "StrandiOS", ROOT / "StrandiOSShared", ROOT / "StrandiOSWidgets"],
+        [ROOT / "Strand", ROOT / "StrandiOS", ROOT / "StrandiOSShared"],
         ROOT / "Strand/Resources/Localizable.xcstrings",
+    ),
+    (
+        [ROOT / "StrandiOSWidgets", ROOT / "StrandiOSShared"],
+        ROOT / "StrandiOSWidgets/Localizable.xcstrings",
     ),
 ]
 
+# The SwiftUI constructors that localize their first argument, plus this fork's own components that
+# do the same. The second group is not decoration: `ForgeListGroup`, `ForgeLinkRow` and the rest take
+# `LocalizedStringKey`, Xcode extracts their literals like any other, and this audit could not see a
+# single one of them. A whole new screen (the four project pages) therefore shipped with 55 literals
+# that had no catalog entry at all, in English on every device, while this gate printed OK — the
+# "a gate must be able to fail on the change that caused it" rule, one layer down: the gate could not
+# see the call shape the fork writes its screens in.
 SWIFT_CALL_START_PATTERN = re.compile(
-    r"\b(?:Text|Button|Label|Toggle|Menu|Picker|ProgressView|SectionHeader)\s*\("
+    r"\b(?:Text|Button|Label|Toggle|Menu|Picker|ProgressView|SectionHeader"
+    r"|ForgeListGroup|ForgeLinkRow|ForgeActionRow|ForgeActionLabel|ForgeToggleRow|ForgeFactRow"
+    r"|ForgeValueTile|ForgeEffectRow|ForgeFilterChip|ForgeTileRow|ForgeSectionHeading|ScreenScaffold"
+    r"|ComingSoon|DataPendingNote|TextField|SecureField"
+    r")\s*\("
     r"|"
     r"\.(?:navigationTitle|confirmationDialog|alert|accessibilityLabel|help)\s*\("
     r"|"
@@ -688,172 +826,6 @@ SWIFT_CALL_START_PATTERN = re.compile(
     # `String(format:)`/`String(describing:)` out, which are not copy.
     r"\bString\s*\((?=\s*localized:)"
 )
-
-# Project-custom call sites that carry copy, discovered rather than listed.
-#
-# SWIFT_CALL_START_PATTERN above enumerates SwiftUI's own views plus the handful of ours somebody
-# remembered to add. Anything else taking a `LocalizedStringKey` is invisible to it, and invisibility
-# here is not cosmetic: the literal never reaches `scan_ios`, so nothing checks that it has a catalog
-# entry, and SwiftUI renders the key itself. The copy ships in English in every locale with this gate
-# green, sitting between neighbours that are translated.
-#
-# That is how PR #2530 came to add `DataPendingNote(title: "Updating last night's sleep…")` with no
-# catalog entry at all, while its author had diligently written the Android half in all eight locales.
-# `DataPendingNote` simply was not on the list.
-#
-# Discovery, not a longer list, because a list is the thing that goes stale: a new view with a
-# `LocalizedStringKey` parameter is covered the day it is written, which is the same reason
-# `shipped_apple_langs` reads locales out of the catalog instead of a constant.
-SWIFT_TYPE_DECL_PATTERN = re.compile(r"\b(?:struct|enum|(?:final\s+)?class)\s+(\w+)")
-SWIFT_LSK_PROPERTY_PATTERN = re.compile(r"\b(?:let|var)\s+(\w+)\s*:\s*LocalizedStringKey")
-SWIFT_FUNC_DECL_PATTERN = re.compile(r"\bfunc\s+(\w+)\s*(?:<[^>\n]*>)?\s*\(")
-
-
-def _swift_paren_span_end(text: str, start: int) -> int:
-    """Index just past the `)` closing the list opened before `start`.
-
-    Distinct from `_swift_argument_span_end`, which stops at the first top-level comma because its
-    callers want the FIRST argument. A declaration has to be read whole: `row(icon: String, label:
-    LocalizedStringKey)` puts the type that matters after a comma, so the first-argument span misses
-    it and the function is never discovered. That mistake made this discovery silently find only
-    types, which the tests caught.
-    """
-    depth = 1
-    i = start
-    while i < len(text) and depth:
-        ch = text[i]
-        if ch == '"':
-            i = _skip_swift_string_literal(text, i)
-            continue
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        i += 1
-    return i
-
-
-def _mask_swift_comments(text: str) -> str:
-    """`text` with Swift comment bodies blanked, same length so offsets stay valid.
-
-    The Android path has masked comments since #540; the Apple path never did, and a quoted phrase in a
-    comment reads exactly like copy. Three findings came from prose: a `//` note explaining that
-    `"\\r\\nW" != "W"`, and two `///` comments quoting "the newest row with any recovery score" to say
-    what the code deliberately does NOT anchor on.
-    
-    The second pair is the instructive one. The comment reads "today's row (not "the newest row ...")",
-    and `row` is a discovered call name, so `row (` matched and the quoted phrase inside became its first
-    argument. Masking is the fix rather than tightening that pattern, because prose can contain any call
-    shape at all.
-
-    Separate from `_mask_comments` because that one uses the Kotlin literal skipper. Swift raw strings
-    (`#"..."#`) and multi-line `\"\"\"` literals need the Swift-aware one, or a `//` inside such a
-    literal would be blanked as a comment.
-    """
-    out = list(text)
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            i = _skip_swift_string_literal(text, i)
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                out[i] = " "
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            depth = 1
-            out[i] = out[i + 1] = " "
-            i += 2
-            while i < n and depth:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    out[i] = out[i + 1] = " "
-                    i += 2
-                    continue
-                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    out[i] = out[i + 1] = " "
-                    i += 2
-                    continue
-                if text[i] != "\n":
-                    out[i] = " "
-                i += 1
-            continue
-        i += 1
-    return "".join(out)
-
-
-def _swift_debug_spans(text: str) -> list[tuple[int, int]]:
-    """Byte ranges of `#if DEBUG` ... `#endif`, which are not shipped copy.
-
-    A `#Preview` lives inside one of these, and its fixture data reads exactly like copy: the skin-temp
-    preview passes `note: "Luteal range - temperature is running above your baseline."` into an engine
-    result. Auditing it would demand a catalog entry for a sentence no wearer can ever see, and pass the
-    demand on to every translator.
-
-    This matters more once custom call sites are discovered, because the literal scan descends
-    transparently through `(`, so a preview's nested initialiser argument becomes reachable from the
-    outer view's span. `test_home_i18n` caught exactly that and was right to.
-
-    Nesting is counted, so an inner `#if os(iOS)` does not end the region early.
-    """
-    spans: list[tuple[int, int]] = []
-    for m in re.finditer(r"^[ \t]*#if\s+DEBUG\b", text, re.MULTILINE):
-        depth = 1
-        i = m.end()
-        for token in re.finditer(r"^[ \t]*#(if|endif)\b", text[m.end():], re.MULTILINE):
-            depth += 1 if token.group(1) == "if" else -1
-            if depth == 0:
-                i = m.end() + token.end()
-                break
-        else:
-            i = len(text)
-        spans.append((m.start(), i))
-    return spans
-
-
-def swift_localized_key_call_names(read: "Reader | None" = None) -> frozenset[str]:
-    """Every name whose call site can carry `LocalizedStringKey` copy.
-
-    Two shapes reach a call site. A type with a stored `LocalizedStringKey` property gets it through
-    the memberwise init, so the name to watch is the TYPE (`DataPendingNote(title:)`). A function with
-    such a parameter is called by its own name (`field(_ label:)`). A computed `var x: LocalizedStringKey`
-    on an enum yields its enum name too, which is harmless: the pattern then looks for a call that does
-    not exist and finds nothing.
-
-    Takes `read` so the base-ref scan discovers the names as they were AT that ref. Using the current
-    set against base-ref sources would report a newly added view's literals on both sides and the
-    regression gate would cancel them out, which is the one way this check could quietly do nothing.
-    """
-    read = read or _disk_read
-    names: set[str] = set()
-    for dirs, _catalog_path in CATALOGS:
-        for base in dirs:
-            if not base.exists():
-                continue
-            for path in sorted(base.rglob("*.swift")):
-                text = read(path) or ""
-                if "LocalizedStringKey" not in text:
-                    continue
-                for m in SWIFT_LSK_PROPERTY_PATTERN.finditer(text):
-                    prior = [d for d in SWIFT_TYPE_DECL_PATTERN.finditer(text) if d.start() < m.start()]
-                    if prior:
-                        names.add(prior[-1].group(1))
-                for m in SWIFT_FUNC_DECL_PATTERN.finditer(text):
-                    if "LocalizedStringKey" in text[m.end():_swift_paren_span_end(text, m.end())]:
-                        names.add(m.group(1))
-    return frozenset(names)
-
-
-def swift_custom_call_pattern(names: "frozenset[str] | set[str]") -> "re.Pattern[str] | None":
-    """An alternation matching `Name(` for each discovered name, or None when there are none."""
-    if not names:
-        return None
-    return re.compile(r"\b(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")\s*\(")
-
 
 # A computed property that RETURNS user-facing copy as a `String`, e.g.
 # `var label: String { ... }` on a screen's scope/mode enum.
@@ -875,8 +847,12 @@ def swift_custom_call_pattern(names: "frozenset[str] | set[str]") -> "re.Pattern
 # Deliberately narrow. It matches only property names that ARE copy (label, title,
 # caption, subtitle) and only literals that are returned, so the many String
 # helpers that build keys, symbol names, trace tokens and log lines stay out.
+# `LocalizedStringResource` is beside `String` here for the same reason: it IS the sanctioned type,
+# but a literal returned as one still needs a catalog entry to render in anything but English, and the
+# entry only appears when somebody builds in Xcode. The settings search catalogue returns its page
+# subtitles this way, and the Project page's one shipped as English under a German heading.
 SWIFT_COPY_PROPERTY_PATTERN = re.compile(
-    r"\bvar\s+\w*(?:label|title|caption|subtitle)\w*\s*:\s*String\s*\{",
+    r"\bvar\s+\w*(?:label|title|caption|subtitle)\w*\s*:\s*(?:String|LocalizedStringResource)\s*\{",
     re.IGNORECASE,
 )
 
@@ -942,7 +918,7 @@ def _swift_argument_span_end(text: str, start: int) -> int:
     return i
 
 
-def swift_string_literals(text: str, extra_pattern: "re.Pattern[str] | None" = None):
+def swift_string_literals(text: str):
     """Yield (offset, literal contents) for every literal directly reachable
     in a localized SwiftUI call's FIRST argument — descends transparently
     through `(`/`[` (so `cond ? "a" : "b"` and nested calls are visible) but
@@ -956,39 +932,59 @@ def swift_string_literals(text: str, extra_pattern: "re.Pattern[str] | None" = N
     non-localizing `Text<S: StringProtocol>` overload, so it was always
     English regardless of device language (#540).
     """
-    patterns = [SWIFT_CALL_START_PATTERN]
-    if extra_pattern is not None:
-        patterns.append(extra_pattern)
-    seen: set[int] = set()
-    for pattern in patterns:
-        for match in pattern.finditer(text):
-            open_paren = match.end() - 1
-            end = _swift_argument_span_end(text, open_paren + 1)
-            i = open_paren + 1
-            while i < end:
-                ch = text[i]
-                if ch == '"':
-                    j = _skip_swift_string_literal(text, i)
-                    if i not in seen:
-                        seen.add(i)
-                        yield i, text[i + 1:j - 1]
-                    i = j
-                    continue
-                if ch == "{":
-                    depth = 1
-                    i += 1
-                    while i < end and depth:
-                        c2 = text[i]
-                        if c2 == '"':
-                            i = _skip_swift_string_literal(text, i)
-                            continue
-                        if c2 in "({[":
-                            depth += 1
-                        elif c2 in ")}]":
-                            depth -= 1
-                        i += 1
-                    continue
+    for match in SWIFT_CALL_START_PATTERN.finditer(text):
+        open_paren = match.end() - 1
+        end = _swift_argument_span_end(text, open_paren + 1)
+        i = open_paren + 1
+        while i < end:
+            ch = text[i]
+            if ch == '"':
+                j = _skip_swift_string_literal(text, i)
+                yield i, text[i + 1:j - 1]
+                i = j
+                continue
+            if ch == "{":
+                depth = 1
                 i += 1
+                while i < end and depth:
+                    c2 = text[i]
+                    if c2 == '"':
+                        i = _skip_swift_string_literal(text, i)
+                        continue
+                    if c2 in "({[":
+                        depth += 1
+                    elif c2 in ")}]":
+                        depth -= 1
+                    i += 1
+                continue
+            i += 1
+
+
+# A named argument that IS copy. `swift_string_literals` deliberately reads only a call's first
+# argument, which is right for `Text(...)` and wrong for every row component in this fork: the
+# `subtitle:` under a title is a sentence the wearer reads, and it was invisible here. Matched by
+# argument name rather than by component, for the same reason `SWIFT_COPY_PROPERTY_PATTERN` matches
+# property names: these words mean copy wherever they appear, and only literals are yielded, so a
+# computed subtitle stays out.
+# `detail:` is deliberately NOT here: in this codebase it is the word for a diagnostic payload
+# (`CircadianTrace.rejectedLine(detail:)`, `OuraSyncProgress(detail:)`), and reporting those as
+# untranslated copy would put lines nobody reads into the baseline beside lines somebody does.
+COPY_ARGUMENT_PATTERN = re.compile(r"\b(?:subtitle|note|caption|footnote|line|blurb):\s*\"")
+
+
+def swift_copy_argument_literals(text: str):
+    """Yield (offset, literal) for a literal handed to a copy-named argument.
+
+    Reads the literal directly after the colon and no further. A conditioned subtitle
+    (`subtitle: canWrite ? "The long way…" : "A redacted file…"`) is therefore still invisible here;
+    reading the whole argument span instead was tried and pulled in half of `CoachSemanticMemory`,
+    where `text:` and `note:` build prompts rather than copy. Narrow and silent beats wide and noisy:
+    the ternary case is listed in the project pages' own test instead.
+    """
+    for match in COPY_ARGUMENT_PATTERN.finditer(text):
+        i = match.end() - 1
+        j = _skip_swift_string_literal(text, i)
+        yield i, text[i + 1:j - 1]
 
 
 def swift_returned_copy_literals(text: str):
@@ -1044,6 +1040,52 @@ def swift_returned_copy_literals(text: str):
                 if depth == 0:
                     break
             i += 1
+
+
+# `#Preview { … }`, the old `PreviewProvider`, and a harness struct named for what it is: this tree
+# has `StressPreviewHarness: View`, whose sample tiles read "54 bpm" and "low-stress days · 30d".
+#
+# Deliberately NOT every `View` with "Preview" in its name. Six of those are shipped screens whose
+# subject happens to be a preview — `TrainingRoutineImportPreviewView`, `GoalSessionPreviewNote`,
+# `OnboardingPreview` — and masking them would quietly shrink this gate instead of sharpening it.
+PREVIEW_START_PATTERN = re.compile(
+    r"#Preview\b[^{\n]*\{"
+    r"|struct\s+\w*\s*:\s*PreviewProvider\b"
+    r"|struct\s+\w*PreviewHarness\w*\s*:")
+
+
+def mask_swift_previews(text: str) -> str:
+    """`text` with the body of every `#Preview { ... }` and `PreviewProvider` blanked out.
+
+    Preview copy never reaches a device, so flagging it buys nothing and costs the gate its
+    credibility: of the first findings the widened patterns above produced, a handful were sample
+    strings like `n = 12` and `<day> · <source> · <state>`, written to make a canvas legible. A
+    baseline full of those is a baseline nobody reads.
+    """
+    out = list(text)
+    for match in PREVIEW_START_PATTERN.finditer(text):
+        i = text.find("{", match.start())
+        if i < 0:
+            continue
+        depth, j = 0, i
+        n = len(text)
+        while j < n:
+            ch = text[j]
+            if ch == '"':
+                nxt = _skip_swift_string_literal(text, j)
+                for k in range(j, min(nxt, n)):
+                    if out[k] != "\n":
+                        out[k] = " "
+                j = nxt
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+    return "".join(out)
 
 
 def swift_catalog_pattern(literal: str) -> re.Pattern[str] | None:
@@ -1194,35 +1236,29 @@ def catalog_lookup(cat: dict, key: str) -> dict | None:
     return cat.get("strings", {}).get(key)
 
 
-def scan_ios(read: Reader | None = None) -> tuple[list[tuple[str, int, str]], dict[str, list[str]]]:
-    read = read or _disk_read
+def scan_ios() -> tuple[list[tuple[str, int, str]], dict[str, list[str]]]:
     hardcoded: list[tuple[str, int, str]] = []  # not in any catalog at all
     lang_gaps: dict[str, list[str]] = {lang: [] for lang in LANGS}
-    # Discovered with THIS reader, so a base-ref scan uses the names as they were at that ref.
-    custom_calls = swift_custom_call_pattern(swift_localized_key_call_names(read))
 
     for dirs, catalog_path in CATALOGS:
-        cat_text = read(catalog_path)
-        cat = json.loads(cat_text) if cat_text else {"strings": {}}
+        cat = load_catalog(catalog_path)
         for base in dirs:
             if not base.exists():
                 continue
             for path in sorted(base.rglob("*.swift")):
-                raw = read(path) or ""
-                # Comment bodies blanked first: prose quoting a phrase is not copy, and `_mask_swift_comments`
-                # keeps the length so offsets and line numbers still refer to the real file.
-                text = _mask_swift_comments(raw)
-                literals = list(swift_string_literals(text, custom_calls))
+                # Comments are masked FIRST, and not as housekeeping: a doc comment explaining a
+                # caption quotes it, so `COPY_ARGUMENT_PATTERN` read three of them as code — one of
+                # them a German word in a comment about why it is not used ("Herzfrequenz").
+                text = mask_swift_previews(
+                    _mask_comments(path.read_text(encoding="utf-8", errors="replace")))
+                literals = list(swift_string_literals(text))
+                literals += list(swift_copy_argument_literals(text))
                 # Screen files only: see `swift_returned_copy_literals` for why the same shape
                 # elsewhere (BLE opcode names, design-system internals) is not copy.
                 if "/Screens/" in path.as_posix() or "/Liquid/" in path.as_posix():
                     literals += list(swift_returned_copy_literals(text))
-                debug_spans = _swift_debug_spans(text)
                 for offset, literal in literals:
                     if not is_probably_ui_text(literal):
-                        continue
-                    # Preview fixtures are not copy; see `_swift_debug_spans`.
-                    if any(lo <= offset < hi for lo, hi in debug_spans):
                         continue
                     entry = swift_catalog_lookup(cat, literal)
                     line_no = text.count("\n", 0, offset) + 1
@@ -1240,21 +1276,8 @@ def scan_ios(read: Reader | None = None) -> tuple[list[tuple[str, int, str]], di
     return hardcoded, lang_gaps
 
 
-# Languages the audit hard-gates at ZERO missing keys. Historically the ONLY languages it looked at
-# — which is why they sit at 100% while everything else drifted. Unchanged here: still zero tolerance.
-#
-# Every OTHER shipped locale is discovered below and gated against a ratcheting allowance instead, so
-# switching coverage on does not red-check every open PR with hundreds of pre-existing gaps (#844).
-EXTRA_LOCALE_BASELINE_PATH = ROOT / "Tools/i18n_extra_locale_baseline.txt"
-
-
 def shipped_apple_langs(cat: dict) -> set[str]:
-    """Every non-English localization the catalog actually carries.
-
-    Read from the catalog rather than a constant so a language is covered the day it appears. The
-    hardcoded LANGS is what let `it`, `ru`, `zh-Hans` and `zh-Hant` ship for months at up to 85%
-    untranslated while the audit reported green (#844).
-    """
+    """Every non-English localization a catalog actually carries (to spot one nobody offers)."""
     langs: set[str] = set()
     for v in cat.get("strings", {}).values():
         langs |= set((v.get("localizations") or {}).keys())
@@ -1262,37 +1285,1069 @@ def shipped_apple_langs(cat: dict) -> set[str]:
 
 
 def shipped_android_locale_dirs() -> list[str]:
-    """Every `values-<locale>` directory on disk, not just the four in ANDROID_LOCALE_DIRS.
-
-    `values-zh` has existed and been unchecked long enough to fall 43 keys behind (#844).
-    """
+    """Every `values-<locale>` directory with strings on disk."""
     res = ROOT / "android/app/src/main/res"
     return sorted(d.name for d in res.glob("values-*") if (d / "strings.xml").exists())
 
 
-def extra_locale_allowance() -> dict[str, int]:
-    """`target -> allowed missing count` for the newly-covered locales.
+# ---------------------------------------------------------------------------
+# Catalogs the per-key model reads
+# ---------------------------------------------------------------------------
 
-    Counts rather than key lists, for the same reason as Tools/doc_comment_lint_baseline.txt: a key
-    list goes stale on every edit and trains people to regenerate it unread, while a count moves only
-    when someone adds or removes a gap. Ratchets DOWN — closing gaps prints an IMPROVED line.
-    """
-    if not EXTRA_LOCALE_BASELINE_PATH.exists():
-        return {}
-    out: dict[str, int] = {}
-    for raw in EXTRA_LOCALE_BASELINE_PATH.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        target, _, count = line.rpartition(" ")
-        out[target.strip()] = int(count)
+#: Catalogs with no source folder to scan for literals, audited for coverage, format and echoes like the
+#: others. The App Shortcuts phrases are read by the system rather than by a `Text(...)`.
+EXTRA_CATALOGS = [ROOT / "StrandiOS/Resources/AppShortcuts.xcstrings"]
+
+#: The score names in the app language: a second table overriding some keys of its base catalog while the
+#: wearer's switch is on (commit 049de67). Not a catalog to complete: it carries only the languages that
+#: have native score names, German so far (decision E2 in docs/fork/I18N_CI_PLAN.md). Its keys mark the
+#: "score-name" context of the glossary: where they appear, Recovery, Strain and Sleep are names.
+SCORE_NAME_TABLES = {
+    "Strand/Resources/Localizable.xcstrings": "Strand/Resources/ScoreNames.xcstrings",
+    "StrandiOSWidgets/Localizable.xcstrings": "StrandiOSWidgets/ScoreNames.xcstrings",
+}
+
+#: Where `String(localized:)` in the shared core resolves: the app's main catalog on Apple, and the
+#: tables the Android build splits from these two (`buildCoreLocalization` in android/app/build.gradle.kts).
+CORE_CATALOGS = [
+    ROOT / "Strand/Resources/Localizable.xcstrings",
+    ROOT / "Packages/StrandDesign/Sources/StrandDesign/Resources/Localizable.xcstrings",
+]
+
+
+def audited_catalogs() -> list[Path]:
+    """Every String Catalog the gate holds to full coverage, each once."""
+    out: list[Path] = []
+    for _dirs, path in CATALOGS:
+        if path not in out:
+            out.append(path)
+    for path in EXTRA_CATALOGS:
+        if path not in out:
+            out.append(path)
     return out
 
 
-ECHO_BASELINE_PATH = ROOT / "Tools/i18n_echo_baseline.txt"
+def _rel(path: Path) -> str:
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
 
-#: Format specifiers stripped before deciding whether a string has translatable words in it. Covers
-#: both the Apple (`%@`, `%lld`) and Android (`%1$s`, `%d`) conversion shapes.
+
+_CATALOG_CACHE: dict[Path, dict] = {}
+
+
+def cached_catalog(path: Path) -> dict:
+    """A parsed catalog, read once per run (the main one is 23 MB)."""
+    if path not in _CATALOG_CACHE:
+        _CATALOG_CACHE[path] = load_catalog(path)
+    return _CATALOG_CACHE[path]
+
+
+def score_name_keys(catalog_rel: str) -> set[str]:
+    table = SCORE_NAME_TABLES.get(catalog_rel)
+    if not table or not (ROOT / table).is_file():
+        return set()
+    return set(cached_catalog(ROOT / table).get("strings", {}))
+
+
+#: The 2026-12-07 rename: catalog keys kept the old score names, the English values took WHOOP's.
+SCORE_RENAMES = {"Charge": "Recovery", "Effort": "Strain", "Rest": "Sleep"}
+_SCORE_OLD_NAME = re.compile(r"\b(" + "|".join(SCORE_RENAMES) + r")\b")
+
+
+def is_renamed_score_sentence(key: str, english: str) -> bool:
+    """Whether an English value is its key with the old score names replaced by the new ones, which marks
+    a score-name sentence in a catalog that has no ScoreNames table (the watch, the complications)."""
+    return english != key and _SCORE_OLD_NAME.sub(lambda m: SCORE_RENAMES[m.group(1)], key) == english
+
+
+def is_android_score_name(name: str, english: str, base: dict) -> bool:
+    """An Android score-name string: it has a `__native` twin, or its resource name carries an old score
+    name (`jb_outcome_charge`) and its English the new one."""
+    if (name + NATIVE_SUFFIX) in base:
+        return True
+    tokens = set(name.split("_"))
+    return any(old.lower() in tokens and re.search(r"\b" + new + r"\b", english)
+               for old, new in SCORE_RENAMES.items())
+
+
+# ---------------------------------------------------------------------------
+# Units: one translation of one key in one language, per variation
+# ---------------------------------------------------------------------------
+#
+# A unit is the smallest thing a translation can get wrong: one leaf `stringUnit` of a String Catalog
+# entry (plain, or one plural / device / substitution form), or one Android `<string>`, plural quantity
+# or array item. Every rule below speaks in units, so the backlog and the allowlist name exactly the
+# form that still reads English, never a count.
+
+#: printf-style placeholders on both platforms, plus String Catalog substitution tokens (`%#@arg@`) and
+#: App Intents parameters (`${applicationName}`). Stripped before deciding whether text has words.
+PLACEHOLDER_PATTERN = re.compile(
+    r"%%|%#@\w+@|\$\{\w+\}"
+    r"|%(?:\d+\$)?[-+ 0#']*(?:\d+|\*)?(?:\.\d+|\.\*)?(?:hh|h|ll|l|q|z|t|j|L)?[@diuoxXfFeEgGaAcCsSp]"
+)
+_LETTER = re.compile(r"[^\W\d_]")
+
+
+def strip_placeholders(text: str) -> str:
+    return PLACEHOLDER_PATTERN.sub(" ", text)
+
+
+def _norm(text: str, keep_case: bool = False) -> str:
+    """Comparison form: positional indices dropped (`%1$@` is `%@`), whitespace collapsed, case folded
+    unless `keep_case`."""
+    folded = " ".join(re.sub(r"%(\d+)\$", "%", text).split())
+    return folded if keep_case else folded.casefold()
+
+
+@dataclass(frozen=True)
+class Unit:
+    catalog: str            # repo-relative catalog path, or ANDROID_CATALOG
+    key: str                # catalog key, or Android resource name
+    lang: str               # catalog language code (`zh-Hans`), also for Android
+    variation: str          # "" plain; "plural.one", "device.iphone.plural.other", "item.2", ...
+    value: str              # the translation as displayed
+    english: str            # the English text this form shows
+    state: str              # stringUnit state ("translated" for Android)
+    score_context: bool     # the key is one of the score names' sentences (see SCORE_NAME_TABLES)
+    comment: str = ""
+
+    @property
+    def ident(self) -> tuple[str, str, str, str]:
+        return (self.catalog, self.lang, self.key, self.variation)
+
+
+def leaf_units(node: object, path: tuple[str, ...] = ()):
+    """(variation path, stringUnit) for every leaf under one localization."""
+    if not isinstance(node, dict):
+        return
+    unit = node.get("stringUnit")
+    if isinstance(unit, dict):
+        yield path, unit
+    for kind, variants in (node.get("variations") or {}).items():
+        if isinstance(variants, dict):
+            for name, sub in variants.items():
+                yield from leaf_units(sub, path + (kind, name))
+    for name, sub in (node.get("substitutions") or {}).items():
+        yield from leaf_units(sub, path + ("substitutions", name))
+
+
+def english_forms(key: str, entry: dict) -> dict[tuple[str, ...], str]:
+    en = (entry.get("localizations") or {}).get("en")
+    return {path: unit.get("value", key) for path, unit in leaf_units(en)} if en else {}
+
+
+def english_for(key: str, forms: dict[tuple[str, ...], str], path: tuple[str, ...]) -> str:
+    """The English a form shows: the same English form, else English `other` of the same plural, else
+    English's plain value, else the key (a catalog without an `en` localization shows the key)."""
+    if path in forms:
+        return forms[path]
+    if path and path[:-1] + ("other",) in forms:
+        return forms[path[:-1] + ("other",)]
+    if () in forms:
+        return forms[()]
+    return key
+
+
+def catalog_units(catalog_rel: str, cat: dict, langs: list[str], score_keys: set[str] = frozenset()):
+    """Every target-language unit of one catalog (entries marked shouldTranslate=false skipped)."""
+    for key, entry in (cat.get("strings") or {}).items():
+        if entry.get("shouldTranslate") is False:
+            continue
+        forms = english_forms(key, entry)
+        comment = entry.get("comment", "") or ""
+        localizations = entry.get("localizations") or {}
+        score = key in score_keys or any(is_renamed_score_sentence(key, english) for english in forms.values())
+        for lang in langs:
+            for path, unit in leaf_units(localizations.get(lang)):
+                yield Unit(catalog_rel, key, lang, ".".join(path), unit.get("value", ""),
+                           english_for(key, forms, path), unit.get("state", "translated") or "translated",
+                           score, comment)
+
+
+_ANDROID_UNESCAPES = {"n": "\n", "t": "\t", "'": "'", '"': '"', "@": "@", "?": "?", "\\": "\\"}
+
+
+def android_unescape(raw: str) -> str:
+    """Display text of a resource value: AAPT's surrounding quotes and backslash escapes resolved."""
+    text = raw.strip()
+    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+        text = text[1:-1]
+    out, i = [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "u" and re.fullmatch(r"[0-9A-Fa-f]{4}", text[i + 2:i + 6] or ""):
+                out.append(chr(int(text[i + 2:i + 6], 16)))
+                i += 6
+                continue
+            out.append(_ANDROID_UNESCAPES.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def android_units(base: dict[str, AndroidEntry], locales: dict[str, dict[str, AndroidEntry]]):
+    """Every translated Android form of every offered language, in the same shape as catalog units."""
+    for lang, entries in locales.items():
+        for name, entry in entries.items():
+            source = base.get(name)
+            if source is None:
+                continue
+            score = is_android_score_name(name, android_unescape(next(iter(source.forms.values()), "")), base)
+            for variation, raw in entry.forms.items():
+                english = source.forms.get(variation)
+                if english is None and variation.startswith("plural."):
+                    english = source.forms.get("plural.other", next(iter(source.forms.values()), ""))
+                if english is None:
+                    continue
+                yield Unit(ANDROID_CATALOG, name, lang, variation, android_unescape(raw),
+                           android_unescape(english), "translated", score)
+
+
+def is_echo(unit: Unit) -> bool:
+    """A translated form that reads exactly as its English, and the English has a letter to translate.
+
+    Compared with the English VALUE, not the key: a key whose English was reworded (the score names,
+    `Charge` showing "Recovery") is an echo when the translation repeats the new English. Positional
+    indices and runs of whitespace do not matter ("%1$@ is open" and "%@ is open" are the same English).
+    Case matters in a Latin-script language, where a translator's capitalisation is a decision (German
+    "1 Minute" for "1 minute"), and is ignored in any other script, where Latin letters of any case are
+    left-over English ("sauna" in Russian). Text whose
+    English is only placeholders, numbers, punctuation and symbols ("%@ · %lld", "100%") has nothing to
+    translate and is never an echo. A single word is checked like a sentence: "Settings" left in English
+    is as visible as a paragraph.
+    """
+    if unit.state not in ("translated", ""):
+        return False    # an untranslated state is a coverage gap, reported there
+    if _norm(unit.value, unit.lang in LATIN_LANGS) != _norm(unit.english, unit.lang in LATIN_LANGS):
+        return False
+    return bool(_LETTER.search(strip_placeholders(unit.english)))
+
+
+# ---------------------------------------------------------------------------
+# Glossary: which terms keep their English form, per language
+# ---------------------------------------------------------------------------
+
+GLOSSARY_PATH = ROOT / "docs/fork/i18n/glossary.json"
+GLOSSARY_FIELDS = {"term", "spellings", "kind", "context", "all", "note", "native"}
+GLOSSARY_KINDS = {"brand", "unit", "term", "product", "score", "name"}
+GLOSSARY_CONTEXTS = {"score-name"}
+
+
+@dataclass
+class GlossaryTerm:
+    term: str
+    spellings: tuple[str, ...]
+    kind: str
+    context: str | None
+    renderings: dict[str, str]
+    note: str = ""
+
+    def alternatives(self, lang: str) -> list[str]:
+        """The accepted renderings in a language (`a|b` while a choice is open); "keep" is the term itself."""
+        rendering = self.renderings.get(lang)
+        if rendering is None:
+            return []
+        return [self.term if alt.strip() == "keep" else alt.strip() for alt in rendering.split("|") if alt.strip()]
+
+    def keeps(self, lang: str) -> bool:
+        """Whether the term may stay in its English form in this language."""
+        spellings = {s.casefold() for s in self.spellings}
+        return any(alt.casefold() in spellings for alt in self.alternatives(lang))
+
+    def rendering(self, lang: str) -> str | None:
+        alternatives = self.alternatives(lang)
+        return "|".join(alternatives) if alternatives else None
+
+
+class Glossary:
+    def __init__(self, terms: list[GlossaryTerm], problems: list[str] | None = None):
+        self.terms = terms
+        self.problems = problems or []
+        self._keep_cache: dict[tuple[str, bool], re.Pattern[str] | None] = {}
+
+    @classmethod
+    def from_json(cls, data: dict, langs: list[str]) -> "Glossary":
+        terms: list[GlossaryTerm] = []
+        problems: list[str] = []
+        seen: set[tuple[str, str | None]] = set()
+        for index, raw in enumerate(data.get("terms") or []):
+            where = f"glossary term #{index + 1}"
+            term = raw.get("term") if isinstance(raw, dict) else None
+            if not isinstance(term, str) or not term.strip():
+                problems.append(f"{where}: needs a non-empty `term`")
+                continue
+            where = f"glossary term {term!r}"
+            kind = raw.get("kind")
+            if kind not in GLOSSARY_KINDS:
+                problems.append(f"{where}: `kind` must be one of {sorted(GLOSSARY_KINDS)}")
+            context = raw.get("context")
+            if context is not None and context not in GLOSSARY_CONTEXTS:
+                problems.append(f"{where}: unknown `context` {context!r}")
+            if (term, context) in seen:
+                problems.append(f"{where}: listed twice")
+            seen.add((term, context))
+            unknown = set(raw) - GLOSSARY_FIELDS - set(langs)
+            if unknown:
+                problems.append(f"{where}: unknown field(s) {sorted(unknown)}: not an offered language")
+            renderings = {}
+            for lang in langs:
+                value = raw.get(lang, raw.get("all"))
+                if not isinstance(value, str) or not value.strip():
+                    problems.append(f"{where}: no rendering for {lang} (a word, or \"keep\")")
+                    continue
+                renderings[lang] = value
+            spellings = tuple(raw.get("spellings") or [term])
+            if term not in spellings:
+                spellings = (term,) + spellings
+            terms.append(GlossaryTerm(term, spellings, kind or "", context, renderings, raw.get("note", "")))
+        return cls(terms, problems)
+
+    def _keep_pattern(self, lang: str, score_context: bool) -> re.Pattern[str] | None:
+        cache_key = (lang, score_context)
+        if cache_key not in self._keep_cache:
+            spellings = sorted({
+                spelling
+                for term in self.terms
+                if term.keeps(lang) and (term.context is None or (term.context == "score-name" and score_context))
+                for spelling in term.spellings
+            }, key=len, reverse=True)
+            self._keep_cache[cache_key] = re.compile(
+                r"(?<![^\W_])(?:" + "|".join(re.escape(s) for s in spellings) + r")(?![^\W_])"
+            ) if spellings else None
+        return self._keep_cache[cache_key]
+
+    def covers(self, english: str, lang: str, score_context: bool = False) -> bool:
+        """Whether English text is made only of terms that stay English in `lang` (plus placeholders,
+        numbers and punctuation), so an identical translation is correct."""
+        rest = strip_placeholders(english)
+        pattern = self._keep_pattern(lang, score_context)
+        if pattern is not None:
+            rest = pattern.sub(" ", rest)
+        return not _LETTER.search(rest)
+
+    def terms_in(self, english: str, score_context: bool = False) -> list[GlossaryTerm]:
+        found = []
+        for term in self.terms:
+            if term.context == "score-name" and not score_context:
+                continue
+            if any(re.search(r"(?<![^\W_])" + re.escape(s) + r"(?![^\W_])", english) for s in term.spellings):
+                found.append(term)
+        return found
+
+
+def load_glossary(path: Path | None = None) -> Glossary:
+    path = path or GLOSSARY_PATH
+    if not path.is_file():
+        return Glossary([], [f"{_rel(path)} is missing"])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        return Glossary([], [f"{_rel(path)} is not valid JSON: {error}"])
+    return Glossary.from_json(data, LANGS)
+
+
+# ---------------------------------------------------------------------------
+# Allowlist: reasoned exceptions, per key
+# ---------------------------------------------------------------------------
+
+ALLOW_PATH = ROOT / "Tools/i18n_allow.json"
+#: Why an English form may stand in a translation. Anything else is a missing translation.
+ALLOW_KINDS = {
+    "brand": "a brand or product name",
+    "unit": "a unit or symbol",
+    "term": "a technical term or acronym the language uses as is",
+    "name": "a proper name (a person, a technique, a place, a title)",
+    "cognate": "the English word is also the right word in this language",
+    "code": "a code identifier, URL, hex value or sample that is shown verbatim",
+    "owner": "an owner decision (name it in the reason)",
+}
+CORE_EXEMPT_KINDS = {"prompt", "developer", "data", "table"}
+
+
+@dataclass(frozen=True)
+class AllowEntry:
+    catalog: str
+    key: str
+    langs: frozenset[str] | None    # None: every language
+    variation: str | None           # None: every variation
+    kind: str
+    reason: str
+
+    def matches(self, unit: Unit) -> bool:
+        return ((self.langs is None or unit.lang in self.langs)
+                and (self.variation is None or self.variation == unit.variation))
+
+
+class Allowlist:
+    def __init__(self) -> None:
+        self.echo: dict[tuple[str, str], list[AllowEntry]] = {}
+        self.stale: dict[tuple[str, str], str] = {}
+        self.core_files: dict[str, tuple[str, str]] = {}
+        self.problems: list[str] = []
+
+    @property
+    def echo_entries(self) -> list[AllowEntry]:
+        return [entry for entries in self.echo.values() for entry in entries]
+
+    def allows(self, unit: Unit) -> AllowEntry | None:
+        for entry in self.echo.get((unit.catalog, unit.key), ()):
+            if entry.matches(unit):
+                return entry
+        return None
+
+    @classmethod
+    def from_json(cls, data: dict, langs: list[str]) -> "Allowlist":
+        allow = cls()
+        for index, raw in enumerate(data.get("echo") or []):
+            where = f"echo allowance #{index + 1}"
+            if not isinstance(raw, dict) or not isinstance(raw.get("catalog"), str) or not isinstance(raw.get("key"), str):
+                allow.problems.append(f"{where}: needs `catalog` and `key`")
+                continue
+            where = f"echo allowance {raw['catalog']} :: {raw['key']!r}"
+            lang = raw.get("lang", "*")
+            if lang == "*":
+                entry_langs = None
+            else:
+                entry_langs = frozenset([lang] if isinstance(lang, str) else lang)
+                unknown = sorted(entry_langs - set(langs))
+                if unknown:
+                    allow.problems.append(f"{where}: unknown language(s) {unknown}")
+            kind = raw.get("kind")
+            if kind not in ALLOW_KINDS:
+                allow.problems.append(f"{where}: `kind` must be one of {sorted(ALLOW_KINDS)}")
+            reason = raw.get("reason")
+            if not isinstance(reason, str) or len(reason.strip()) < 3:
+                allow.problems.append(f"{where}: needs a `reason`")
+            entry = AllowEntry(raw["catalog"], raw["key"], entry_langs, raw.get("variation"), kind or "",
+                               reason or "")
+            allow.echo.setdefault((entry.catalog, entry.key), []).append(entry)
+        for index, raw in enumerate(data.get("stale") or []):
+            if not isinstance(raw, dict) or not raw.get("catalog") or "key" not in raw or not raw.get("reason"):
+                allow.problems.append(f"stale allowance #{index + 1}: needs `catalog`, `key` and `reason`")
+                continue
+            allow.stale[(raw["catalog"], raw["key"])] = raw["reason"]
+        for index, raw in enumerate(data.get("core") or []):
+            if (not isinstance(raw, dict) or not raw.get("file") or raw.get("kind") not in CORE_EXEMPT_KINDS
+                    or not raw.get("reason")):
+                allow.problems.append(f"core exemption #{index + 1}: needs `file`, `kind` "
+                                      f"(one of {sorted(CORE_EXEMPT_KINDS)}) and `reason`")
+                continue
+            allow.core_files[raw["file"]] = (raw["kind"], raw["reason"])
+        return allow
+
+
+def load_allowlist(path: Path | None = None) -> Allowlist:
+    path = path or ALLOW_PATH
+    if not path.is_file():
+        return Allowlist()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        allow = Allowlist()
+        allow.problems.append(f"{_rel(path)} is not valid JSON: {error}")
+        return allow
+    return Allowlist.from_json(data, LANGS)
+
+
+# ---------------------------------------------------------------------------
+# Backlog: today's echoes and Android gaps, per key, may only shrink
+# ---------------------------------------------------------------------------
+
+BACKLOG_PATH = ROOT / "Tools/i18n_backlog.json"
+#: (section, catalog, lang, key, variation); section is "echo" or "missing".
+BacklogKey = tuple[str, str, str, str, str]
+BACKLOG_SECTIONS = ("echo", "missing")
+BACKLOG_ABOUT = [
+    "Translations that still read as English on the day the per-key gate started, and Android strings",
+    "an offered language lacks. One entry per catalog, language, key and variation; nothing else is",
+    "allowed to read English (Tools/i18n_audit.py). This file may only SHRINK: the gate fails on an",
+    "entry that is not in the base commit's copy, and on an entry that is fixed but still listed",
+    "(`python3 Tools/i18n_audit.py --prune` drops those). Work list for a language:",
+    "`python3 Tools/i18n_audit.py --backlog-export <lang>`; apply with Tools/i18n_apply.py.",
+    "An entry is a key, or [key, variation] for one plural/device form or Android plural/array item.",
+]
+
+
+def parse_backlog(data: dict) -> set[BacklogKey]:
+    out: set[BacklogKey] = set()
+    for section in BACKLOG_SECTIONS:
+        for catalog, by_lang in (data.get(section) or {}).items():
+            for lang, items in (by_lang or {}).items():
+                for item in items or []:
+                    if isinstance(item, str):
+                        out.add((section, catalog, lang, item, ""))
+                    elif isinstance(item, list) and len(item) == 2:
+                        out.add((section, catalog, lang, item[0], item[1]))
+    return out
+
+
+def dump_backlog(entries: set[BacklogKey]) -> str:
+    """The backlog in a diff-friendly form: one entry per line, sorted, stable."""
+    lines = ["{", '  "about": ' + json.dumps(BACKLOG_ABOUT, ensure_ascii=False) + ","]
+    sections = []
+    for section in BACKLOG_SECTIONS:
+        tree: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        for sec, catalog, lang, key, variation in entries:
+            if sec == section:
+                tree.setdefault(catalog, {}).setdefault(lang, []).append((key, variation))
+        catalog_blocks = []
+        for catalog in sorted(tree):
+            lang_blocks = []
+            for lang in sorted(tree[catalog]):
+                items = sorted(set(tree[catalog][lang]))
+                rendered = [
+                    "        " + json.dumps(key if not variation else [key, variation], ensure_ascii=False)
+                    for key, variation in items
+                ]
+                lang_blocks.append(f"      {json.dumps(lang)}: [\n" + ",\n".join(rendered) + "\n      ]")
+            catalog_blocks.append(f"    {json.dumps(catalog)}: {{\n" + ",\n".join(lang_blocks) + "\n    }")
+        body = ("{\n" + ",\n".join(catalog_blocks) + "\n  }") if catalog_blocks else "{}"
+        sections.append(f'  "{section}": {body}')
+    lines.append(",\n".join(sections))
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def load_backlog(path: Path | None = None) -> set[BacklogKey]:
+    path = path or BACKLOG_PATH
+    if not path.is_file():
+        return set()
+    return parse_backlog(json.loads(path.read_text(encoding="utf-8")))
+
+
+def write_backlog(entries: set[BacklogKey], path: Path | None = None) -> None:
+    (path or BACKLOG_PATH).write_text(dump_backlog(entries), encoding="utf-8")
+
+
+def git_show(base_ref: str, path: Path) -> str | None:
+    """`path` as it is in `base_ref`, or None when the base has no such file."""
+    result = subprocess.run(["git", "-C", str(ROOT), "show", f"{base_ref}:{_rel(path)}"],
+                            capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else None
+
+
+def base_is_readable(base_ref: str) -> bool:
+    result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
+                            capture_output=True, text=True)
+    return result.returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# Classification: every echo and gap is explained, or it fails
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Missing:
+    catalog: str
+    lang: str
+    key: str
+    variation: str = ""
+
+    @property
+    def backlog_key(self) -> BacklogKey:
+        return ("missing", self.catalog, self.lang, self.key, self.variation)
+
+
+@dataclass
+class Classification:
+    echoes: list[Unit]
+    by_glossary: list[Unit]
+    by_allow: list[tuple[Unit, AllowEntry]]
+    needs_backlog: dict[BacklogKey, object]     # key -> the Unit or Missing it stands for
+    new: list[object]                           # Units and Missings the backlog does not cover
+    fixed: set[BacklogKey]                      # backlog entries nothing needs any more
+    unused_allow: list[AllowEntry]
+
+
+def classify(units, missing: list[Missing], glossary: Glossary, allow: Allowlist,
+             backlog: set[BacklogKey]) -> Classification:
+    echoes, by_glossary, by_allow = [], [], []
+    needs: dict[BacklogKey, object] = {}
+    used: set[int] = set()
+    for unit in units:
+        if not is_echo(unit):
+            continue
+        echoes.append(unit)
+        if glossary.covers(unit.english, unit.lang, unit.score_context):
+            by_glossary.append(unit)
+            continue
+        entry = allow.allows(unit)
+        if entry is not None:
+            by_allow.append((unit, entry))
+            used.add(id(entry))
+            continue
+        needs[("echo",) + unit.ident] = unit
+    for item in missing:
+        needs[item.backlog_key] = item
+    new = [item for key, item in needs.items() if key not in backlog]
+    fixed = backlog - set(needs)
+    unused = [entry for entry in allow.echo_entries if id(entry) not in used]
+    return Classification(echoes, by_glossary, by_allow, needs, new, fixed, unused)
+
+
+def apple_missing(catalog_rel: str, cat: dict, langs: list[str]) -> list[Missing]:
+    return [
+        Missing(catalog_rel, lang, key)
+        for key, entry in (cat.get("strings") or {}).items()
+        if entry.get("shouldTranslate") is not False
+        for lang in langs
+        if not _is_translated(entry, lang)
+    ]
+
+
+def android_missing() -> list[Missing]:
+    return [Missing(ANDROID_CATALOG, lang, key)
+            for lang, keys in android_strings_xml_gaps().items() for key in sorted(keys)]
+
+
+def collect_units(langs: list[str] | None = None) -> list[Unit]:
+    """Every unit of every audited catalog and every offered Android language."""
+    langs = LANGS if langs is None else langs
+    units: list[Unit] = []
+    for path in audited_catalogs():
+        if not path.is_file():
+            continue
+        rel = _rel(path)
+        units.extend(catalog_units(rel, cached_catalog(path), langs, score_name_keys(rel)))
+    base = _android_base()
+    if base:
+        locales = {}
+        for lang, locale_dir in ANDROID_LOCALE_DIRS.items():
+            if lang in langs and (ANDROID_RES / locale_dir).is_dir():
+                locales[lang] = android_entries(ANDROID_RES / locale_dir)
+        units.extend(android_units(base, locales))
+    return units
+
+
+def collect_missing(langs: list[str] | None = None) -> list[Missing]:
+    langs = LANGS if langs is None else langs
+    missing: list[Missing] = []
+    for path in audited_catalogs():
+        if path.is_file():
+            missing.extend(apple_missing(_rel(path), cached_catalog(path), langs))
+    missing.extend(m for m in android_missing() if m.lang in langs)
+    return missing
+
+
+def current_classification() -> Classification:
+    return classify(collect_units(), collect_missing(), load_glossary(), load_allowlist(), load_backlog())
+
+
+# ---------------------------------------------------------------------------
+# Source literals: what the code can still look up (stale entries, core keys)
+# ---------------------------------------------------------------------------
+
+_SWIFT_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+#: Marks an interpolation (`\(x)` in Swift, `${x}` in Kotlin) inside a decoded literal.
+INTERPOLATION = "\x00"
+
+
+def _swift_interpolation_end(text: str, i: int) -> int:
+    """`text[i]` is the `(` after a backslash; the index just past its matching `)`."""
+    depth = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            _value, i = _scan_swift_literal(text, i)
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _scan_swift_literal(text: str, i: int, hashes: int = 0) -> tuple[str, int]:
+    """Decode the literal whose opening quote is `text[i]`: (value, index past the closing delimiter).
+
+    Escapes are resolved and every interpolation becomes INTERPOLATION, so the value can be compared with
+    a catalog key whose placeholders are mapped the same way. Handles `#"raw"#` and `\"\"\"` blocks, whose
+    indentation is removed the way the compiler removes it.
+    """
+    n = len(text)
+    multiline = text.startswith('"""', i)
+    close = ('"""' if multiline else '"') + "#" * hashes
+    escape = "\\" + "#" * hashes
+    j = i + (3 if multiline else 1)
+    out: list[str] = []
+    while j < n:
+        if text.startswith(close, j):
+            j += len(close)
+            break
+        if not multiline and text[j] == "\n":
+            break
+        if text.startswith(escape, j) and j + len(escape) < n:
+            k = j + len(escape)
+            c = text[k]
+            if c == "(":
+                out.append(INTERPOLATION)
+                j = _swift_interpolation_end(text, k)
+                continue
+            if c == "u" and text.startswith("{", k + 1):
+                end = text.find("}", k)
+                try:
+                    out.append(chr(int(text[k + 2:end], 16)))
+                except ValueError:
+                    pass
+                j = end + 1
+                continue
+            if multiline and c == "\n":
+                out.append("\x01\n")      # line continuation, joined after the indentation is removed
+                j = k + 1
+                continue
+            out.append(_SWIFT_ESCAPES.get(c, c))
+            j = k + 1
+            continue
+        out.append(text[j])
+        j += 1
+    value = "".join(out)
+    if multiline:
+        if value.startswith("\n"):
+            value = value[1:]
+        lines = value.split("\n")
+        indent = lines[-1] if lines and not lines[-1].strip() else ""
+        body = lines[:-1] if lines and not lines[-1].strip() else lines
+        value = "\n".join(line[len(indent):] if line.startswith(indent) else line.lstrip() for line in body)
+        value = value.replace("\x01\n", "").replace("\x01", "")
+    return value, j
+
+
+def swift_literals(text: str):
+    """(offset, decoded value) for every string literal in Swift source; comments are skipped."""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            depth = 0
+            while i < n:
+                if text.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                    if depth == 0:
+                        break
+                else:
+                    i += 1
+            continue
+        if ch == "#" and i + 1 < n and text[i + 1] in '#"':
+            k = i
+            while k < n and text[k] == "#":
+                k += 1
+            if k < n and text[k] == '"':
+                value, j = _scan_swift_literal(text, k, k - i)
+                yield i, value
+                i = j
+                continue
+        if ch == '"':
+            value, j = _scan_swift_literal(text, i)
+            yield i, value
+            i = j
+            continue
+        i += 1
+
+
+_KOTLIN_LITERAL = re.compile(r'"""(.*?)"""|"((?:[^"\\\n]|\\.)*)"', re.S)
+
+
+def kotlin_literals(text: str):
+    for match in _KOTLIN_LITERAL.finditer(text):
+        raw = match.group(1) if match.group(1) is not None else match.group(2)
+        value = re.sub(r"\$\{[^}]*\}|\$[A-Za-z_]\w*", INTERPOLATION, raw)
+        yield match.start(), android_unescape(value) if match.group(2) is not None else value
+
+
+def key_shape(key: str) -> str:
+    """A catalog key with each placeholder as INTERPOLATION and `%%` as `%`, the form an interpolated
+    source literal decodes to."""
+    return PLACEHOLDER_PATTERN.sub(lambda m: "%" if m.group(0) == "%%" else INTERPOLATION, key)
+
+
+#: Translation tables, not consumers: a key listed there is looked up by nobody at run time.
+REFERENCE_EXCLUDED = ("docs/", "Tools/translations/", "Tools/translate-", "Tools/i18n/", "Tools/i18n_",
+                      "android/app/src/test/resources/core_parity/")
+
+
+class SourceIndex:
+    """Every string literal of the tracked source, to answer "does anything still spell this key?"."""
+
+    def __init__(self) -> None:
+        self.plain: dict[str, set[str]] = {}
+        self.shapes: dict[str, set[str]] = {}
+
+    def add(self, value: str, origin: str) -> None:
+        target = self.shapes if INTERPOLATION in value else self.plain
+        target.setdefault(value, set()).add(origin)
+
+    def references(self, key: str) -> set[str]:
+        found = set(self.plain.get(key, ()))
+        shape = key_shape(key)
+        found |= self.shapes.get(shape, set())
+        if shape != key:
+            found |= self.plain.get(shape, set())
+        return found
+
+    @classmethod
+    def build(cls, kinds: tuple[str, ...] = ("swift",)) -> "SourceIndex":
+        import ast
+        index = cls()
+        for rel in tracked_files():
+            if rel.startswith(REFERENCE_EXCLUDED) or "/.build/" in rel:
+                continue
+            path = ROOT / rel
+            suffix = path.suffix
+            try:
+                if suffix == ".swift" and "swift" in kinds:
+                    for _offset, value in swift_literals(path.read_text(encoding="utf-8", errors="replace")):
+                        index.add(value, rel)
+                elif suffix in {".kt", ".kts", ".gradle"} and "kotlin" in kinds:
+                    for _offset, value in kotlin_literals(path.read_text(encoding="utf-8", errors="replace")):
+                        index.add(value, rel)
+                elif suffix == ".py" and "python" in kinds:
+                    tree = ast.parse(path.read_text(encoding="utf-8"))
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                            index.add(node.value, rel)
+                elif suffix == ".json" and "json" in kinds and "/Resources/" in f"/{rel}":
+                    stack = [json.loads(path.read_text(encoding="utf-8"))]
+                    while stack:
+                        node = stack.pop()
+                        if isinstance(node, str):
+                            index.add(node, rel)
+                        elif isinstance(node, list):
+                            stack.extend(node)
+                        elif isinstance(node, dict):
+                            stack.extend(node.keys())
+                            stack.extend(node.values())
+            except (OSError, SyntaxError, ValueError):
+                continue
+        return index
+
+
+def tracked_files() -> list[str]:
+    """Tracked files plus untracked ones that are not ignored, so work not yet committed still counts as a
+    reference."""
+    result = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+                            capture_output=True, text=True)
+    if result.returncode == 0 and result.stdout.strip():
+        return [line for line in result.stdout.splitlines() if line]
+    return [p.relative_to(ROOT).as_posix() for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts]
+
+
+# ---------------------------------------------------------------------------
+# Stale catalog entries (Ü9)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StaleVerdict:
+    catalog: str
+    key: str
+    status: str         # "swift" (still spelled in Swift), "allowed", "unreferenced"
+    detail: str
+
+
+def stale_entries() -> list[tuple[str, str]]:
+    out = []
+    for path in audited_catalogs():
+        if not path.is_file():
+            continue
+        for key, entry in (cached_catalog(path).get("strings") or {}).items():
+            if entry.get("extractionState") == "stale":
+                out.append((_rel(path), key))
+    return out
+
+
+def classify_stale(entries: list[tuple[str, str]], index: SourceIndex, allow: Allowlist) -> list[StaleVerdict]:
+    """A stale entry is fine while Swift still spells its key (the package sources Xcode's extraction does
+    not see, or a literal handed to a lookup outside a localizing call), or while the allowlist names a
+    reason. Anything else is an entry no code can reach: dead weight that hides real echoes."""
+    verdicts = []
+    for catalog, key in entries:
+        refs = index.references(key)
+        swift_refs = sorted(r for r in refs if r.endswith(".swift"))
+        if swift_refs:
+            verdicts.append(StaleVerdict(catalog, key, "swift", swift_refs[0]))
+        elif (catalog, key) in allow.stale:
+            verdicts.append(StaleVerdict(catalog, key, "allowed", allow.stale[(catalog, key)]))
+        else:
+            verdicts.append(StaleVerdict(catalog, key, "unreferenced", ", ".join(sorted(refs)[:2])))
+    return verdicts
+
+
+def write_catalog(path: Path, catalog: dict) -> None:
+    """Write a String Catalog exactly as Xcode does (two-space indent, `" : "`, UTF-8, trailing newline);
+    a load and write of an untouched catalog is byte-identical."""
+    path.write_text(json.dumps(catalog, indent=2, ensure_ascii=False, separators=(",", " : ")) + "\n",
+                    encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# The shared core (Q5): displayable English must go through the catalog
+# ---------------------------------------------------------------------------
+
+CORE_PACKAGES = ("StrandCore", "StrandAnalytics", "StrandTraining", "StrandImport", "NoopCoreJNI")
+CORE_BASELINE_PATH = ROOT / "Tools/i18n_core_baseline.json"
+#: A file whose literals never reach a screen: `// i18n: prompt` (model prompts), `developer` (errors and
+#: diagnostics for developers), `data` (input to match, not output), `table` (carries its own wording per
+#: language). Must stand alone on a line within the first 40 lines.
+CORE_FILE_MARKER = re.compile(r"^\s*//\s*i18n:\s*(prompt|developer|data|table)\b", re.M)
+#: `// i18n: ignore <why>` on the literal's line or the line above it.
+CORE_LINE_MARKER = re.compile(r"//\s*i18n:\s*ignore\b")
+_CORE_LOCALIZED_CONTEXT = re.compile(
+    r"(?:\bString\s*\(\s*localized:|\blocalized:|\bLocalizedStringResource\s*\(|\bLocalizationValue\s*\("
+    r"|\bNSLocalizedString\s*\()\s*\Z")
+_CORE_NOT_COPY_CONTEXT = re.compile(r"(?:\bdefaultValue:|\bcomment:)\s*\Z")
+_CORE_LOG_CALL = re.compile(
+    r"\b(?:print|debugPrint|NSLog|os_log|fatalError|precondition|preconditionFailure|assert|assertionFailure"
+    r"|dump|trace)\s*\("
+    r"|\b(?:logger|log|Log|Logger|signposter)\s*\.\s*\w+\s*\("
+    r"|\.(?:debug|info|notice|warning|error|fault|critical)\s*\(")
+_SQL_START = re.compile(r"(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH|PRAGMA|REPLACE)\b")
+
+
+def core_source_files() -> list[Path]:
+    """The core packages' own Swift sources. NoopCoreJNI's `Shared/` files are symlinks into `Strand/`,
+    which the app scan already covers, so they are not counted twice."""
+    out = []
+    for package in CORE_PACKAGES:
+        for path in sorted((ROOT / "Packages" / package / "Sources").rglob("*.swift")):
+            if not path.is_symlink() and "/.build/" not in path.as_posix():
+                out.append(path)
+    return out
+
+
+def looks_like_sentence(value: str) -> bool:
+    """The heuristic for displayable English: starts with a capital letter and has three or more words.
+    Identifiers, keys, paths, URLs and SQL have no spaces or start otherwise."""
+    text = value.replace(INTERPOLATION, " ").strip()
+    if not text or not text[0].isupper() or "://" in text or _SQL_START.match(text):
+        return False
+    return sum(1 for token in text.split() if _LETTER.search(token)) >= 3
+
+
+@dataclass
+class CoreScan:
+    missing_keys: list[tuple[str, int, str]]       # String(localized:) with no catalog entry
+    sentences: list[tuple[str, int, str]]          # plain English sentences, not exempt
+    exempt: dict[str, int]                         # why the rest were left alone, counted
+    plural_keys: int                               # localized core keys whose entry has plural forms
+
+
+def scan_core(files: list[Path] | None = None, allow: Allowlist | None = None,
+              catalogs: list[dict] | None = None) -> CoreScan:
+    files = core_source_files() if files is None else files
+    allow = load_allowlist() if allow is None else allow
+    catalogs = [cached_catalog(p) for p in CORE_CATALOGS if p.is_file()] if catalogs is None else catalogs
+    keys = {key for cat in catalogs for key in cat.get("strings", {})}
+    shapes = {key_shape(key) for key in keys}
+    missing, sentences = [], []
+    exempt: dict[str, int] = {}
+    plural = 0
+
+    def lookup(value: str) -> dict | None:
+        for cat in catalogs:
+            entry = cat.get("strings", {}).get(value)
+            if entry is not None:
+                return entry
+        if INTERPOLATION in value:
+            for cat in catalogs:
+                for key, entry in cat.get("strings", {}).items():
+                    if key_shape(key) == value:
+                        return entry
+        return None
+
+    for path in files:
+        rel = _rel(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        head = "\n".join(text.splitlines()[:40])
+        file_marker = CORE_FILE_MARKER.search(head)
+        file_exempt = allow.core_files.get(rel)
+        lines = text.split("\n")
+        for offset, value in swift_literals(text):
+            before = text[max(0, offset - 80):offset]
+            line_no = text.count("\n", 0, offset) + 1
+            if _CORE_LOCALIZED_CONTEXT.search(before):
+                entry = lookup(value)
+                if entry is None:
+                    missing.append((rel, line_no, value.replace(INTERPOLATION, "\\(…)")))
+                elif any("variations" in (loc or {}) for loc in (entry.get("localizations") or {}).values()):
+                    plural += 1
+                continue
+            if _CORE_NOT_COPY_CONTEXT.search(before) or not looks_like_sentence(value):
+                continue
+            line_start = text.rfind("\n", 0, offset) + 1
+            line_text = lines[line_no - 1] if line_no - 1 < len(lines) else ""
+            previous = lines[line_no - 2] if line_no >= 2 else ""
+            if file_marker:
+                why = f"file marker ({file_marker.group(1)})"
+            elif file_exempt:
+                why = f"allowlist ({file_exempt[0]})"
+            elif CORE_LINE_MARKER.search(line_text) or CORE_LINE_MARKER.search(previous):
+                why = "line marker"
+            elif _CORE_LOG_CALL.search(text[line_start:offset]):
+                why = "log or assertion"
+            elif value in keys or (INTERPOLATION in value and value in shapes):
+                why = "catalog key (the UI translates it)"
+            else:
+                sentences.append((rel, line_no, value.replace(INTERPOLATION, "\\(…)")))
+                continue
+            exempt[why] = exempt.get(why, 0) + 1
+    return CoreScan(missing, sentences, exempt, plural)
+
+
+def load_core_baseline(path: Path | None = None, text: str | None = None) -> set[tuple[str, str]]:
+    if text is None:
+        path = path or CORE_BASELINE_PATH
+        if not path.is_file():
+            return set()
+        text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    return {(file, literal) for file, literals in (data.get("sites") or {}).items() for literal in literals}
+
+
+def write_core_baseline(sites: set[tuple[str, str]], path: Path | None = None) -> None:
+    by_file: dict[str, list[str]] = {}
+    for file, literal in sites:
+        by_file.setdefault(file, []).append(literal)
+    about = [
+        "English sentences in the shared core's own sources (Packages/StrandCore, StrandAnalytics,",
+        "StrandTraining, StrandImport, NoopCoreJNI) that are neither String(localized:) nor a catalog key",
+        "the UI translates. Keyed by file and literal text, never by line. May only SHRINK. Move a site",
+        "to String(localized:) with every language, return a state the UI translates, or mark text that",
+        "never reaches a screen with `// i18n: ignore <why>` (see docs/fork/i18n/README.md).",
+    ]
+    lines = ["{", '  "about": ' + json.dumps(about, ensure_ascii=False) + ",", '  "sites": {']
+    blocks = []
+    for file in sorted(by_file):
+        items = ",\n".join("      " + json.dumps(lit, ensure_ascii=False) for lit in sorted(set(by_file[file])))
+        blocks.append(f"    {json.dumps(file)}: [\n{items}\n    ]")
+    lines.append(",\n".join(blocks))
+    lines.append("  }")
+    lines.append("}")
+    (path or CORE_BASELINE_PATH).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# The pre-2026-12 echo rule: a translation equal to the KEY with two or more words, counted per catalog.
+# The gate no longer uses it (see `is_echo` and the glossary); it stays so that
+# Tools/i18n/measure/echo_breakdown.py can reproduce the numbers of docs/fork/I18N_CI_PLAN.md.
+
+#: Format specifiers stripped before deciding whether a string has translatable words in it.
 FORMAT_SPECIFIER_PATTERN = re.compile(r"%(?:\d+\$)?[@#0\-+ ]*[\d.]*(?:ll|l|h)?[@dfsu]|%%")
 
 
@@ -1302,7 +2357,23 @@ FORMAT_SPECIFIER_PATTERN = re.compile(r"%(?:\d+\$)?[@#0\-+ ]*[\d.]*(?:ll|l|h)?[@
 # Only strings that are ENTIRELY brand are exempted (see `_is_pure_brand_phrase`), so "Apple Health
 # sync" stays gated on its translatable word. CJK locales that DO translate these are unaffected —
 # they differ from the source, so they were never counted as echoes in the first place.
-BRAND_PHRASES = ("iCloud Drive",)
+BRAND_PHRASES = ("iCloud Drive", "Apple Health", "Garmin Connect", "WHOOP Blue", "WHOOP MG", "NOOP Forge",
+                 "Open Food Facts")
+
+# Single words the product deliberately keeps in English in every locale, plus the unit abbreviations
+# that travel with them. The two-word floor below lets ONE such word through on its own ("HRV"); it
+# cannot see a string made of TWO of them, so "Charge · cal" reads as an untranslated echo when it is
+# the correct German. "Charge" is here because the owner named the three daily scores on 2026-11-19:
+# Effort and Rest are translated (Belastung, Erholung), Charge keeps its name, because the German word
+# for it ("Energie") is already the name of the app's calorie feature. As with [BRAND_PHRASES], only a
+# string that is ENTIRELY these terms is exempt, so "Charge adds the context" stays gated.
+TRAVELLING_TERMS = ("Charge", "Effort", "Rest", "bpm", "kcal", "cal")
+
+
+def _strip_travelling_terms(text: str) -> str:
+    """Remove whole-word [TRAVELLING_TERMS]. Whole words only: "Rest" is a score name here, and a
+    substring replace would also eat the "Rest" inside "Restzeit" and misjudge that string."""
+    return re.sub(r"\b(?:" + "|".join(TRAVELLING_TERMS) + r")\b", " ", text)
 
 
 def _is_pure_brand_phrase(text: str) -> bool:
@@ -1310,6 +2381,7 @@ def _is_pure_brand_phrase(text: str) -> bool:
     stripped = FORMAT_SPECIFIER_PATTERN.sub(" ", text)
     for brand in BRAND_PHRASES:
         stripped = stripped.replace(brand, " ")
+    stripped = _strip_travelling_terms(stripped)
     return not re.search(r"[^\W\d_]{2,}", stripped, flags=re.UNICODE)
 
 
@@ -1324,96 +2396,13 @@ def _has_translatable_words(text: str) -> bool:
     if _is_pure_brand_phrase(text):
         return False
     stripped = FORMAT_SPECIFIER_PATTERN.sub(" ", text)
+    # A term the product keeps in English contributes no translatable word, so it must not push a
+    # string over the two-word floor on its own: "HRV \u2194 Charge" has nothing in it to translate.
+    # Only [TRAVELLING_TERMS] are removed here, never [BRAND_PHRASES] \u2014 "Apple Health sync" stays
+    # gated on "sync", which is the case that rule exists for.
+    stripped = _strip_travelling_terms(stripped)
     return len(re.findall(r"[^\W\d_]{2,}", stripped, flags=re.UNICODE)) >= 2
 
-
-def _ios_echoed_counts() -> dict[str, int]:
-    """`<catalog> <lang> -> count` of xcstrings localizations marked `translated` whose value IS the
-    English key (in a String Catalog the key is the source string)."""
-    counts: dict[str, int] = {}
-    for _dirs, catalog_path in CATALOGS:
-        if not catalog_path.is_file():
-            continue
-        try:
-            cat = json.loads(catalog_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        rel = catalog_path.relative_to(ROOT).as_posix()
-        for key, entry in (cat.get("strings") or {}).items():
-            if not _has_translatable_words(key):
-                continue
-            for lang, unit in (entry.get("localizations") or {}).items():
-                if lang == "en":
-                    continue
-                su = unit.get("stringUnit") or {}
-                if su.get("state") == "translated" and su.get("value") == key:
-                    counts[f"{rel} {lang}"] = counts.get(f"{rel} {lang}", 0) + 1
-    return counts
-
-
-def _android_echoed_counts() -> dict[str, int]:
-    """Android twin of `_ios_echoed_counts`: `values-<locale>/strings.xml` entries whose value is the
-    base `values/strings.xml` value VERBATIM. Android keys are identifiers, not the source text, so the
-    echo is `locale_value == base_value` (not value == key), and the translatable-words floor is applied
-    to the BASE value (the English copy)."""
-    base_path = ROOT / "android/app/src/main/res/values/strings.xml"
-    if not base_path.is_file():
-        return {}
-    try:
-        base = {n.attrib["name"]: (n.text or "") for n in ET.parse(base_path).getroot().findall("string")}
-    except ET.ParseError:
-        return {}
-    # Only base keys with real words to translate can be a meaningful echo — precompute once.
-    translatable = {k: v for k, v in base.items() if _has_translatable_words(v)}
-    counts: dict[str, int] = {}
-    res = ROOT / "android/app/src/main/res"
-    for locale_dir in shipped_android_locale_dirs():
-        lang = locale_dir[len("values-"):]
-        path = res / locale_dir / "strings.xml"
-        try:
-            loc = {n.attrib["name"]: (n.text or "") for n in ET.parse(path).getroot().findall("string")}
-        except ET.ParseError:
-            continue
-        rel = path.relative_to(ROOT).as_posix()
-        n = sum(1 for k, base_val in translatable.items() if loc.get(k) == base_val)
-        if n:
-            counts[f"{rel} {lang}"] = n
-    return counts
-
-
-def echoed_translation_counts() -> dict[str, int]:
-    """`<catalog-or-strings.xml> <lang> -> count` of localizations that are still the English source, on
-    BOTH platforms.
-
-    The hole this closes: the coverage gate asks whether a key EXISTS in a language, never whether the
-    value differs from the source. A catalog can therefore be 100% "complete" while a German reader sees
-    English sentences — which is exactly what shipped once (a German goal card whose body read "Add a
-    daily action …").
-
-    Counts rather than a key list, for the reason `extra_locale_allowance` gives: a list goes stale on
-    every edit and trains people to regenerate it unread. NOT every hit is a missing translation — a
-    brand ("Apple Health"), a design-system label ("Headline / Semibold 17") or a term of art
-    legitimately reads the same in every language — which is why this RATCHETS against a baseline instead
-    of demanding zero: the gate's job is to stop the number GROWING, and the residue is a work list to
-    draw down by hand. iOS/xcstrings keys are disjoint from Android strings.xml paths, so the two merge
-    without collision.
-    """
-    return {**_ios_echoed_counts(), **_android_echoed_counts()}
-
-
-def echo_allowance() -> dict[str, int]:
-    """`<catalog-or-strings.xml> <lang> -> allowed echo count`, same shape and ratchet as
-    `extra_locale_allowance`."""
-    if not ECHO_BASELINE_PATH.exists():
-        return {}
-    out: dict[str, int] = {}
-    for raw in ECHO_BASELINE_PATH.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        target, _, count = line.rpartition(" ")
-        out[target.strip()] = int(count)
-    return out
 
 
 BASELINE_PATH = ROOT / "Tools/i18n_audit_baseline.json"
@@ -1453,271 +2442,578 @@ def write_baseline() -> None:
     print(f"Wrote {len(android)} android + {len(ios)} ios entries to {BASELINE_PATH.relative_to(ROOT)}")
 
 
-def _disk_read(path: Path) -> str | None:
-    if not path.exists():
-        return None
-    return path.read_text(encoding="utf-8", errors="replace")
 
 
-def git_show(ref: str, rel_path: str) -> str | None:
-    """File content at `ref`, or None if the path didn't exist there."""
-    result = subprocess.run(
-        ["git", "show", f"{ref}:{rel_path}"],
-        cwd=ROOT, capture_output=True, text=True,
-    )
-    return result.stdout if result.returncode == 0 else None
+# ---------------------------------------------------------------------------
+# The gate: --ci BASE (every push and pull request) and --strict (releases)
+# ---------------------------------------------------------------------------
 
 
-def ref_reader(ref: str) -> Reader:
-    """A `Reader` backed by `git show ref:<path>` instead of disk, for diffing
-    the current tree against a base ref. Uses the CURRENT file list (a file
-    added by the PR simply reads as empty at the base ref, which correctly
-    counts its literals as new)."""
-    def read(path: Path) -> str | None:
-        return git_show(ref, str(path.relative_to(ROOT)))
-    return read
+class Report:
+    """Prints the gate's verdicts. Every FAIL says what to do about it."""
+
+    LIMIT = 30
+
+    def __init__(self, full: bool = False) -> None:
+        self.failed = False
+        self.full = full
+
+    def section(self, title: str) -> None:
+        print(f"\n--- {title} ---")
+
+    def ok(self, message: str) -> None:
+        print(f"  OK {message}")
+
+    def note(self, message: str, items: list[str] | tuple = ()) -> None:
+        print(f"  NOTE {message}")
+        self._items(items)
+
+    def fail(self, message: str, items: list[str] | tuple = ()) -> None:
+        self.failed = True
+        print(f"FAIL {message}")
+        self._items(items)
+
+    def _items(self, items: list[str] | tuple) -> None:
+        items = list(items)
+        shown = items if self.full else items[:self.LIMIT]
+        for item in shown:
+            print(f"    {item}")
+        if len(items) > len(shown):
+            print(f"    ... and {len(items) - len(shown)} more (--full lists all)")
 
 
-def apple_missing_and_format_gaps(
-    read: Reader | None = None,
-) -> tuple[dict[tuple[str, str], set[str]], dict[tuple[str, str], set[str]]]:
-    """Per (catalog, lang): the set of catalog keys missing a translation, and
-    the set of catalog keys whose translated printf arguments don't match."""
-    read = read or _disk_read
-    missing: dict[tuple[str, str], set[str]] = {}
-    formats: dict[tuple[str, str], set[str]] = {}
-    for _dirs, catalog_path in CATALOGS:
-        cat_text = read(catalog_path)
-        cat = json.loads(cat_text) if cat_text else {"strings": {}}
-        rel = str(catalog_path.relative_to(ROOT))
+def describe(item: object) -> str:
+    if isinstance(item, Unit):
+        form = f" <{item.variation}>" if item.variation else ""
+        return f"{item.catalog} [{item.lang}] {item.key!r}{form} = {item.value!r}"
+    if isinstance(item, Missing):
+        return f"{item.catalog} [{item.lang}] {item.key!r} missing"
+    return repr(item)
+
+
+def describe_backlog_key(key: BacklogKey) -> str:
+    section, catalog, lang, name, variation = key
+    form = f" <{variation}>" if variation else ""
+    return f"{section}: {catalog} [{lang}] {name!r}{form}"
+
+
+def _ratchet_growth(report: Report, base_ref: str | None, path: Path, current: set, parse, what: str,
+                    remedy: str) -> None:
+    """Fail when a may-only-shrink file holds entries its copy in the base commit does not."""
+    if base_ref is None:
+        return
+    text = git_show(base_ref, path)
+    if text is None:
+        report.note(f"{_rel(path)} is not in {base_ref}: first introduction, nothing to compare")
+        return
+    try:
+        before = parse(text)
+    except (ValueError, KeyError, TypeError):
+        report.note(f"{_rel(path)} in {base_ref} is unreadable; growth not checked")
+        return
+    grown = sorted(current - before, key=repr)
+    if grown:
+        report.fail(f"{_rel(path)} gained {len(grown)} {what} over {base_ref}; it may only shrink. {remedy}",
+                    [repr(x) for x in grown])
+    else:
+        report.ok(f"{_rel(path)} did not grow over {base_ref} ({len(before) - len(current & before)} fewer)")
+
+
+def gate(base_ref: str | None, strict: bool, full: bool = False) -> int:
+    """The whole translation gate. `base_ref` enables the may-only-shrink comparisons (--ci); `strict`
+    also fails on ratchet and allowlist entries that no longer match anything (--strict)."""
+    report = Report(full)
+    print(f"i18n gate ({'strict, whole tree' if strict else 'ci'}"
+          f"{', base ' + base_ref if base_ref else ''})")
+    if base_ref is not None and not base_is_readable(base_ref):
+        report.fail(f"cannot read the base commit {base_ref!r} (a shallow clone? the workflow needs "
+                    f"`fetch-depth: 0`): the may-only-shrink checks cannot run, so the gate refuses to pass")
+        base_ref = None
+
+    # --- languages ----------------------------------------------------------------------------------
+    report.section("Offered languages (AppLanguageCatalog, AppLanguage.kt)")
+    if LANGUAGE_ERROR:
+        report.fail(f"cannot read the offered languages from {_rel(LANGUAGE_CATALOG_PATH)}: {LANGUAGE_ERROR}. "
+                    f"The gate reads them there instead of keeping its own list; fix the parser or the file.")
+    else:
+        report.ok(f"Apple: {len(LANGS)} languages, every one hard-checked: {', '.join(LANGS)}")
+        if (ROOT / "android").is_dir():
+            report.ok(f"Android: {len(ANDROID_LOCALE_DIRS)} languages offered by the picker: "
+                      f"{', '.join(f'{k} ({v})' for k, v in ANDROID_LOCALE_DIRS.items())}")
+            for lang in LANGS:
+                if lang not in ANDROID_LOCALE_DIRS:
+                    report.note(f"{lang} is offered on Apple only (AppLanguage.kt lists it as left out): "
+                                f"Android is not checked for it until a values folder exists")
+            for folder in shipped_android_locale_dirs():
+                if folder not in ANDROID_LOCALE_DIRS.values():
+                    report.note(f"res/{folder} exists but no picker offers it: not checked "
+                                f"(run Tools/gen_app_languages.py)")
+    for path in audited_catalogs():
+        if path.is_file():
+            extra = sorted(shipped_apple_langs(cached_catalog(path)) - set(LANGS))
+            if extra:
+                report.note(f"{_rel(path)} carries {extra}, which no picker offers: not checked")
+
+    glossary = load_glossary()
+    allow = load_allowlist()
+    backlog = load_backlog()
+    if glossary.problems:
+        report.fail(f"{_rel(GLOSSARY_PATH)} is inconsistent; fix it:", glossary.problems)
+    if allow.problems:
+        report.fail(f"{_rel(ALLOW_PATH)} has invalid entries; every allowance needs catalog, key, kind and "
+                    f"reason:", allow.problems)
+
+    baseline = load_baseline()
+
+    # --- Android ------------------------------------------------------------------------------------
+    if (ROOT / "android").is_dir():
+        report.section("Android: hardcoded UI copy, placeholders, edge whitespace")
+        android_literals = scan_android()
+        android_found = {(p, lit) for p, _line, lit in android_literals}
+        android_new = [f for f in android_literals if (f[0], f[2]) not in baseline["android"]]
+        if android_new:
+            report.fail(f"{len(android_new)} NEW hardcoded literal(s) in Compose UI: move each to "
+                        f"res/values/strings.xml with every offered language and read it with stringResource()",
+                        [f"{p}:{line}: {lit!r}" for p, line, lit in android_new])
+        else:
+            report.ok(f"no new hardcoded literals ({len(android_found)} pre-existing, tracked in the baseline)")
+        gone = baseline["android"] - android_found
+        if gone:
+            (report.fail if strict else report.note)(
+                f"{len(gone)} hardcoded-literal baseline entries no longer found: run "
+                f"`python3 Tools/i18n_audit.py --prune` to shrink {_rel(BASELINE_PATH)}")
+        for lang, keys in sorted(android_format_gaps().items()):
+            report.fail(f"{ANDROID_LOCALE_DIRS[lang]}: {len(keys)} string(s) whose placeholders differ from "
+                        f"English (a crash or a wrong number at run time); give the translation the same "
+                        f"%1$s/%1$d arguments", keys)
+        edge = android_edge_whitespace()
+        for locale_dir, keys in edge.items():
+            report.fail(f"{locale_dir}: {len(keys)} string(s) whose edge whitespace AAPT2 strips; keep the "
+                        f"joining space in code, or quote the resource", sorted(keys))
+        if not edge:
+            report.ok("no string resource leans on edge whitespace")
+    else:
+        report.section("Android")
+        report.note("no android/ tree in this checkout: skipped")
+
+    # --- Apple --------------------------------------------------------------------------------------
+    report.section("Apple: un-extracted UI copy, placeholders")
+    ios_literals, _gaps = scan_ios()
+    ios_found = {(p, lit) for p, _line, lit in ios_literals}
+    ios_new = [f for f in ios_literals if (f[0], f[2]) not in baseline["ios"]]
+    if ios_new:
+        report.fail(f"{len(ios_new)} NEW literal(s) absent from their target catalog: build in Xcode so the "
+                    f"key is extracted, then translate it into every offered language",
+                    [f"{p}:{line}: {lit!r}" for p, line, lit in ios_new])
+    else:
+        report.ok(f"no new un-extracted literals ({len(ios_found)} pre-existing, tracked in the baseline)")
+    gone = baseline["ios"] - ios_found
+    if gone:
+        (report.fail if strict else report.note)(
+            f"{len(gone)} un-extracted-literal baseline entries no longer found: run "
+            f"`python3 Tools/i18n_audit.py --prune` to shrink {_rel(BASELINE_PATH)}")
+    format_failures = 0
+    for path in audited_catalogs():
+        if not path.is_file():
+            continue
+        cat = cached_catalog(path)
         for lang in LANGS:
-            keys_missing = {
-                key for key, entry in cat.get("strings", {}).items()
-                if entry.get("shouldTranslate") is not False and not _is_translated(entry, lang)
-            }
-            if keys_missing:
-                missing[(rel, lang)] = keys_missing
-            fmt_gaps = set(apple_format_gaps(cat, lang))
-            if fmt_gaps:
-                formats[(rel, lang)] = fmt_gaps
-    return missing, formats
+            mismatched = apple_format_gaps(cat, lang)
+            if mismatched:
+                format_failures += 1
+                report.fail(f"{_rel(path)} [{lang}]: {len(mismatched)} translation(s) whose placeholders differ "
+                            f"from the key (a crash or a wrong value at run time)", mismatched)
+    if not format_failures:
+        report.ok(f"placeholders match in {len(audited_catalogs())} catalogs x {len(LANGS)} languages")
+    _ratchet_growth(report, base_ref, BASELINE_PATH,
+                    {("android",) + x for x in baseline["android"]} | {("ios",) + x for x in baseline["ios"]},
+                    lambda text: {(platform,) + tuple(x) for platform in ("android", "ios")
+                                  for x in json.loads(text).get(platform, [])},
+                    "hardcoded literal(s)", "Localize the literal instead of baselining it.")
+
+    # --- coverage and echoes, per key -----------------------------------------------------------------
+    cls = classify(collect_units(), collect_missing(), glossary, allow, backlog)
+    report.section("Coverage: every key in every offered language")
+    new_missing = [item for item in cls.new if isinstance(item, Missing)]
+    tracked_missing = [k for k in cls.needs_backlog if k[0] == "missing" and k in backlog]
+    if new_missing:
+        report.fail(f"{len(new_missing)} string(s) have no translation in an offered language, so they show "
+                    f"English: add every offered language in the same change", [describe(m) for m in new_missing])
+    else:
+        report.ok(f"no new gaps ({len(tracked_missing)} pre-existing, listed in {_rel(BACKLOG_PATH)})")
+
+    report.section("Echoes: translations that read exactly as their English")
+    new_echoes = [item for item in cls.new if isinstance(item, Unit)]
+    tracked_echoes = sum(1 for k in cls.needs_backlog if k[0] == "echo" and k in backlog)
+    if new_echoes:
+        report.fail(f"{len(new_echoes)} translation(s) read exactly as their English value. Translate each "
+                    f"(work list: --backlog-export <lang>; apply with Tools/i18n_apply.py). If the English is "
+                    f"right in that language, add an entry with kind and reason to {_rel(ALLOW_PATH)}; for a "
+                    f"term that stays English wherever it appears, to {_rel(GLOSSARY_PATH)}. The backlog takes "
+                    f"no new entries.", [describe(u) for u in new_echoes])
+    else:
+        report.ok(f"no new echoes ({len(cls.echoes)} identical to English: {len(cls.by_glossary)} by the "
+                  f"glossary, {len(cls.by_allow)} allowlisted, {tracked_echoes} in the backlog)")
+    if cls.unused_allow:
+        (report.fail if strict else report.note)(
+            f"{len(cls.unused_allow)} allowance(s) in {_rel(ALLOW_PATH)} match no echo any more: remove "
+            f"them (`python3 Tools/i18n_audit.py --prune` does)",
+            [f"{e.catalog} :: {e.key!r} [{'*' if e.langs is None else ','.join(sorted(e.langs))}]"
+             for e in cls.unused_allow])
+
+    report.section(f"Backlog ({_rel(BACKLOG_PATH)}): may only shrink")
+    if cls.fixed:
+        report.fail(f"{len(cls.fixed)} backlog entries no longer read English (translated, allowed, or the "
+                    f"key is gone) but are still listed, so they could regress unseen. Run "
+                    f"`python3 Tools/i18n_audit.py --prune` and commit the smaller backlog.",
+                    [describe_backlog_key(k) for k in sorted(cls.fixed)])
+    else:
+        per_lang: dict[str, int] = {}
+        for key in backlog:
+            per_lang[key[2]] = per_lang.get(key[2], 0) + 1
+        report.ok(f"every entry still stands for an English form: {len(backlog)} in all "
+                  f"({', '.join(f'{k} {v}' for k, v in sorted(per_lang.items()))})")
+    _ratchet_growth(report, base_ref, BACKLOG_PATH, backlog, lambda text: parse_backlog(json.loads(text)),
+                    "entries", "Translate the string (or allowlist it with a reason) instead.")
+
+    # --- stale catalog entries --------------------------------------------------------------------------
+    report.section("Stale catalog entries (Xcode no longer extracts the key)")
+    index = SourceIndex.build(("swift",))
+    verdicts = classify_stale(stale_entries(), index, allow)
+    dead = [v for v in verdicts if v.status == "unreferenced"]
+    if dead:
+        report.fail(f"{len(dead)} stale entries whose key no Swift source spells and no allowance explains: "
+                    f"nothing shows them, and they hide real echoes. `python3 Tools/i18n_audit.py --remove-stale` "
+                    f"removes the ones no source or resource spells at all; a key built at run time goes under "
+                    f"`stale` in {_rel(ALLOW_PATH)} with the reason.",
+                    [f"{v.catalog} :: {v.key!r}" for v in dead])
+    else:
+        counts = {s: sum(1 for v in verdicts if v.status == s) for s in ("swift", "allowed")}
+        report.ok(f"{len(verdicts)} stale entries, each still spelled in Swift ({counts['swift']}, mostly "
+                  f"package sources Xcode does not extract) or allowlisted with a reason ({counts['allowed']})")
+    live_stale = {(v.catalog, v.key) for v in verdicts}
+    unused_stale = sorted(set(allow.stale) - live_stale)
+    if unused_stale:
+        (report.fail if strict else report.note)(
+            f"{len(unused_stale)} `stale` allowance(s) name no stale entry any more: remove them "
+            f"(`--prune` does)",
+            [f"{c} :: {k!r}" for c, k in unused_stale])
+
+    # --- the shared core ----------------------------------------------------------------------------------
+    report.section("Shared core: " + ", ".join(CORE_PACKAGES))
+    core = scan_core(allow=allow)
+    if core.missing_keys:
+        report.fail(f"{len(core.missing_keys)} String(localized:) key(s) in the core have no catalog entry, so "
+                    f"they show English on both platforms: add each to Strand/Resources/Localizable.xcstrings "
+                    f"with every offered language (Xcode does not extract package sources; the entry stays "
+                    f"`stale`, which is expected for core keys)",
+                    [f"{f}:{line}: {lit!r}" for f, line, lit in core.missing_keys])
+    else:
+        report.ok("every String(localized:) key in the core has a catalog entry")
+    core_baseline = load_core_baseline()
+    found_sites = {(f, lit) for f, _line, lit in core.sentences}
+    new_sites = [s for s in core.sentences if (s[0], s[2]) not in core_baseline]
+    if new_sites:
+        report.fail(f"{len(new_sites)} NEW English sentence(s) in core source that can reach a screen untranslated: "
+                    f"use String(localized:) with a catalog entry in every language, or return a state the UI "
+                    f"translates. Text that never reaches a screen (a log, a model prompt, a developer error) "
+                    f"takes `// i18n: ignore <why>` on its line, or `// i18n: prompt|developer|data|table` near "
+                    f"the top of the file", [f"{f}:{line}: {lit!r}" for f, line, lit in new_sites])
+    else:
+        exempt = ", ".join(f"{why}: {n}" for why, n in sorted(core.exempt.items()))
+        report.ok(f"no new English sentences ({len(found_sites)} pre-existing in {_rel(CORE_BASELINE_PATH)}; "
+                  f"left alone: {exempt})")
+    gone_sites = core_baseline - found_sites
+    if gone_sites:
+        report.fail(f"{len(gone_sites)} core baseline entries no longer found (translated, marked or moved): "
+                    f"run `python3 Tools/i18n_audit.py --prune` so they cannot come back unseen",
+                    [f"{f}: {lit!r}" for f, lit in sorted(gone_sites)])
+    _ratchet_growth(report, base_ref, CORE_BASELINE_PATH, core_baseline,
+                    lambda text: load_core_baseline(text=text), "site(s)",
+                    "Localize the sentence or mark why it never reaches a screen.")
+    missing_core_exempt = sorted(f for f in allow.core_files if not (ROOT / f).is_file())
+    if missing_core_exempt:
+        (report.fail if strict else report.note)(
+            f"{len(missing_core_exempt)} `core` exemption(s) in {_rel(ALLOW_PATH)} name no file: remove "
+            f"them (`--prune` does)",
+            missing_core_exempt)
+
+    # --- what this gate cannot see ----------------------------------------------------------------------
+    report.section("Not visible to this gate")
+    report.note("text composed at run time (a `+` suffix, Text(String) holding core text, a value read from a "
+                "data file) is not visible to a static check; the runtime screen scan (I18N_CI_PLAN.md §3.3) is "
+                "what sees it")
+    report.note("the core check finds capitalised sentences of three or more words; a shorter label or a "
+                "lower-case fragment in core source is not seen")
+    gradle = ROOT / "android/app/build.gradle.kts"
+    if gradle.is_file() and core.plural_keys:
+        body = gradle.read_text(encoding="utf-8")
+        start = body.find("buildCoreLocalization by")
+        if start >= 0 and "variations" not in body[start:start + 4000]:
+            report.note(f"{core.plural_keys} core key(s) have plural forms, and buildCoreLocalization copies plain "
+                        f"values only: on Android they read English in every language (I18N_CI_PLAN.md Ü5)")
+    for base_rel, table in SCORE_NAME_TABLES.items():
+        if (ROOT / table).is_file():
+            langs = sorted(shipped_apple_langs(cached_catalog(ROOT / table)))
+            report.note(f"{table} names the scores in {', '.join(langs) or 'no language'}; elsewhere the switch "
+                        f"\"score names in my language\" keeps English names (owner decision E2, not gated)")
+
+    print(f"\ni18n gate: {'FAIL' if report.failed else 'PASS'}")
+    return 1 if report.failed else 0
 
 
 def ci_check(base_ref: str) -> int:
-    """CI gate, exempting a violation on either of two independent grounds:
+    """The workflow's entry point (`--ci BASE`), kept under its old name."""
+    return gate(base_ref, strict=False)
 
-    1. It's in the committed baseline (Tools/i18n_audit_baseline.json) — the
-       248-entry backlog #540/#558's improved scanner surfaced, tracked so it
-       can be closed incrementally instead of blocking the scanner fix itself.
-    2. It already exists at `base_ref` — so this PR didn't cause it. A prior
-       version of this gate audited the whole tree unconditionally, ignoring
-       base_ref entirely: a transient regression on `base_ref` itself (e.g. a
-       release generating a raw literal, #514) then red-flagged every open PR
-       whose diff never touched the offending file, and those PRs stayed red
-       until they got a fresh push, because a GitHub `pull_request` workflow
-       doesn't re-run just because the base branch changed. The baseline
-       alone doesn't cover this case — it's a fixed snapshot, so a *new*
-       regression on main after the snapshot was taken would still red-flag
-       every unrelated PR until someone updates the baseline. Diffing against
-       `base_ref` closes that gap: a violation already present there isn't
-       this PR's fault regardless of whether it made it into the baseline,
-       so a main-side regression is self-contained to whoever caused it
-       instead of spreading.
 
-    Locale-gap and format-mismatch checks aren't in the baseline (it only
-    tracks hardcoded literals) — the base_ref diff is their only exemption,
-    which is sufficient since that backlog is fully closed today.
-    """
-    base_read = ref_reader(base_ref)
-    failed = False
-    baseline = load_baseline()
+# ---------------------------------------------------------------------------
+# Maintenance: prune, seed, stale removal
+# ---------------------------------------------------------------------------
 
-    print(f"--- Android: no new hardcoded UI copy or focus-locale gaps vs {base_ref} ---")
-    cur_android = scan_android()
-    android_found = {(p, lit) for p, _line, lit in cur_android}
-    base_android_keys = {(path, literal) for path, _line, literal in scan_android(base_read)}
-    exempt_android = baseline["android"] | base_android_keys
-    new_android = [f for f in cur_android if (f[0], f[2]) not in exempt_android]
-    if new_android:
-        failed = True
-        print(f"FAIL {len(new_android)} new hardcoded literal(s):")
-        for path, line, literal in new_android[:30]:
-            print(f"  {path}:{line}: {literal!r}")
-    else:
-        note = f" ({len(android_found)} pre-existing, tracked in the baseline or on {base_ref})" if android_found else ""
-        print(f"  OK no new hardcoded literals{note}")
-    android_fixed = baseline["android"] - android_found
-    if android_fixed:
-        print(f"  {len(android_fixed)} baseline entr(y/ies) no longer found — run --update-baseline to shrink the backlog")
 
-    cur_gaps = android_strings_xml_gaps()
-    base_gaps = android_strings_xml_gaps(base_read)
-    cur_formats = android_format_gaps()
-    base_formats = android_format_gaps(base_read)
-    for lang in LANGS:
-        new_gap = sorted(cur_gaps.get(lang, set()) - base_gaps.get(lang, set()))
-        if new_gap:
-            failed = True
-            locale_dir = ANDROID_LOCALE_DIRS[lang]
-            print(f"FAIL {locale_dir}/strings.xml has {len(new_gap)} new missing key(s): {new_gap[:30]}")
+def prune() -> int:
+    """Drop every ratchet entry and every allowance that no longer stands for anything. Never adds one."""
+    cls = current_classification()
+    backlog = load_backlog()
+    kept = backlog - cls.fixed
+    write_backlog(kept)
+    print(f"{_rel(BACKLOG_PATH)}: {len(backlog)} -> {len(kept)}")
+    core = scan_core()
+    sites = load_core_baseline()
+    found = {(f, lit) for f, _line, lit in core.sentences}
+    write_core_baseline(sites & found)
+    print(f"{_rel(CORE_BASELINE_PATH)}: {len(sites)} -> {len(sites & found)}")
+    if ALLOW_PATH.is_file():
+        raw = json.loads(ALLOW_PATH.read_text(encoding="utf-8"))
+        unused = {(e.catalog, e.key, e.langs, e.variation) for e in cls.unused_allow}
+
+        def ident(item: dict) -> tuple:
+            lang = item.get("lang", "*")
+            langs = None if lang == "*" else frozenset([lang] if isinstance(lang, str) else lang)
+            return (item.get("catalog"), item.get("key"), langs, item.get("variation"))
+
+        live_stale = set(stale_entries())
+        kept = {
+            "echo": [i for i in raw.get("echo") or [] if ident(i) not in unused],
+            "stale": [i for i in raw.get("stale") or [] if (i.get("catalog"), i.get("key")) in live_stale],
+            "core": [i for i in raw.get("core") or [] if (ROOT / str(i.get("file", ""))).is_file()],
+        }
+        if any(len(kept[s]) != len(raw.get(s) or []) for s in kept):
+            print(f"{_rel(ALLOW_PATH)}: " + ", ".join(f"{s} {len(raw.get(s) or [])} -> {len(kept[s])}" for s in kept))
+            raw.update(kept)
+            write_allowlist(raw)
+    if BASELINE_PATH.is_file():
+        baseline = load_baseline()
+        android = {(p, lit) for p, _line, lit in scan_android()} if (ROOT / "android").is_dir() else set()
+        ios = {(p, lit) for p, _line, lit in scan_ios()[0]}
+        kept_android = sorted(baseline["android"] & android)
+        kept_ios = sorted(baseline["ios"] & ios)
+        BASELINE_PATH.write_text(json.dumps({"android": kept_android, "ios": kept_ios}, indent=2,
+                                            ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"{_rel(BASELINE_PATH)}: {len(baseline['android']) + len(baseline['ios'])} -> "
+              f"{len(kept_android) + len(kept_ios)}")
+    return 0
+
+
+def seed_ratchets() -> int:
+    """Write the backlog and the core baseline from today's tree. Adds entries: the gate rejects growth
+    over the base commit, so this is for the first seed and for an owner-approved reset only."""
+    cls = current_classification()
+    write_backlog(set(cls.needs_backlog))
+    write_core_baseline({(f, lit) for f, _line, lit in scan_core().sentences})
+    print(f"wrote {len(cls.needs_backlog)} backlog entries and the core baseline")
+    return 0
+
+
+def stale_report(remove: bool) -> int:
+    """Classify every stale entry against all tracked source and resources; with `remove`, delete the ones
+    nothing spells and write the reason for every kept one that Swift does not spell into the allowlist."""
+    allow = load_allowlist()
+    entries = stale_entries()
+    broad = SourceIndex.build(("swift", "kotlin", "python", "json"))
+    swift = SourceIndex.build(("swift",))
+    removable: dict[str, list[str]] = {}
+    keep_reasons: dict[tuple[str, str], str] = {}
+    counts: dict[str, int] = {}
+    for catalog, key in entries:
+        if swift.references(key):
+            counts["spelled in Swift"] = counts.get("spelled in Swift", 0) + 1
+            continue
+        refs = sorted(broad.references(key))
+        if refs:
+            kinds = sorted({Path(r).suffix.lstrip(".") or r for r in refs})
+            reason = f"spelled in {', '.join(kinds)} source ({refs[0]})"
+            counts["spelled outside Swift"] = counts.get("spelled outside Swift", 0) + 1
+        elif not re.search(r"\s", key.strip()):
+            reason = "a single word, which may be built at run time (an enum case or a raw value spelled differently)"
+            counts["single word, may be built at run time"] = counts.get("single word, may be built at run time", 0) + 1
         else:
-            locale_dir = ANDROID_LOCALE_DIRS[lang]
-            print(f"  OK {locale_dir}/strings.xml")
-        new_fmt = sorted(set(cur_formats.get(lang, [])) - set(base_formats.get(lang, [])))
-        if new_fmt:
-            failed = True
-            locale_dir = ANDROID_LOCALE_DIRS[lang]
-            print(f"FAIL {locale_dir}/strings.xml has {len(new_fmt)} new format mismatch(es): {new_fmt[:30]}")
+            removable.setdefault(catalog, []).append(key)
+            counts["removed: spelled nowhere"] = counts.get("removed: spelled nowhere", 0) + 1
+            continue
+        keep_reasons[(catalog, key)] = allow.stale.get((catalog, key), reason)
+    for why, n in sorted(counts.items()):
+        print(f"  {why}: {n}")
+    for catalog, keys in sorted(removable.items()):
+        print(f"  {catalog}: {len(keys)} removable")
+        for key in sorted(keys)[:10]:
+            print(f"    {key[:100]!r}")
+    if not remove:
+        return 0
+    for catalog, keys in removable.items():
+        path = ROOT / catalog
+        data = load_catalog(path)
+        for key in keys:
+            data["strings"].pop(key, None)
+        write_catalog(path, data)
+    raw = json.loads(ALLOW_PATH.read_text(encoding="utf-8")) if ALLOW_PATH.is_file() else {}
+    raw["stale"] = [{"catalog": c, "key": k, "reason": r} for (c, k), r in sorted(keep_reasons.items())]
+    write_allowlist(raw)
+    print(f"removed {sum(len(k) for k in removable.values())} entries; {len(keep_reasons)} kept with a reason "
+          f"in {_rel(ALLOW_PATH)}")
+    return 0
 
-    edge = android_edge_whitespace()
-    if edge:
-        failed = True
-        for locale_dir, keys in edge.items():
-            print(f"FAIL {locale_dir}/strings.xml has {len(keys)} string(s) whose edge whitespace "
-                  f"AAPT2 strips: {sorted(keys)[:30]}")
+
+def write_allowlist(raw: dict) -> None:
+    """The allowlist with one entry per line, so additions and removals read as one-line diffs."""
+    out = ["{"]
+    keys = [k for k in raw if k not in ("echo", "stale", "core")]
+    for key in keys:
+        value = raw[key]
+        if isinstance(value, list):
+            body = ",\n".join("    " + json.dumps(item, ensure_ascii=False) for item in value)
+            out.append(f"  {json.dumps(key)}: [\n{body}\n  ],")
+        else:
+            out.append(f"  {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)},")
+    for section in ("echo", "stale", "core"):
+        items = raw.get(section) or []
+        body = ",\n".join("    " + json.dumps(item, ensure_ascii=False) for item in items)
+        out.append(f'  "{section}": [\n{body}\n  ]' + ("," if section != "core" else ""))
+    out.append("}")
+    ALLOW_PATH.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Translation work: export, glossary report
+# ---------------------------------------------------------------------------
+
+
+def backlog_export(lang: str, out_path: str | None = None) -> int:
+    """The backlog of one language as a work list a translator (person or agent) fills in.
+
+    Each item carries the English, the current value, the catalog comment and the glossary terms it
+    contains with their rendering in this language. Fill `translation`, or, when the English is right,
+    `keep` with an allowlist kind and reason. Apply with `python3 Tools/i18n_apply.py <file>`.
+    """
+    if lang not in LANGS:
+        print(f"unknown language {lang!r}; offered: {', '.join(LANGS)}", file=sys.stderr)
+        return 2
+    glossary = load_glossary()
+    backlog = {k for k in load_backlog() if k[2] == lang}
+    units = {u.ident: u for u in collect_units([lang])}
+    base = _android_base()
+    items = []
+    for section, catalog, _lang, key, variation in sorted(backlog):
+        unit = units.get((catalog, lang, key, variation))
+        if section == "echo" and unit is None:
+            continue
+        if unit is not None:
+            english, current, comment, score = unit.english, unit.value, unit.comment, unit.score_context
+        elif catalog == ANDROID_CATALOG:
+            entry = base.get(key)
+            english = android_unescape(next(iter(entry.forms.values()), "")) if entry else ""
+            current, comment, score = None, "", (key + NATIVE_SUFFIX) in base
+            if entry and entry.tag != "string":
+                english = {v: android_unescape(t) for v, t in entry.forms.items()}
+        else:
+            cat = cached_catalog(ROOT / catalog)
+            entry = cat.get("strings", {}).get(key, {})
+            english = english_for(key, english_forms(key, entry), ())
+            current, comment, score = None, entry.get("comment", ""), False
+        hints = [
+            {"term": t.term, "rendering": t.rendering(lang), "keep": t.keeps(lang)}
+            for t in glossary.terms_in(english if isinstance(english, str) else " ".join(english.values()), score)
+        ]
+        items.append({
+            "kind": section,
+            "catalog": catalog,
+            "key": key,
+            "variation": variation,
+            "english": english,
+            "current": current,
+            "comment": comment,
+            "score_name_sentence": score,
+            "placeholders": sorted(PLACEHOLDER_PATTERN.findall(english if isinstance(english, str) else "")),
+            "glossary": hints,
+            "translation": None,
+            "keep": None,
+        })
+    document = {
+        "lang": lang,
+        "language": LANGUAGE_NAMES.get(lang, lang),
+        "instructions": [
+            "Fill `translation` with the text in this language, keeping every placeholder of `english`",
+            "(same count and type; positional %1$@ may be reordered). Follow `glossary`: a term marked keep stays",
+            "in English, any other term uses its rendering. score_name_sentence: Recovery, Strain and Sleep are",
+            "score names here and stay English (owner decision, commit 049de67).",
+            "When the English is already right in this language (a brand, unit, name or cognate), leave",
+            "`translation` null and set `keep` to {\"kind\": <brand|unit|term|name|cognate|owner>, \"reason\": \"...\"}.",
+            "Android `english` may be an object of plural/array forms: give `translation` as an object with the",
+            "same form names (plural.one, plural.few, ... as the language needs).",
+            "Apply: python3 Tools/i18n_apply.py <this file>",
+        ],
+        "items": items,
+    }
+    text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    if out_path:
+        Path(out_path).write_text(text, encoding="utf-8")
+        print(f"wrote {len(items)} item(s) for {lang} to {out_path}")
     else:
-        print("  OK no string resource leans on edge whitespace")
+        sys.stdout.write(text)
+    return 0
 
-    concatenations = android_ui_string_concatenations()
-    if concatenations:
-        failed = True
-        print(f"FAIL {len(concatenations)} localized Android string(s) are concatenated in code:")
-        for path, line, key in concatenations[:30]:
-            print(f"  {path}:{line}: {key}")
-    else:
-        print("  OK no localized Android string is assembled by concatenation")
 
-    print(f"\n--- Apple: no new un-extracted UI copy or focus-locale gaps vs {base_ref} ---")
-    cur_ios, _cur_ios_lang_gaps = scan_ios()
-    ios_found = {(p, lit) for p, _line, lit in cur_ios}
-    base_ios_keys = {(path, literal) for path, _line, literal in scan_ios(base_read)[0]}
-    exempt_ios = baseline["ios"] | base_ios_keys
-    new_ios = [f for f in cur_ios if (f[0], f[2]) not in exempt_ios]
-    if new_ios:
-        failed = True
-        print(f"FAIL {len(new_ios)} new literal(s) absent from their target catalog:")
-        for path, line, literal in new_ios[:30]:
-            print(f"  {path}:{line}: {literal!r}")
-    else:
-        note = f" ({len(ios_found)} pre-existing, tracked in the baseline or on {base_ref})" if ios_found else ""
-        print(f"  OK no new un-extracted literals{note}")
-    ios_fixed = baseline["ios"] - ios_found
-    if ios_fixed:
-        print(f"  {len(ios_fixed)} baseline entr(y/ies) no longer found — run --update-baseline to shrink the backlog")
-    allowance = extra_locale_allowance()
-    extra_apple_gaps: dict[str, int] = {}
-    cur_missing, cur_fmt = apple_missing_and_format_gaps()
-    base_missing, base_fmt = apple_missing_and_format_gaps(base_read)
-    for _dirs, catalog_path in CATALOGS:
-        rel = str(catalog_path.relative_to(ROOT))
-        # #844: count the shipped locales OUTSIDE the focus set while the catalog is already parsed,
-        # and gate them below. Reloading each catalog for a second pass wasted a full re-parse of a
-        # 3255-string file. Deliberately disk-based like the rest of this ratchet (not base_ref-diffed
-        # like the LANGS check below): the allowance file is already the mechanism that keeps a main-side
-        # change here from spreading to unrelated PRs, by tracking a target count instead of demanding
-        # zero, so it doesn't need base_ref's protection on top.
-        cat = load_catalog(catalog_path)
-        for extra in sorted(shipped_apple_langs(cat) - set(LANGS)):
-            extra_apple_gaps[f"{rel}:{extra}"] = sum(
-                1 for v in cat.get("strings", {}).values()
-                if v.get("shouldTranslate") is not False and not _is_translated(v, extra)
-            )
-            # COVERAGE for these locales is ratcheted, because they carry inherited gaps that would
-            # red-check every open PR. FORMAT is not: a specifier the translation drops or invents is
-            # a runtime substitution bug, not a gap, and it is exactly as broken in Russian as in
-            # German. Checking it only for LANGS left zh, it, ru and pl free to ship a dropped `%@`
-            # through a green board, which is how `%lld app%@ on` and `%lld frame%@ captured this
-            # session.` kept a Russian mismatch each for as long as they existed. Zero tolerance
-            # here is affordable because the count across every catalogue and every locale is now 0.
-            extra_format_gaps = apple_format_gaps(cat, extra)
-            if extra_format_gaps:
-                failed = True
-                print(f"FAIL {catalog_path.relative_to(ROOT)} {extra}: "
-                      f"{len(extra_format_gaps)} format mismatch(es): {extra_format_gaps[:10]}")
-        for lang in LANGS:
-            key = (rel, lang)
-            new_missing = sorted(cur_missing.get(key, set()) - base_missing.get(key, set()))
-            if new_missing:
-                failed = True
-                print(f"FAIL {rel} {lang}: {len(new_missing)} new missing translation(s): {new_missing[:30]}")
-            else:
-                print(f"  OK {rel} {lang}")
-            new_fmt_gap = sorted(cur_fmt.get(key, set()) - base_fmt.get(key, set()))
-            if new_fmt_gap:
-                failed = True
-                print(f"FAIL {rel} {lang}: {len(new_fmt_gap)} new format mismatch(es): {new_fmt_gap[:10]}")
-
-    # A key that EXISTS in a language still says nothing about whether it was TRANSLATED. This section is
-    # the difference between "complete" and "translated": it counts localizations whose value is the
-    # English source verbatim, on BOTH platforms. See `echoed_translation_counts`.
-    print("\n--- Translations that are still the English source (ratcheting allowance) ---")
-    echo_failed = False
-    echoes = echoed_translation_counts()
-    echo_allowed = echo_allowance()
-    echo_improved: list[str] = []
-    for target in sorted(set(echoes) | set(echo_allowed)):
-        found = echoes.get(target, 0)
-        allowed = echo_allowed.get(target, 0)
-        if found > allowed:
-            failed = True
-            echo_failed = True
-            print(f"FAIL {target}: {found} untranslated echo(es) exceeds the allowance of {allowed}")
-        elif found < allowed:
-            echo_improved.append(f"{target}: {allowed} -> {found}")
-    for line in echo_improved:
-        print(f"  IMPROVED {line}")
-    if echo_improved:
-        print(f"  Lower these in {ECHO_BASELINE_PATH.relative_to(ROOT)} to lock the gain in.")
-    if not echo_failed and not echo_improved:
-        print(f"  OK no new English-only translations ({sum(echoes.values())} tracked, ratcheting down)")
-
-    # #844: every OTHER shipped locale, gated against a ratcheting allowance. LANGS above stays at zero
-    # tolerance; these carry real pre-existing debt (StrandDesign ships 14 of 95 Italian), so the gate
-    # blocks GROWTH rather than demanding the backlog be cleared before anyone can merge.
-    print("\n--- Locales beyond the focus set: no NEW gaps (ratcheting allowance) ---")
-    # Local, NOT the global `failed`: an earlier section failing (a German string, an un-extracted
-    # literal) must not silence this section's own verdict. Reporting nothing here reads as "did not
-    # run", which is the worst thing a gate can say to someone trying to understand a red build.
-    locale_failed = False
-    improved: list[str] = []
-    seen_targets: set[str] = set()
-    for target, missing in sorted(extra_apple_gaps.items()):
-        seen_targets.add(target)
-        allowed = allowance.get(target, 0)
-        if missing > allowed:
-            failed = True
-            locale_failed = True
-            print(f"FAIL {target}: missing={missing} exceeds the allowance of {allowed}")
-        elif missing < allowed:
-            improved.append(f"{target}: {allowed} -> {missing}")
-    base_path = ROOT / "android/app/src/main/res/values/strings.xml"
-    base_keys = set(re.findall(r'<(?:string|plurals) name="([^"]+)"', base_path.read_text(encoding="utf-8")))
-    for locale_dir in shipped_android_locale_dirs():
-        if locale_dir in ANDROID_LOCALE_DIRS.values():
-            continue   # already hard-gated above
-        lang_path = ROOT / f"android/app/src/main/res/{locale_dir}/strings.xml"
-        lang_keys = set(re.findall(r'<(?:string|plurals) name="([^"]+)"', lang_path.read_text(encoding="utf-8")))
-        missing = len((base_keys - ANDROID_EXEMPT_KEYS) - lang_keys)
-        target = f"{locale_dir}/strings.xml"
-        seen_targets.add(target)
-        allowed = allowance.get(target, 0)
-        if missing > allowed:
-            failed = True
-            locale_failed = True
-            print(f"FAIL {target}: missing={missing} exceeds the allowance of {allowed}")
-        elif missing < allowed:
-            improved.append(f"{target}: {allowed} -> {missing}")
-    # An allowance for a target that no longer exists (locale removed, catalog dropped) can never be
-    # satisfied and silently inflates the tracked total, so surface it rather than let it rot.
-    for stale in sorted(set(allowance) - seen_targets):
-        print(f"  STALE {stale} is no longer present — drop it from {EXTRA_LOCALE_BASELINE_PATH.name}.")
-    for line in improved:
-        print(f"  IMPROVED {line}. Lower it in {EXTRA_LOCALE_BASELINE_PATH.name}.")
-    if not locale_failed:
-        tracked = sum(allowance.values())
-        print(f"  OK no new gaps in the non-focus locales ({tracked} tracked, ratcheting down)")
-
-    return 1 if failed else 0
+def glossary_report(only_lang: str | None = None, full: bool = False) -> int:
+    """Translations that render a glossary term differently from the glossary. Informs translation work;
+    it does not fail the gate (yet)."""
+    glossary = load_glossary()
+    for problem in glossary.problems:
+        print(f"  glossary problem: {problem}")
+    langs = [only_lang] if only_lang else LANGS
+    units = [u for u in collect_units(langs) if u.state in ("translated", "")]
+    total = 0
+    score_spellings = {s for term in glossary.terms if term.context == "score-name" for s in term.spellings}
+    for term in glossary.terms:
+        patterns = [re.compile(r"(?<![^\W_])" + re.escape(s) + r"(?![^\W_])") for s in term.spellings]
+        for lang in langs:
+            expected = term.rendering(lang)
+            if not expected:
+                continue
+            accepted = [alt.casefold() for alt in term.alternatives(lang)]
+            if term.keeps(lang):
+                accepted += [s.casefold() for s in term.spellings]
+            offenders = []
+            for unit in units:
+                if unit.lang != lang:
+                    continue
+                if term.context == "score-name" and not unit.score_context:
+                    continue
+                # In a score name's sentence the word is the score's name, not the general term.
+                if term.context is None and unit.score_context and set(term.spellings) & score_spellings:
+                    continue
+                if not any(p.search(unit.english) for p in patterns):
+                    continue
+                value = unit.value.casefold()
+                if not any(alt in value for alt in accepted):
+                    offenders.append(unit)
+            if offenders:
+                total += len(offenders)
+                print(f"{term.term} [{lang}] expected {expected!r}: {len(offenders)} translation(s) differ")
+                for unit in (offenders if full else offenders[:5]):
+                    print(f"    {unit.catalog} :: {unit.key[:70]!r} = {unit.value[:90]!r}")
+    print(f"\n{total} translation(s) render a glossary term differently (report only, not gated)")
+    return 0
 
 
 def catalog_summary() -> None:
@@ -1751,20 +3047,52 @@ def catalog_summary() -> None:
         print(" ", line)
 
 
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Translation audit and gate; see docs/fork/i18n/README.md.")
     ap.add_argument("--platform", choices=["ios", "android", "all"], default="all")
-    ap.add_argument("--full", action="store_true", help="print every finding, not just counts")
-    ap.add_argument("--ci", metavar="BASE_REF", help="coverage gate: fail only on violations new vs BASE_REF or the baseline; see ci_check() docstring")
-    ap.add_argument("--update-baseline", action="store_true", help="rewrite Tools/i18n_audit_baseline.json from the current hardcoded-literal scan (see load_baseline() docstring). Does NOT touch Tools/i18n_extra_locale_baseline.txt — that one is lowered by hand, so shrinking it stays a deliberate act")
+    ap.add_argument("--full", action="store_true", help="print every finding, not just the first 30")
+    ap.add_argument("--ci", metavar="BASE_REF",
+                    help="the gate for pushes and pull requests; BASE_REF is the commit the may-only-shrink "
+                         "files (backlog, baselines) are compared with")
+    ap.add_argument("--strict", nargs="?", const="", metavar="BASE_REF",
+                    help="the release gate over the whole tree: also fails on allowlist and baseline entries "
+                         "that no longer match anything (optional BASE_REF as for --ci)")
+    ap.add_argument("--update-baseline", action="store_true",
+                    help="rewrite Tools/i18n_audit_baseline.json from the current hardcoded-literal scan; the gate "
+                         "rejects growth over the base, so this only helps after literals moved or were fixed")
+    ap.add_argument("--prune", action="store_true",
+                    help="drop backlog and baseline entries that no longer stand for anything (never adds)")
+    ap.add_argument("--seed-ratchets", action="store_true",
+                    help="write the backlog and the core baseline from today's tree (first seed, owner-approved "
+                         "reset); the gate rejects any entry the base commit does not have")
+    ap.add_argument("--backlog-export", metavar="LANG", help="the backlog of one language as a JSON work list")
+    ap.add_argument("--out", metavar="PATH", help="with --backlog-export: write to this file")
+    ap.add_argument("--glossary-report", nargs="?", const="", metavar="LANG",
+                    help="translations that render a glossary term differently (report only)")
+    ap.add_argument("--stale-report", action="store_true", help="classify the catalogs' stale entries")
+    ap.add_argument("--remove-stale", action="store_true",
+                    help="remove stale entries no source or resource spells; keep the rest with a reason")
     args = ap.parse_args()
 
     if args.update_baseline:
         write_baseline()
         return 0
-
+    if args.prune:
+        return prune()
+    if args.seed_ratchets:
+        return seed_ratchets()
+    if args.backlog_export:
+        return backlog_export(args.backlog_export, args.out)
+    if args.glossary_report is not None:
+        return glossary_report(args.glossary_report or None, args.full)
+    if args.stale_report or args.remove_stale:
+        return stale_report(args.remove_stale)
+    if args.strict is not None:
+        return gate(args.strict or None, strict=True, full=args.full)
     if args.ci:
-        return ci_check(args.ci)
+        return gate(args.ci, strict=False, full=args.full)
 
     if args.platform in ("android", "all"):
         print("=== Android: hardcoded UI literals (never localized) ===")
@@ -1789,17 +3117,10 @@ def main() -> int:
                 for k in sorted(keys):
                     print(f"    {k}")
 
-        print("\n=== Android: localized resources assembled by concatenation ===")
-        concatenations = android_ui_string_concatenations()
-        if not concatenations:
-            print("  none")
-        for rel, line_no, key in concatenations:
-            print(f"  {rel}:{line_no}: {key}")
-
-        print("\n=== Android: values-<locale>/strings.xml key gaps ===")
+        print("\n=== Android: values-<locale>/ key gaps (every offered language) ===")
         gaps = android_strings_xml_gaps()
         if not gaps:
-            print("  none (focus locales all present and complete, or no locale dir exists)")
+            print("  none")
         for lang, keys in gaps.items():
             print(f"  {lang}: {len(keys)} gap(s)")
             if args.full:
@@ -1829,6 +3150,12 @@ def main() -> int:
 
         catalog_summary()
 
+    print("\n=== Backlog per language (Tools/i18n_backlog.json) ===")
+    per: dict[tuple[str, str], int] = {}
+    for section, _catalog, lang, _key, _variation in load_backlog():
+        per[(lang, section)] = per.get((lang, section), 0) + 1
+    for lang in LANGS:
+        print(f"  {lang}: echo={per.get((lang, 'echo'), 0)} missing={per.get((lang, 'missing'), 0)}")
     return 0
 
 

@@ -21,7 +21,17 @@ import FoundationXML
 
 enum GpxParser {
 
-    static func parse(data: Data) -> ActivityFileImportResult {
+    /// The places of the file in order: the track, else the planned route. Waypoints alone are single places, no way
+    /// between them.
+    static func places(data: Data) -> [CourseFile.Point] {
+        let delegate = read(data)
+        guard !delegate.aborted else { return [] }
+        return delegate.path.compactMap { s in
+            s.point.map { CourseFile.Point(lat: $0.lat, lon: $0.lon, elevationM: s.elevationM) }
+        }
+    }
+
+    private static func read(_ data: Data) -> GpxDelegate {
         let delegate = GpxDelegate()
         let parser = XMLParser(data: BOM.stripUTF8(data))
         parser.delegate = delegate
@@ -30,13 +40,17 @@ enum GpxParser {
         parser.shouldResolveExternalEntities = false
         parser.externalEntityResolvingPolicy = .never
 
-        let ok = parser.parse()
+        _ = parser.parse()
+        return delegate
+    }
+
+    static func parse(data: Data) -> ActivityFileImportResult {
+        let delegate = read(data)
         // A hard XML error after some points still keeps what we decoded (tolerant import) — but if the
         // delegate aborted because the file blew a guard, treat it as no-activity rather than partial.
         if delegate.aborted {
             return ActivityFileImportResult(activity: nil, kind: .gpx, skipped: delegate.skipped)
         }
-        _ = ok
         return ActivityFileImporter.build(
             kind: .gpx,
             samples: delegate.samples,
@@ -54,7 +68,20 @@ enum GpxParser {
 // MARK: - Delegate
 
 private final class GpxDelegate: NSObject, XMLParserDelegate {
-    var samples: [ActivityFileImporter.TrackSample] = []
+    /// Points by the element that carried them. Only the recorded track forms the activity; planned
+    /// route points, then waypoints, stand in only when the file has no track at all (a waypoint or
+    /// a planned route added to a track would lengthen it by the jumps to and from those points).
+    private var trackSamples: [ActivityFileImporter.TrackSample] = []
+    private var routeSamples: [ActivityFileImporter.TrackSample] = []
+    private var waypointSamples: [ActivityFileImporter.TrackSample] = []
+    private var pointKind = "trkpt"
+
+    var samples: [ActivityFileImporter.TrackSample] {
+        if !trackSamples.isEmpty { return trackSamples }
+        if !routeSamples.isEmpty { return routeSamples }
+        return waypointSamples
+    }
+    var path: [ActivityFileImporter.TrackSample] { trackSamples.isEmpty ? routeSamples : trackSamples }
     var sport: String?
     var skipped = 0
     var aborted = false
@@ -95,6 +122,7 @@ private final class GpxDelegate: NSObject, XMLParserDelegate {
         switch local {
         case "trkpt", "rtept", "wpt":
             inTrkpt = true
+            pointKind = local
             curLat = attributeDict["lat"].flatMap(Double.init)
             curLon = attributeDict["lon"].flatMap(Double.init)
             curEle = nil; curTime = nil; curHr = nil
@@ -155,8 +183,13 @@ private final class GpxDelegate: NSObject, XMLParserDelegate {
     }
 
     private func appendSample(_ s: ActivityFileImporter.TrackSample) {
-        if samples.count >= ActivityFileImporter.maxPoints { aborted = true; return }
-        samples.append(s)
+        let total = trackSamples.count + routeSamples.count + waypointSamples.count
+        if total >= ActivityFileImporter.maxPoints { aborted = true; return }
+        switch pointKind {
+        case "rtept": routeSamples.append(s)
+        case "wpt": waypointSamples.append(s)
+        default: trackSamples.append(s)
+        }
     }
 
     /// Parse a GPX/ISO-8601 timestamp (`2026-06-01T10:00:00Z`, with optional fractional seconds /

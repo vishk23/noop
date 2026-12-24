@@ -14,10 +14,12 @@ final class CycleAwarenessGateTests: XCTestCase {
         XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: "male"))
     }
 
-    /// The profiles the menstrual-cycle read applies to (female / nonbinary) DO see the opt-in.
-    func testFemaleAndNonbinaryAreIncluded() {
+    /// The one audience rule (phase 3, Q59): female, or nonbinary with the female body formulas.
+    func testFemaleAndNonbinaryWithFemaleFormulasAreIncluded() {
         XCTAssertTrue(ProfileStore.cycleAwarenessApplies(sex: "female"))
-        XCTAssertTrue(ProfileStore.cycleAwarenessApplies(sex: "nonbinary"))
+        XCTAssertTrue(ProfileStore.cycleAwarenessApplies(sex: "nonbinary", bodyFormulaSex: "female"))
+        XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: "nonbinary", bodyFormulaSex: "male"))
+        XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: "nonbinary"))
     }
 
     /// The gate is case- and whitespace-insensitive so a stored "Male"/" male " never slips through as
@@ -28,11 +30,10 @@ final class CycleAwarenessGateTests: XCTestCase {
         XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: "  male  "))
     }
 
-    /// Fail OPEN, not closed: an unrecognised value still sees the opt-in rather than being silently
-    /// excluded; only an explicit "male" is gated out.
-    func testUnknownValueDefaultsToShowingTheOptIn() {
-        XCTAssertTrue(ProfileStore.cycleAwarenessApplies(sex: ""))
-        XCTAssertTrue(ProfileStore.cycleAwarenessApplies(sex: "intersex"))
+    /// One rule, so an unset or unrecognised value is not offered the opt-in (Q59).
+    func testUnknownValueIsNotOffered() {
+        XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: ""))
+        XCTAssertFalse(ProfileStore.cycleAwarenessApplies(sex: "intersex"))
     }
 
     /// The instance accessor reflects the live `sex` field, so the views (which read
@@ -51,10 +52,10 @@ final class CycleAwarenessGateTests: XCTestCase {
     func testHiddenSuppressesTheOfferForEligibleProfiles() {
         // Eligible + not hidden → visible (the default).
         XCTAssertTrue(ProfileStore.cycleAwarenessVisible(sex: "female", hidden: false))
-        XCTAssertTrue(ProfileStore.cycleAwarenessVisible(sex: "nonbinary", hidden: false))
+        XCTAssertTrue(ProfileStore.cycleAwarenessVisible(sex: "nonbinary", hidden: false, bodyFormulaSex: "female"))
         // Eligible + hidden → suppressed by the user's own choice.
         XCTAssertFalse(ProfileStore.cycleAwarenessVisible(sex: "female", hidden: true))
-        XCTAssertFalse(ProfileStore.cycleAwarenessVisible(sex: "nonbinary", hidden: true))
+        XCTAssertFalse(ProfileStore.cycleAwarenessVisible(sex: "nonbinary", hidden: true, bodyFormulaSex: "female"))
         // Ineligible (male) stays ineligible whatever the flag — the two conditions compose.
         XCTAssertFalse(ProfileStore.cycleAwarenessVisible(sex: "male", hidden: false))
         XCTAssertFalse(ProfileStore.cycleAwarenessVisible(sex: "male", hidden: true))

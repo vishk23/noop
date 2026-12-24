@@ -7,7 +7,7 @@ import com.noop.analytics.StressOnsetDetector
 /**
  * BiofeedbackPrefs — the small, on-device pref surface for the haptic-biofeedback pillar (the Kotlin twin
  * of Strand/Screens/BiofeedbackPrefs.swift): the locked resonance pace + its date (L1), the
- * "stress check-ins (haptic)" master/sub toggles + the replay-safe StressOnsetDetector state (L3).
+ * stress check-in master/sub toggles + the replay-safe StressOnsetDetector state (L3).
  *
  * SharedPreferences-backed via [NoopPrefs.of] (the same store the rest of the app uses), single-user,
  * on-device — nothing here leaves the device. Toggles default OFF / safe (opt-in, manual-first). A
@@ -20,12 +20,9 @@ object BiofeedbackPrefs {
 
     private const val KEY_LOCKED_PACE = "biofeedback.resonanceBpm"
     private const val KEY_LOCKED_DATE = "biofeedback.resonanceLockedAt"
-    private const val KEY_CHECK_IN = "biofeedback.stressCheckIn"
-    private const val KEY_AUTO_NUDGE = "biofeedback.stressAutoNudge"
-    private const val KEY_QUIET_HOURS = "biofeedback.stressQuietHours"
+    internal const val KEY_CHECK_IN = "biofeedback.stressCheckIn"
+    internal const val KEY_AUTO_NUDGE = "biofeedback.stressAutoNudge"
     private const val KEY_USE_RESONANCE = "biofeedback.stressUseResonancePace"
-    private const val KEY_QUIET_START = "biofeedback.stressQuietStartMin"
-    private const val KEY_QUIET_END = "biofeedback.stressQuietEndMin"
     private const val KEY_ST_BASELINE = "biofeedback.stOnsetBaseline"
     private const val KEY_ST_WAS_BELOW = "biofeedback.stOnsetWasBelow"
     private const val KEY_ST_LAST_FIRE = "biofeedback.stOnsetLastFire"
@@ -52,16 +49,25 @@ object BiofeedbackPrefs {
     // ── L3 toggles → engine Config ────────────────────────────────────────────
 
     fun checkInEnabled(context: Context): Boolean = NoopPrefs.of(context).getBoolean(KEY_CHECK_IN, false)
-    fun setCheckInEnabled(context: Context, on: Boolean) =
-        NoopPrefs.of(context).edit().putBoolean(KEY_CHECK_IN, on).apply()
+    fun setCheckInEnabled(context: Context, on: Boolean) {
+        NoopPrefs.of(context).edit().putBoolean(KEY_CHECK_IN, on).apply {
+            if (!on) putBoolean(KEY_AUTO_NUDGE, false)
+        }.apply()
+        if (!on) clearCheckIn(context)
+    }
 
     fun autoNudge(context: Context): Boolean = NoopPrefs.of(context).getBoolean(KEY_AUTO_NUDGE, false)
-    fun setAutoNudge(context: Context, on: Boolean) =
+    fun setAutoNudge(context: Context, on: Boolean) {
         NoopPrefs.of(context).edit().putBoolean(KEY_AUTO_NUDGE, on).apply()
+        if (!on) clearCheckIn(context)
+    }
 
-    fun quietHoursEnabled(context: Context): Boolean = NoopPrefs.of(context).getBoolean(KEY_QUIET_HOURS, true)
-    fun setQuietHoursEnabled(context: Context, on: Boolean) =
-        NoopPrefs.of(context).edit().putBoolean(KEY_QUIET_HOURS, on).apply()
+    private fun clearCheckIn(context: Context) {
+        StressNudgeCenter.dismiss()
+        com.noop.notif.StressCheckInNotifier.cancel(context)
+    }
+
+    fun automaticCheckIns(context: Context) = checkInEnabled(context) && autoNudge(context)
 
     fun useResonancePace(context: Context): Boolean = NoopPrefs.of(context).getBoolean(KEY_USE_RESONANCE, true)
     fun setUseResonancePace(context: Context, on: Boolean) =
@@ -74,17 +80,10 @@ object BiofeedbackPrefs {
      */
     fun checkInLockedPace(useResonance: Boolean, locked: Double?): Double? = if (useResonance) locked else null
 
-    private fun quietStartMin(context: Context): Int = NoopPrefs.of(context).getInt(KEY_QUIET_START, 22 * 60)
-    private fun quietEndMin(context: Context): Int = NoopPrefs.of(context).getInt(KEY_QUIET_END, 7 * 60)
-
-    /** Build the engine config from the persisted toggles for the central L3 hook (Wave 3). */
-    fun stressConfig(context: Context): StressOnsetDetector.Config = StressOnsetDetector.Config(
+    /** Quiet hours and wrist preferences apply only when mirroring the phone notification. */
+    fun stressConfig(context: Context) = StressOnsetDetector.Config(
         enabled = checkInEnabled(context),
         autoNudge = autoNudge(context),
-        quietHoursEnabled = quietHoursEnabled(context),
-        quietStartMinutes = quietStartMin(context),
-        quietEndMinutes = quietEndMin(context),
-        buzzLoops = 1,
     )
 
     // ── L3 replay-safe state ──────────────────────────────────────────────────
@@ -110,4 +109,82 @@ object BiofeedbackPrefs {
 
     /** The coherence fallback pace, re-exported so UI code reads it from one place. */
     val fallbackBpm: Double get() = ResonanceEngine.FALLBACK_BPM
+}
+
+/**
+ * The stress check-in's detector state, held in memory between evaluations, and the rule for when it reaches
+ * [BiofeedbackPrefs]: a changed state at most once a minute, one that carries a new nudge at once (so a relaunch
+ * cannot repeat it), and whatever is outstanding when the app leaves the foreground or the strap service ends.
+ * The owner's rule of 2026-12-03 (Q14), the same on both platforms.
+ *
+ * A Kotlin mirror of the core's `ThrottledPersistence` (Packages/StrandCore, ThrottledPersistence.swift), which
+ * carries the tests. Not called through the core on purpose: this runs on every stress evaluation, and a JNI
+ * round trip with JSON for three comparisons would cost more than the write it saves.
+ *
+ * The baseline is kept at the precision the preferences store it in (a Float), so the detector sees exactly the
+ * values it saw when it read the preferences on every evaluation.
+ */
+object StressStateStore {
+    const val INTERVAL_MS = 60_000L
+
+    private val lock = Any()
+    private var appContext: Context? = null
+    private var value: StressOnsetDetector.State? = null
+    private var persisted: StressOnsetDetector.State? = null
+    /** When the current minute began; null until the first state after a launch. */
+    private var windowStartMs: Long? = null
+
+    init {
+        com.noop.core.CoreForeground.addBackgroundListener { flush() }
+    }
+
+    /** The latest state, written or not; the detector reads this one. */
+    fun current(context: Context): StressOnsetDetector.State = synchronized(lock) { loadedLocked(context) }
+
+    /** Takes the detector's next state and writes it when the rule says so. */
+    fun advance(context: Context, next: StressOnsetDetector.State, nowMs: Long = System.currentTimeMillis()) {
+        val due = synchronized(lock) {
+            loadedLocked(context)
+            val kept = next.copy(baselineRMSSD = next.baselineRMSSD.toFloat().toDouble())
+            value = kept
+            val urgent = kept.lastFireAt != persisted?.lastFireAt
+            val start = windowStartMs
+            if (start == null) {
+                // The first state after a launch starts the minute rather than writing.
+                windowStartMs = nowMs
+                if (urgent) flushLocked(nowMs) else null
+            } else if (urgent || kotlin.math.abs(nowMs - start) >= INTERVAL_MS) {
+                // `abs`: a clock set back must not hold the next write off until it has caught up.
+                flushLocked(nowMs)
+            } else {
+                null
+            }
+        }
+        due?.let { appContext?.let { c -> BiofeedbackPrefs.saveStressState(c, it) } }
+    }
+
+    /** Writes whatever is outstanding; for leaving the foreground and for the strap service ending. */
+    fun flush(nowMs: Long = System.currentTimeMillis()) {
+        val due = synchronized(lock) { flushLocked(nowMs) }
+        due?.let { appContext?.let { c -> BiofeedbackPrefs.saveStressState(c, it) } }
+    }
+
+    private fun loadedLocked(context: Context): StressOnsetDetector.State {
+        value?.let { return it }
+        val app = context.applicationContext
+        appContext = app
+        val stored = BiofeedbackPrefs.loadStressState(app)
+        value = stored
+        persisted = stored
+        return stored
+    }
+
+    /** The state to write now, or null when the preferences already hold it. Starts a new minute. */
+    private fun flushLocked(nowMs: Long): StressOnsetDetector.State? {
+        windowStartMs = nowMs
+        val v = value ?: return null
+        if (v == persisted) return null
+        persisted = v
+        return v
+    }
 }

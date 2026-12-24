@@ -1,28 +1,42 @@
 import SwiftUI
 
-/// The data-visualisation colour style: the brand "Titanium & Gold" data ramps, or a "Classic"
+/// The data-visualisation colour style: the brand "Titanium & Gold" data ramps, a "Classic"
 /// throwback — the recognizable red → amber → green readiness scale (cool→hot zones, green→red stress,
-/// purple REM) that health apps have always used. Works in BOTH light and dark. It only re-colours the
-/// DATA encodings (gauge rings, charts, sparklines, scales, stage bands) — never the chrome/surfaces.
+/// purple REM) that health apps have always used — or "Apple Health", built from Apple's own public
+/// iOS system semantic colours (the same reds/greens/indigo Apple's own Health app uses for its
+/// category icons). Works in BOTH light and dark. It only re-colours the DATA encodings (gauge rings,
+/// charts, sparklines, scales, stage bands) — never the chrome/surfaces.
 ///
 /// Read globally via `StrandPalette.chartStyle` (set from `@AppStorage(ChartStyle.storageKey)` at the
 /// app root); the data-ramp accessors in `StrandPalette` branch on it. The app root keys its content on
 /// the raw value so a flip re-renders the visible charts live.
 public enum ChartStyle: String, CaseIterable, Identifiable, Sendable {
+    case signature  // NOOP redesign: family-coded accents (green Charge, blue Effort, violet Rest) over
+                    // the readable red→green score ramps.
     case titanium   // brand: gold recovery, amber strain, blue rest
     case classic    // throwback: red→green recovery, cool→hot zones, green→red stress
+    case health     // Apple system colours: systemRed→...→systemGreen recovery, indigo sleep, pink stress.
+                    // The shipped default.
+    case aurora     // Nord: frosty arctic blues, aurora green/purple accents
+    case sunset     // Ember: dusk ramp violet→coral→gold, violet rest
+    case forest     // Earth: mossy forest greens, terracotta, amber
 
     public var id: String { rawValue }
     public static let storageKey = "chart.style"
 
     public var label: String {
         switch self {
-        case .titanium: return String(localized: "Default", bundle: .module)
+        case .signature: return String(localized: "Signature", bundle: .module)
+        case .titanium: return String(localized: "Titanium", bundle: .module)
         case .classic:  return String(localized: "Classic", bundle: .module)
+        case .health:   return String(localized: "Apple Health", bundle: .module)
+        case .aurora:   return String(localized: "Aurora", bundle: .module)
+        case .sunset:   return String(localized: "Sunset", bundle: .module)
+        case .forest:   return String(localized: "Forest", bundle: .module)
         }
     }
 
-    public static func resolve(_ raw: String) -> ChartStyle { ChartStyle(rawValue: raw) ?? .titanium }
+    public static func resolve(_ raw: String) -> ChartStyle { ChartStyle(rawValue: raw) ?? .signature }
 }
 
 /// The Sleep tab's stage-CHART shape (distinct from `ChartStyle`, which is colours): the long-standing
@@ -88,6 +102,7 @@ public extension View {
 /// `accent`/`accentHover`/`accentMuted`/`focusRing` accessors in `StrandPalette` branch on it. Mirror in
 /// Kotlin via `Palette.accentChoice` + `NoopPrefs.accentColor`/`accentCustomHex`.
 public enum AccentColor: String, CaseIterable, Identifiable, Sendable {
+    case systemBlue  // Apple system blue, the default chrome accent
     case mint        // the brand default (#1068 NoopVisualStyle.mint world)
     case whoopBlue   // the classic WHOOP link blue
     case custom      // a user-picked colour (hex stored separately)
@@ -101,17 +116,19 @@ public enum AccentColor: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
+        case .systemBlue: return String(localized: "System Blue", bundle: .module)
         case .mint:      return String(localized: "Mint", bundle: .module)
         case .whoopBlue: return String(localized: "WHOOP Blue", bundle: .module)
         case .custom:    return String(localized: "Custom", bundle: .module)
         }
     }
 
-    public static func resolve(_ raw: String) -> AccentColor { AccentColor(rawValue: raw) ?? .mint }
+    public static func resolve(_ raw: String) -> AccentColor { AccentColor(rawValue: raw) ?? .systemBlue }
 
     /// The chrome accent. `.custom` resolves the stored hex at read time.
     public var accent: Color {
         switch self {
+        case .systemBlue: return Color.systemBlue
         case .mint:      return NoopVisualStyle.mint
         case .whoopBlue: return Color(light: "#234F9E", dark: "#60A0E0")
         case .custom:    return Color(hex: StrandPalette.customAccentHex)
@@ -121,6 +138,7 @@ public enum AccentColor: String, CaseIterable, Identifiable, Sendable {
     /// The brighter hover/pressed accent. For `.custom` it is the chosen colour lightened toward white.
     public var accentHover: Color {
         switch self {
+        case .systemBlue: return Color(light: "#409CFF", dark: "#409CFF")
         case .mint:      return NoopVisualStyle.mintGlow
         case .whoopBlue: return Color(light: "#3A6FC0", dark: "#8FBEEC")
         case .custom:    return AccentColor.lighten(StrandPalette.customAccentHex)
@@ -131,6 +149,7 @@ public enum AccentColor: String, CaseIterable, Identifiable, Sendable {
     /// composites over whatever surface is behind it — the same 0.18 the mint world uses.
     public var accentMuted: Color {
         switch self {
+        case .systemBlue: return Color.systemBlue.opacity(0.18)
         case .mint:      return NoopVisualStyle.mintDeep.opacity(0.18)
         case .whoopBlue: return Color(light: "#234F9E", dark: "#60A0E0").opacity(0.18)
         case .custom:    return Color(hex: StrandPalette.customAccentHex).opacity(0.18)
@@ -159,14 +178,24 @@ public extension View {
     }
 }
 
+/// Applies the new design's colour profile and keys the content so a change re-renders live.
+public extension View {
+    func noopForgeProfile(_ raw: String) -> some View {
+        NoopVisualStyle.forgeProfile = NoopVisualStyle.ForgeColorProfile.resolve(raw)
+        return self.id("noop.forgeProfile.\(raw)")
+    }
+}
+
 /// A named THEME preset — a one-tap bundle that coordinates the accent, the chart colour world, the
 /// day-cycle backdrop, and the card opacity. Purely an orchestration over settings that already exist:
 /// selecting a preset writes those four prefs, and the granular controls stay available underneath. There
 /// is NO stored "current theme" — it's DERIVED from the live prefs via [matching], so tweaking any one
 /// control simply resolves to `.custom`. Theme MODE (System/Light/Dark) is independent and never bundled.
+/// The Apple Health preset is the default recipe for new installs; the legacy presets remain selectable.
 /// Twin of Kotlin `ThemePreset`.
 public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
-    case mint       // brand default: mint accent, Titanium charts, backdrop on, solid cards
+    case health   // Apple Health: system-blue chrome and semantic Apple Health data colours
+    case mint       // legacy brand: mint accent, Titanium charts, backdrop on, solid cards
     case ocean      // WHOOP-blue accent, Titanium charts, backdrop on, solid
     case classic    // WHOOP-blue accent, Classic throwback charts, backdrop on, solid
     case midnight   // mint accent, Titanium charts, backdrop OFF (plain canvas), solid
@@ -177,6 +206,7 @@ public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
+        case .health:   return String(localized: "Apple Health", bundle: .module)
         case .mint:     return String(localized: "Mint", bundle: .module)
         case .ocean:    return String(localized: "Ocean", bundle: .module)
         case .classic:  return String(localized: "Classic", bundle: .module)
@@ -198,6 +228,7 @@ public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
 
     public var recipe: Recipe? {
         switch self {
+        case .health:   return Recipe(accent: .systemBlue, chart: .health,   backdrop: false, cardOpacity: 100)
         case .mint:     return Recipe(accent: .mint,      chart: .titanium, backdrop: true,  cardOpacity: 100)
         case .ocean:    return Recipe(accent: .whoopBlue, chart: .titanium, backdrop: true,  cardOpacity: 100)
         case .classic:  return Recipe(accent: .whoopBlue, chart: .classic,  backdrop: true,  cardOpacity: 100)
@@ -210,7 +241,7 @@ public enum ThemePreset: String, CaseIterable, Identifiable, Sendable {
     /// The presets a user can pick (everything except the derived `.custom` sentinel).
     public static var selectable: [ThemePreset] { allCases.filter { $0 != .custom } }
 
-    public static func resolve(_ raw: String) -> ThemePreset { ThemePreset(rawValue: raw) ?? .mint }
+    public static func resolve(_ raw: String) -> ThemePreset { ThemePreset(rawValue: raw) ?? .health }
 
     /// Which preset the live prefs correspond to, or `.custom` when none match.
     public static func matching(accent: AccentColor, chart: ChartStyle,
@@ -283,15 +314,19 @@ public enum AppearanceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// The day-cycle scene backdrop behind the Today screen (sunrise / day / dusk / night). Default ON —
-/// the scene is the v7 atmosphere. Some people find it distracting and want a plain dark canvas (#698),
-/// so this gates whether Today passes a `SceneScreenBackground` into its scaffold. When OFF, Today drops
-/// the scene and falls back to the opaque `surfaceBase`; the cards already sit on an opaque canvas, so
-/// they stay perfectly readable. Read in `TodayView` via `@AppStorage(SceneBackgroundPrefs.enabledKey)`
-/// and toggled from Settings → Appearance. Mirror in Kotlin via `NoopPrefs.showDayCycleBackground`.
+/// The day-cycle scene backdrop behind the Today screen (sunrise / day / dusk / night). Default OFF —
+/// the plain dark canvas ships as the default; turning it on adds the v7 atmosphere for people who want
+/// the moving scene (#698). This gates whether Today passes a `SceneScreenBackground` into its scaffold.
+/// When OFF, Today falls back to the opaque `surfaceBase`; the cards already sit on an opaque canvas, so
+/// they stay perfectly readable either way. Read in `TodayView` via
+/// `@AppStorage(SceneBackgroundPrefs.enabledKey)` and toggled from Settings → Appearance. Mirror in
+/// Kotlin via `NoopPrefs.showDayCycleBackground`.
 public enum SceneBackgroundPrefs {
-    /// The @AppStorage key shared by TodayView and the Settings toggle. Default value is `true`.
+    /// The @AppStorage key shared by TodayView and the Settings toggle.
     public static let enabledKey = "noop.showDayCycleBackground"
+    /// On (2026-10-02). Every reader uses this one default: Today used to assume off while the Sleep tab
+    /// assumed on, so someone who never touched the switch saw the night scene on Sleep and none on Today.
+    public static let defaultEnabled = true
 }
 
 /// Card-surface opacity as a PERCENT (0 = fully see-through, 100 = solid; default 100). `FrostedCardSurface`
@@ -301,6 +336,17 @@ public enum SceneBackgroundPrefs {
 public enum CardAppearancePrefs {
     public static let opacityKey = "noop.cardOpacityPercent"
     public static let defaultPercent = 100
+    /// The Forge glass when no percentage was ever chosen. Every card of the Forge look, the screens' own
+    /// `forgeCard` and the shared `NoopCard` surface alike, rests on it, so a page does not change its card
+    /// material from one screen to the next (design round 2026-12-05). Mirrors `ForgeCardModifier.defaultGlassPercent`.
+    public static let forgeDefaultPercent = 78
+
+    /// The percentage a card surface uses: the chosen one, or the Forge glass when the Forge look is on and
+    /// none was chosen.
+    public static func effectivePercent(stored: Int, forge: Bool) -> Int {
+        guard forge, UserDefaults.standard.object(forKey: opacityKey) == nil else { return stored }
+        return forgeDefaultPercent
+    }
 }
 
 /// "Sky behind cards" (opt-in, default OFF): extend the day-cycle sky behind the WHOLE Today scroll (not
@@ -309,6 +355,16 @@ public enum CardAppearancePrefs {
 /// Kotlin via `NoopPrefs.skyBehindCards`.
 public enum SkyBehindCardsPrefs {
     public static let enabledKey = "noop.skyBehindCards"
+}
+
+/// "Breathing coach tile" (default ON): the Today coach entry pulses very slightly — ~3% over a ~4s cycle,
+/// with its accent glow swelling in step — so the one element on the home screen that speaks back has a
+/// pulse. It is the only continuously animating thing on Today, and a permanently moving element in
+/// peripheral vision genuinely bothers some people, hence the switch (Settings → Appearance). Read in
+/// `CoachTodayTile` via `@AppStorage(CoachTilePrefs.breathingKey)`. Independent of Reduce Motion, which
+/// suppresses the animation regardless of this setting.
+public enum CoachTilePrefs {
+    public static let breathingKey = "noop.coachTileBreathing"
 }
 
 /// Custom background image (#custom-background): a user-picked photo drawn full-bleed behind every screen,
@@ -369,26 +425,8 @@ private struct AdditiveBloom: ViewModifier {
     }
 }
 
-/// Card / floating-surface elevation. Dark separates surfaces by a lighter FILL (no resting shadow);
-/// light separates white-on-paper by a soft DROP SHADOW. Reads the scheme itself and deepens on hover.
-private struct NoopElevation: ViewModifier {
-    @Environment(\.colorScheme) private var scheme
-    var hovering: Bool
-    func body(content: Content) -> some View {
-        let lightShadow = Color(hex: "#1A2230")
-        return content.shadow(
-            color: scheme == .light ? lightShadow.opacity(hovering ? 0.16 : 0.09)
-                                    : Color.black.opacity(hovering ? 0.45 : 0.0),
-            radius: scheme == .light ? (hovering ? 14 : 10) : (hovering ? 18 : 0),
-            x: 0, y: scheme == .light ? (hovering ? 5 : 3) : (hovering ? 8 : 0)
-        )
-    }
-}
-
 public extension View {
     /// Apply the additive glow only on dark; hide it on light. See `AdditiveBloom`.
     func additiveBloom() -> some View { modifier(AdditiveBloom()) }
 
-    /// Apply the per-scheme card/surface elevation (shadow on light, lighter-fill idiom on dark).
-    func noopElevation(hovering: Bool = false) -> some View { modifier(NoopElevation(hovering: hovering)) }
 }

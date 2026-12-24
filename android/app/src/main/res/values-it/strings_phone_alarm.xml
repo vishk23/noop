@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Usa la sveglia del telefono</string>
+    <string name="phone_alarm_follow_help">La fascia vibra quando suona la prossima sveglia del tuo telefono, così imposti una sola sveglia. Se sul telefono non c\'è nessuna sveglia, la fascia resta ferma.</string>
+    <string name="phone_alarm_follow_next">Prossima vibrazione %1$s, dalla sveglia del tuo telefono.</string>
+    <string name="phone_alarm_follow_none">Sul tuo telefono non c\'è nessuna sveglia, quindi la fascia resta ferma.</string>
+</resources>

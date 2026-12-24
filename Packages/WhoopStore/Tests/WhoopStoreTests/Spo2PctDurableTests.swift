@@ -34,7 +34,7 @@ final class Spo2PctDurableTests: XCTestCase {
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pct FROM spo2PctSample WHERE deviceId = 'upgrade-fixture'"), 97)
             let after = try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations")
             XCTAssertTrue(Set(before).isSubset(of: Set(after)))
-            XCTAssertTrue(after.contains("v47-rr-whoop5-fill"))
+            XCTAssertTrue(after.contains("v74-rr-whoop5-fill"))   // Forge renumbered upstream v47
             XCTAssertTrue(try db.columns(in: "dailyMetric").contains { $0.name == "skinTempC" })
             XCTAssertTrue(try db.tableExists("cloudTombstone"))
             XCTAssertTrue(try db.tableExists("phoneTimezone"))

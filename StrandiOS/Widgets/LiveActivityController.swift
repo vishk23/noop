@@ -3,6 +3,7 @@ import Foundation
 import ActivityKit
 import Combine
 import UIKit
+import StrandCore
 
 /// Starts, updates, and ends the live-HR Live Activity on the Lock Screen and in the Dynamic Island: the heart rate
 /// while the strap measures it, the dash while it does not. It follows the strap from process start (`follow`).
@@ -55,9 +56,13 @@ final class LiveActivityController {
         // Refreshed once a change has landed, never from inside it (`LiveHRBannerInputs`). AppModel's median (`bpm`)
         // is an input in its own right: it moves on the R-R alone, and a clear that reached it that way refreshed
         // nothing, so the banner kept the last number until iOS's stale date drew the dash.
+        // The figure itself comes from the one live resolver (`LiveHeartRateHub`), which also carries an Apple
+        // Watch session's heart rate while one streams; the banner never asks the watch for a session itself, since
+        // it stays up for hours and a watch session runs only on demand.
         LiveHRBannerInputs.settled([model.live.$heartRate.map { _ in () }.eraseToAnyPublisher(),
                                     model.live.$connected.map { _ in () }.eraseToAnyPublisher(),
-                                    model.$bpm.map { _ in () }.eraseToAnyPublisher()])
+                                    model.liveHR.$bpm.map { _ in () }.eraseToAnyPublisher(),
+                                    model.liveHeartRate.$reading.map { _ in () }.eraseToAnyPublisher()])
             .sink { [weak self] in self?.refreshBanner() }
             .store(in: &cancellables)
         // The switch is the one way to be rid of the banner, so it acts at once — not at the next heart-rate tick,
@@ -70,6 +75,15 @@ final class LiveActivityController {
             .dropFirst()
             .sink { [weak self] _ in self?.refreshBanner() }
             .store(in: &cancellables)
+        // The workout switch acts at once too: turning it off mid-session ends the banner, turning it on shows it.
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .map { _ in UnitPrefs.workoutLiveActivityEnabled() }
+            .prepend(UnitPrefs.workoutLiveActivityEnabled())
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak model] _ in model?.session.publishActivity() }
+            .store(in: &cancellables)
     }
 
     /// NOOP came on screen, the only time iOS lets it start the banner: offered now rather than at the next heart-rate
@@ -79,17 +93,20 @@ final class LiveActivityController {
         refreshBanner(appActive: true)
     }
 
-    /// #911: recovery and effort come from the SAME shared `Repository.widgetAnchor` the widget and the watch use, so
-    /// the banner cannot name a different day at the rollover; memoized, because this runs on every heart-rate tick
-    /// (re-deriving it once scanned the whole history, #1051).
+    /// #911: Charge and Effort are Today's rings (`TodaySnapshot`, as the widget and the watch read them), so the
+    /// banner cannot name another day at the rollover, show yesterday's Effort as today's or carry a Charge from
+    /// before a recalibration; memoized, because this runs on every heart-rate tick (#1051).
     private func refreshBanner(appActive: Bool? = nil) {
         guard let model else { return }
-        let connected = model.live.connected
-        let day = model.repo.cachedWidgetAnchor()
-        update(bpm: connected ? (model.bpm ?? model.live.heartRate) : nil,
-               recovery: day?.recovery.map { Int($0.rounded()) }, connected: connected, standsAside: standsAside(),
+        // Only a live reading: the banner says "now", so an Apple Health figure with an age never stands in. A
+        // streaming watch session counts as a link the way a connected strap does.
+        let reading = model.liveHeartRate.live
+        let connected = model.live.connected || reading?.source == .watch
+        let rings = model.repo.cachedTodayRings()
+        update(bpm: connected ? reading?.bpm : nil,
+               recovery: rings.charge.map { Int($0.rounded()) }, connected: connected, standsAside: standsAside(),
                appActive: appActive ?? (UIApplication.shared.applicationState == .active),
-               effort: day?.strain.map { Int($0.rounded()) })
+               effort: rings.effort.map { Int($0.rounded()) })
     }
 
     /// Drive the activity from the latest live values (`LiveHRBannerLifecycle` decides start / push / end). Starts
@@ -100,7 +117,11 @@ final class LiveActivityController {
     /// `staleAfter`).
     private func update(bpm: Int?, recovery: Int?, connected: Bool, standsAside: Bool, appActive: Bool,
                         effort: Int?) {
+        // Whatever this tick decides, the strap's realtime toggle follows whether the banner now shows.
+        defer { holdStreamWhileShowing() }
         guard authInfo.areActivitiesEnabled else { return }
+        // A running workout owns the activity; the plain live-HR summary resumes after it ends.
+        guard currentWorkout == nil, model?.session.hasLiveSession != true else { return }
 
         // A banner iOS ended (after about eight hours) or the user swiped away is gone: forget it, so the next time
         // NOOP is on screen it starts one again rather than pushing to nothing. (One NOOP is ending is not gone yet.)
@@ -121,7 +142,9 @@ final class LiveActivityController {
         if activity == nil {
             let listed = Activity<NOOPActivityAttributes>.activities
             removeLeftovers(listed, beside: nil)
-            if let adopted = listed.first(where: Self.isShowing) {
+            if let adopted = listed.first(where: {
+                $0.attributes.title != Self.workoutTitle && Self.isShowing($0)
+            }) {
                 activity = adopted
                 startedAt = (UserDefaults.standard.dictionary(forKey: Self.startedKey)?[adopted.id] as? Double)
                     .map(Date.init(timeIntervalSince1970:))
@@ -224,6 +247,212 @@ final class LiveActivityController {
         }
     }
 
+    // MARK: - Workout
+
+    /// The workout the activity currently shows, or nil when it shows live HR (or nothing).
+    private var currentWorkout: NOOPActivityAttributes.Workout?
+    /// Owns the replace-and-request sequence. Ending a workout or disabling its switch cancels this task
+    /// and advances the generation, preventing an old request from recreating a finished banner.
+    private var workoutStartTask: Task<Void, Never>?
+    private var workoutGeneration = 0
+    /// A workout start iOS refused because NOOP was not yet active, retried once it is. A restored, paused
+    /// workout with no strap publishes nothing else, so without this its banner never appeared.
+    private var deferredWorkoutStart: NSObjectProtocol?
+
+    /// Shows the running workout, or ends the workout activity when `snapshot` is nil. A workout activity
+    /// lives as long as the session, not as long as the strap connection. Structural changes (pause, a rest
+    /// starting or ending, a set completed) are pushed at once; heart rate and distance at most every 2 s.
+    func updateWorkout(_ snapshot: LiveWorkoutActivitySnapshot?, now: Date = Date()) {
+        guard let snapshot else {
+            workoutSkipLogged = nil
+            invalidateWorkoutStart()
+            guard currentWorkout != nil || activity?.attributes.title == Self.workoutTitle
+                    || Self.hasListedWorkoutActivity else { return }
+            currentWorkout = nil
+            logWorkout("ended: the workout is over")
+            Task { await end() }
+            return
+        }
+        guard authInfo.areActivitiesEnabled else {
+            invalidateWorkoutStart()
+            logWorkoutSkip("not shown: Live Activities are off for NOOP in iOS Settings")
+            if currentWorkout != nil || Self.hasListedWorkoutActivity {
+                currentWorkout = nil
+                Task { await end() }
+            }
+            return
+        }
+        guard UnitPrefs.workoutLiveActivityEnabled() else {
+            invalidateWorkoutStart()
+            logWorkoutSkip("not shown: its switch in Settings > Live notifications is off")
+            if currentWorkout != nil || Self.hasListedWorkoutActivity {
+                currentWorkout = nil
+                logWorkout("ended: its switch is off")
+                Task { await end() }
+            }
+            return
+        }
+        let workout = Self.workoutState(snapshot, now: now)
+        let state = NOOPActivityAttributes.ContentState(bpm: snapshot.bpm, recovery: nil, bonded: true,
+                                                        effort: nil, workout: workout)
+        let content = ActivityContent(state: state, staleDate: now.addingTimeInterval(Self.staleAfter))
+
+        // Re-adopt the workout banner ActivityKit kept across a process restart. Selecting by title is
+        // essential because the same attributes type also backs the plain live-HR banner.
+        if activity == nil || activity?.attributes.title != Self.workoutTitle {
+            let listed = Activity<NOOPActivityAttributes>.activities
+            if let adopted = listed.first(where: {
+                $0.attributes.title == Self.workoutTitle && Self.isShowing($0)
+            }) {
+                activity = adopted
+                currentWorkout = workout
+                lastPush = now
+                workoutSkipLogged = nil
+                Task { await adopted.update(content) }
+                removeLeftovers(listed, beside: adopted)
+                logWorkout("picked up the workout already on the Lock Screen")
+                return
+            }
+        }
+        if let activity, activity.attributes.title == Self.workoutTitle,
+           currentWorkout == nil, Self.isShowing(activity) {
+            currentWorkout = workout
+            lastPush = now
+            workoutSkipLogged = nil
+            Task { await activity.update(content) }
+            logWorkout("picked up the workout already on the Lock Screen")
+            return
+        }
+
+        let showsWorkout = currentWorkout != nil && activity?.attributes.title == Self.workoutTitle
+        if let activity, showsWorkout {
+            let structural = Self.isStructuralChange(from: currentWorkout, to: workout)
+            guard structural || now.timeIntervalSince(lastPush) > 2 else { return }
+            currentWorkout = workout
+            lastPush = now
+            Task { await activity.update(content) }
+            return
+        }
+        // ActivityKit only accepts a new activity from the foreground app. Leave `currentWorkout` unset so the
+        // next publish after returning to the app starts it.
+        guard UIApplication.shared.applicationState == .active else {
+            logWorkoutSkip("waiting: iOS starts it only while NOOP is on screen")
+            retryWorkoutStartWhenActive(snapshot)
+            return
+        }
+        guard !isStarting else { return }
+        isStarting = true
+        currentWorkout = workout
+        workoutGeneration += 1
+        let generation = workoutGeneration
+        workoutStartTask?.cancel()
+        workoutStartTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            // A live-HR activity was requested with a different title; replace it with the workout one.
+            await self.end()
+            guard !Task.isCancelled, self.workoutGeneration == generation,
+                  self.currentWorkout != nil, UnitPrefs.workoutLiveActivityEnabled() else {
+                self.isStarting = false
+                return
+            }
+            do {
+                self.activity = try Activity.request(
+                    attributes: NOOPActivityAttributes(title: Self.workoutTitle),
+                    content: content, pushType: nil)
+                self.lastPush = Date()
+                self.workoutSkipLogged = nil
+                self.logWorkout("started (\(workout.kind.rawValue))")
+            } catch {
+                self.activity = nil
+                // Unset, so the next publish (the next set, the next return to the app) asks again.
+                self.currentWorkout = nil
+                self.logWorkoutSkip("iOS did not start it: \(error.localizedDescription)")
+            }
+            self.isStarting = false
+            if self.workoutGeneration == generation { self.workoutStartTask = nil }
+        }
+    }
+
+    private func invalidateWorkoutStart() {
+        workoutGeneration += 1
+        workoutStartTask?.cancel()
+        workoutStartTask = nil
+        isStarting = false
+    }
+
+    /// The last reason a workout banner was not shown, logged once rather than on every publish. Cleared when one
+    /// starts or the workout ends, so the next session's first refusal is logged again.
+    private var workoutSkipLogged: String?
+
+    /// The workout banner's own lines in the strap log. It used to write none — a refusal from iOS was swallowed
+    /// and the switch skipped silently — so a log could not say why a Lock Screen stayed empty during a session.
+    private func logWorkout(_ line: String) {
+        model?.live.append(log: AppModel.stamped("Workout banner: " + line))
+    }
+
+    private func retryWorkoutStartWhenActive(_ snapshot: LiveWorkoutActivitySnapshot) {
+        if let deferredWorkoutStart { NotificationCenter.default.removeObserver(deferredWorkoutStart) }
+        deferredWorkoutStart = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let observer = self.deferredWorkoutStart { NotificationCenter.default.removeObserver(observer) }
+                self.deferredWorkoutStart = nil
+                self.updateWorkout(snapshot)
+            }
+        }
+    }
+
+    private func logWorkoutSkip(_ reason: String) {
+        guard workoutSkipLogged != reason else { return }
+        workoutSkipLogged = reason
+        logWorkout(reason)
+    }
+
+    /// Distinguishes a workout activity from the live-HR one without a second attributes type.
+    static let workoutTitle = "workout"
+
+    /// ActivityKit can outlive this controller. Consult its process-wide roster before deciding there
+    /// is no workout banner to end, especially directly after a relaunch or settings change.
+    private static var hasListedWorkoutActivity: Bool {
+        Activity<NOOPActivityAttributes>.activities.contains {
+            $0.attributes.title == workoutTitle && listed($0) != .gone
+        }
+    }
+
+    static func workoutState(_ snapshot: LiveWorkoutActivitySnapshot, now: Date) -> NOOPActivityAttributes.Workout {
+        let next = snapshot.nextStrengthSet.map {
+            NOOPActivityAttributes.Workout.NextSet(
+                id: $0.setId.uuidString, exercise: $0.exercise, label: $0.label,
+                heading: $0.heading, target: $0.target, canComplete: $0.canCompleteWithoutOpening)
+        }
+        return .init(kind: snapshot.kind == .strength ? .strength : .cardio, title: snapshot.title,
+              elapsedAnchor: snapshot.elapsedAnchor,
+              pausedElapsedSeconds: snapshot.pausedAt == nil ? nil : snapshot.activeSeconds(at: now),
+              zone: snapshot.zone, distanceM: snapshot.distanceM, paceSecPerKm: snapshot.paceSecPerKm,
+              setsDone: snapshot.setsDone, setsTotal: snapshot.setsTotal, restEndsAt: snapshot.restEndsAt,
+              restStartedAt: snapshot.restStartedAt,
+              strengthSessionId: snapshot.strengthSessionId?.uuidString,
+              nextSet: next,
+              notice: snapshot.notice, symbol: snapshot.symbol)
+    }
+
+    /// Changes the Lock Screen must reflect immediately rather than on the next throttled push.
+    static func isStructuralChange(from old: NOOPActivityAttributes.Workout?,
+                                   to new: NOOPActivityAttributes.Workout) -> Bool {
+        guard let old else { return true }
+        return (old.pausedElapsedSeconds == nil) != (new.pausedElapsedSeconds == nil)
+            || old.restEndsAt != new.restEndsAt
+            || old.restStartedAt != new.restStartedAt
+            || old.notice != new.notice
+            || old.setsDone != new.setsDone
+            || old.setsTotal != new.setsTotal
+            || old.nextSet != new.nextSet
+            || old.title != new.title
+            || old.elapsedAnchor != new.elapsedAnchor
+    }
+
     /// The banner turning to the dash, or back to a number: pushed at once (`LiveHRBannerPushPolicy`), and logged.
     private func logReading(_ state: NOOPActivityAttributes.ContentState) {
         if state.bpm != nil {
@@ -255,7 +484,15 @@ final class LiveActivityController {
         }
     }
 
-    private func end() async {
+    /// The banner needs a heart rate to show, and a strap only streams one while something asks for it: a Live
+    /// screen, Continuous HRV, or this. Held while a live-HR banner is up with its switch on, released otherwise.
+    private func holdStreamWhileShowing() {
+        let wants = activity != nil && !isEnding && currentWorkout == nil
+            && activity?.attributes.title != Self.workoutTitle && UnitPrefs.liveActivityEnabled()
+        model?.ble.setBannerWantsRealtime(wants)
+    }
+
+    func end() async {
         // End every NOOP Live Activity, not just our cached handle — covers a straggler from a prior
         // session we never re-adopted (#341) and any rare duplicate. Iterating the live list is the
         // only way to reach activities this controller instance never started.
@@ -266,6 +503,8 @@ final class LiveActivityController {
         shownState = nil
         startedAt = nil
         isEnding = false
+        if currentWorkout == nil { lastPush = .distantPast }
+        holdStreamWhileShowing()
     }
 }
 #endif

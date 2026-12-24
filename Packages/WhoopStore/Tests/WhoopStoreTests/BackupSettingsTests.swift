@@ -6,6 +6,14 @@ import XCTest
 /// full ZIP-container round trip through `DataBackup` lives in the app target's
 /// `BackupSyncRoundTripTests` (central build).
 final class BackupSettingsTests: XCTestCase {
+    func testWorkoutTemplatesAndSelectedPlanRoundTripWithoutEnablingFeedback() throws {
+        let values: [String: Any] = ["workout.guidance.plan": "{\"phases\":[]}",
+                                    "workout.guidance.templates": "[]", "workout.voice.speaker": 1]
+        let restored = BackupSettings.decode(try XCTUnwrap(BackupSettings.encode(values)))
+        XCTAssertEqual(restored["workout.guidance.plan"] as? String, values["workout.guidance.plan"] as? String)
+        XCTAssertEqual(restored["workout.guidance.templates"] as? String, "[]")
+        XCTAssertNil(restored["workout.voice.speaker"], "Restore must not silently opt into speaker audio")
+    }
 
     // MARK: - Encode / decode round trip
 
@@ -113,6 +121,28 @@ final class BackupSettingsTests: XCTestCase {
 
     // MARK: - UserDefaults snapshot / apply (the platform boundary)
 
+    func testExplicitSleepMethodSurvivesBackupRestore() throws {
+        let source = try freshDefaults()
+        source.set("v2", forKey: "noopSleepStagerMethod")
+        let snapshot = BackupSettings.snapshot(from: source)
+        XCTAssertEqual(snapshot["sleep.stagerMethod"] as? String, "v2")
+        let encoded = try XCTUnwrap(BackupSettings.encode(snapshot))
+        let destination = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(encoded), to: destination)
+        XCTAssertEqual(destination.string(forKey: "noopSleepStagerMethod"), "v2")
+    }
+
+    func testTheLabStagingRecipeSurvivesBackupRestore() throws {
+        let source = try freshDefaults()
+        source.set("trained", forKey: "noopSleepStagingRecipe")
+        let snapshot = BackupSettings.snapshot(from: source)
+        XCTAssertEqual(snapshot["sleep.stagingRecipe"] as? String, "trained")
+        let encoded = try XCTUnwrap(BackupSettings.encode(snapshot))
+        let destination = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(encoded), to: destination)
+        XCTAssertEqual(destination.string(forKey: "noopSleepStagingRecipe"), "trained")
+    }
+
     func testSnapshotOmitsUnsetKeysAndMapsHrMaxOverride() throws {
         let defaults = try freshDefaults()
         defaults.set(29, forKey: "profile.age")
@@ -120,6 +150,7 @@ final class BackupSettingsTests: XCTestCase {
         defaults.set(198, forKey: "profile.hrMaxOverride") // storage key, not the canonical name
         defaults.set("imperial", forKey: "units.system")
         defaults.set("metric", forKey: "units.distance")
+        defaults.set("pounds", forKey: "training.weightUnit")
 
         let snap = BackupSettings.snapshot(from: defaults)
         XCTAssertEqual(snap["profile.age"] as? Int, 29)
@@ -127,8 +158,78 @@ final class BackupSettingsTests: XCTestCase {
         XCTAssertEqual(snap["profile.hrMax"] as? Int, 198, "hrMaxOverride surfaces under the canonical key")
         XCTAssertEqual(snap["units.system"] as? String, "imperial")
         XCTAssertEqual(snap["units.distance"] as? String, "metric")
+        XCTAssertEqual(snap["training.weightUnit"] as? String, "pounds")
         XCTAssertNil(snap["profile.heightCm"], "Never-set keys are omitted, not defaulted")
         XCTAssertNil(snap["profile.sex"])
+    }
+
+    /// The diet plan and the Food page's goal cross a backup (2026-11-28): a restore used to drop them.
+    func testTheDietPlanAndTheFoodGoalSurviveARestore() throws {
+        let source = try freshDefaults()
+        source.set(#"{"form":"mediterranean","goalWeightKg":95}"#, forKey: "food.plan")
+        source.set(2_300.0, forKey: "food.goal.kcal")
+        source.set(30.0, forKey: "food.goal.proteinPercent")
+        source.set("score", forKey: "units.skinTempDisplay")
+        let encoded = try XCTUnwrap(BackupSettings.encode(BackupSettings.snapshot(from: source)))
+        let destination = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(encoded), to: destination)
+        XCTAssertEqual(destination.string(forKey: "food.plan"), #"{"form":"mediterranean","goalWeightKg":95}"#)
+        XCTAssertEqual(destination.double(forKey: "food.goal.kcal"), 2_300)
+        XCTAssertEqual(destination.double(forKey: "food.goal.proteinPercent"), 30)
+        XCTAssertNil(destination.object(forKey: "food.goal.fatPercent"), "a goal never set stays unset")
+        XCTAssertEqual(destination.string(forKey: "units.skinTempDisplay"), "score")
+    }
+
+    /// Tester report 2026-12-15: soccer was detected on the Mac and nothing on the iPhone after a restore. Detection
+    /// is shared code on every platform but runs only while its switch is on, and the switch is per install and off
+    /// by default, so the restored phone kept it off. The switch, the walk switch and the level now cross a backup.
+    func testActivityDetectionSettingsSurviveARestore() throws {
+        let source = try freshDefaults()
+        source.set(true, forKey: "noopAutoDetectWorkouts")
+        source.set(false, forKey: "noop.activityDetection.walks")
+        source.set("onlyClear", forKey: "noop.activityDetection.level")
+        source.set(false, forKey: "noop.activityDetection.notifications")
+        let encoded = try XCTUnwrap(BackupSettings.encode(BackupSettings.snapshot(from: source)))
+        let json = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(json.contains(#""activity.detect":true"#), "the switch crosses as a JSON boolean: \(json)")
+        XCTAssertFalse(json.contains("notifications"), "the notification switch needs each device's own permission")
+
+        let destination = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(encoded), to: destination)
+        XCTAssertTrue(destination.bool(forKey: "noopAutoDetectWorkouts"))
+        XCTAssertEqual(destination.object(forKey: "noop.activityDetection.walks") as? Bool, false)
+        XCTAssertEqual(destination.string(forKey: "noop.activityDetection.level"), "onlyClear")
+        XCTAssertNil(destination.object(forKey: "noop.activityDetection.notifications"))
+    }
+
+    /// A switch the wearer never touched is not written, so a restore leaves the target's own choice alone, and only a
+    /// real JSON boolean is read as a switch.
+    func testActivityDetectionSwitchIsOmittedWhenUnsetAndRefusesNumbers() throws {
+        let unset = try freshDefaults()
+        unset.set(62.5, forKey: "profile.weightKg")
+        XCTAssertNil(BackupSettings.snapshot(from: unset)["activity.detect"])
+
+        let crafted = Data(#"{"activity.detect": 1, "activity.walks": "true", "activity.level": "balanced"}"#.utf8)
+        let back = BackupSettings.decode(crafted)
+        XCTAssertNil(back["activity.detect"], "a number is never a switch")
+        XCTAssertNil(back["activity.walks"], "a string is never a switch")
+        XCTAssertEqual(back["activity.level"] as? String, "balanced")
+
+        let off = BackupSettings.decode(Data(#"{"activity.detect": false}"#.utf8))
+        XCTAssertEqual(off["activity.detect"] as? Bool, false, "an explicit off restores as off")
+    }
+
+    /// The food block's "log sure blocks without a preview" switch (plan "Topf aus Zutaten", N7) crosses a backup
+    /// as a JSON boolean under the same key on both platforms.
+    func testFoodBlockPreviewSwitchSurvivesARestore() throws {
+        let source = try freshDefaults()
+        source.set(true, forKey: "food.blockSkipPreview")
+        let encoded = try XCTUnwrap(BackupSettings.encode(BackupSettings.snapshot(from: source)))
+        let json = try XCTUnwrap(String(data: encoded, encoding: .utf8))
+        XCTAssertTrue(json.contains(#""food.blockSkipPreview":true"#), json)
+        let destination = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(encoded), to: destination)
+        XCTAssertEqual(destination.object(forKey: "food.blockSkipPreview") as? Bool, true)
     }
 
     func testApplyWritesPlatformKeysAndLeavesUntouchedKeysAlone() throws {
@@ -139,12 +240,14 @@ final class BackupSettingsTests: XCTestCase {
             "profile.age": 41,
             "profile.hrMax": 187,
             "units.temperature": "fahrenheit",
+            "training.weightUnit": "pounds",
         ], to: defaults)
 
         XCTAssertEqual(defaults.object(forKey: "profile.age") as? Int, 41)
         XCTAssertEqual(defaults.object(forKey: "profile.hrMaxOverride") as? Int, 187,
                        "Canonical profile.hrMax lands on the profile.hrMaxOverride storage key")
         XCTAssertEqual(defaults.string(forKey: "units.temperature"), "fahrenheit")
+        XCTAssertEqual(defaults.string(forKey: "training.weightUnit"), "pounds")
         XCTAssertEqual(defaults.object(forKey: "profile.heightCm") as? Double, 175.0,
                        "Keys absent from the payload keep the target's value")
         XCTAssertNil(defaults.object(forKey: "profile.hrMax"),
@@ -194,6 +297,54 @@ final class BackupSettingsTests: XCTestCase {
         XCTAssertEqual(deviceB.string(forKey: "profile.sex"), "nonbinary")
         XCTAssertEqual(deviceB.object(forKey: "profile.weightKg") as? Double, 90.25)
         XCTAssertEqual(deviceB.object(forKey: "profile.hrMaxOverride") as? Int, 0)
+    }
+
+    /// The user's own HR zone bands survive a backup under their own canonical keys, with identity
+    /// storage mappings (unlike `profile.hrMax`). Half-percent bounds are the interesting case: the wire
+    /// form must stay POSIX so a set written on one device restores identically on another.
+    ///
+    /// BOTH bound sets travel even though only one mode is live — a restore should return the wearer to
+    /// exactly where they were, including the mode they had tried and switched away from.
+    func testHrZoneBandsRoundTripThroughDefaults() throws {
+        let deviceA = try freshDefaults()
+        deviceA.set("bpm", forKey: "profile.zoneMode")
+        deviceA.set("55,65,75,85,92.5", forKey: "profile.zonePercentEdges")
+        deviceA.set("110,130,150,170,184", forKey: "profile.zoneBpmEdges")
+        let payload = try XCTUnwrap(BackupSettings.encode(BackupSettings.snapshot(from: deviceA)))
+
+        let deviceB = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(payload), to: deviceB)
+
+        XCTAssertEqual(deviceB.string(forKey: "profile.zoneMode"), "bpm")
+        XCTAssertEqual(deviceB.string(forKey: "profile.zonePercentEdges"), "55,65,75,85,92.5")
+        XCTAssertEqual(deviceB.string(forKey: "profile.zoneBpmEdges"), "110,130,150,170,184")
+    }
+
+    /// A backup written by upstream ryanbr/noop carries its custom zones under the single
+    /// `profile.hrZoneThresholds` key. That key stays whitelisted here, so the bands cross the restore
+    /// instead of being dropped on the floor — `ProfileStore` is what turns them into this fork's `.bpm`
+    /// mode, and it can only do that if the value actually arrives.
+    func testUpstreamZoneKeySurvivesTheRestore() throws {
+        let deviceA = try freshDefaults()
+        deviceA.set("95,118,142,168,184", forKey: "profile.hrZoneThresholds")
+        let payload = try XCTUnwrap(BackupSettings.encode(BackupSettings.snapshot(from: deviceA)))
+
+        let deviceB = try freshDefaults()
+        BackupSettings.apply(BackupSettings.decode(payload), to: deviceB)
+
+        XCTAssertEqual(deviceB.string(forKey: "profile.hrZoneThresholds"), "95,118,142,168,184")
+    }
+
+    /// A user who never customised their bands stores nothing, so the keys are simply absent from the
+    /// backup — "not customised" travels as absence, never as a literal copy of the default set.
+    func testUncustomisedHrZoneBandsAreOmitted() throws {
+        let defaults = try freshDefaults()
+        defaults.set(29, forKey: "profile.age")
+
+        let snap = BackupSettings.snapshot(from: defaults)
+        XCTAssertNil(snap["profile.zoneMode"])
+        XCTAssertNil(snap["profile.zonePercentEdges"])
+        XCTAssertNil(snap["profile.zoneBpmEdges"])
     }
 
     // MARK: - Suite-scoped defaults (never the test runner's real domain)

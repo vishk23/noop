@@ -45,19 +45,20 @@ class DaytimeStressTest {
         fun render(points: List<DaytimeStress.HourPoint>) = points.joinToString(" ") {
             "${it.startTs}:" + (it.level?.let { l -> String.format(java.util.Locale.US, "%.6f", l) } ?: "nil")
         }
+        // Floor = P10 of 60/64/68/72/76 = 61.6 bpm; each hour is its excess through DaytimeStress.level.
         assertEquals(
-            "25200:0.990715 28800:1.500000 32400:2.009285 36000:2.413289 39600:2.678875",
+            "25200:0.500557 28800:0.775613 32400:1.133281 36000:1.541578 39600:1.943802",
             render(res.hours),
         )
         assertEquals(
-            "23400:0.990715 25200:0.990715 27000:1.500000 28800:1.500000 30600:2.009285 " +
-                "32400:2.009285 34200:2.413289 36000:2.413289 37800:2.678875 39600:2.678875",
+            "23400:0.500557 25200:0.500557 27000:0.775613 28800:0.775613 30600:1.133281 " +
+                "32400:1.133281 34200:1.541578 36000:1.541578 37800:1.943802 39600:1.943802",
             render(res.timeline),
         )
         // The day-level figures the twin reports for the same input, all still hourly-derived.
-        assertEquals(180, res.highStressMinutes)
-        assertTrue(res.sustainedHigh)
-        assertEquals(3, res.sustainedRun)
+        assertEquals(0, res.highStressMinutes)
+        assertFalse(res.sustainedHigh)
+        assertEquals(0, res.sustainedRun)
         assertEquals(39600L, res.peak?.startTs)
     }
 
@@ -378,15 +379,58 @@ class DaytimeStressTest {
     // validated ~15 bpm margin, so the expected band crossings are exact, not approximate.
 
     @Test
-    fun marginToSigmaLandsExactlyOnBand() {
-        // The validated 15 bpm margin over baseline must land EXACTLY on highBandFloor (2.0) on the
-        // shared squash curve — the core identity baseline-relative scoring relies on.
-        val sd = DaytimeStress.marginToSigma(DaytimeStress.baselineRelativeHighMarginBPM, DaytimeStress.highBandFloor)
-        assertEquals(
-            DaytimeStress.highBandFloor,
-            DaytimeStress.squash(DaytimeStress.baselineRelativeHighMarginBPM / sd),
-            1e-9,
-        )
+    fun levelCurveLandsExactlyOnTheBandEdges() {
+        assertEquals(DaytimeStress.calmBandCeiling, DaytimeStress.level(DaytimeStress.calmExcessBpm), 1e-12)
+        assertEquals(DaytimeStress.highBandFloor,
+            DaytimeStress.level(DaytimeStress.baselineRelativeHighMarginBPM), 1e-12)
+        assertTrue("an hour at the calm floor itself must read calm",
+            DaytimeStress.level(0.0) < DaytimeStress.calmBandCeiling)
+    }
+
+    /** A day held between [low] and [high] bpm across every waking hour, alternating per hour. */
+    private fun flatDay(low: Int, high: Int): List<HrSample> =
+        (6..21).flatMap { hourHr(it, if (it % 3 == 0) low else if (it % 3 == 1) (low + high) / 2 else high) }
+
+    @Test
+    fun aCalmDayOf55To57ReadsCalmNotHigh() {
+        val r = DaytimeStress.analyze(flatDay(55, 57), emptyList())
+        assertEquals(16, r.scored.size)
+        for (p in r.scored) assertTrue("hour ${p.hour}", p.level!! < DaytimeStress.calmBandCeiling)
+        assertEquals(0, r.highStressMinutes)
+        val floor = Baselines.foldHistory(List(20) { 56.0 }, Baselines.daytimeHRCfg)
+        val personal = DaytimeStress.analyze(flatDay(55, 57), emptyList(),
+            mode = DaytimeStress.ScoringMode.BaselineRelative(floor, null))
+        for (p in personal.scored) assertTrue(p.level!! < DaytimeStress.calmBandCeiling)
+    }
+
+    @Test
+    fun warmerDaysReadHigherAgainstTheSameFloor() {
+        val floor = Baselines.foldHistory(List(20) { 60.0 }, Baselines.daytimeHRCfg)
+        val pulses = listOf(58, 62, 66, 70, 75, 85)
+        val means = pulses.map { bpm ->
+            DaytimeStress.analyze(flatDay(bpm - 1, bpm + 1), emptyList(),
+                mode = DaytimeStress.ScoringMode.BaselineRelative(floor, null)).dayMean!!
+        }
+        for (i in 1 until means.size) assertTrue("$means", means[i] > means[i - 1] + 0.05)
+        assertTrue(means[0] < DaytimeStress.calmBandCeiling)
+        assertTrue(means[2] > DaytimeStress.calmBandCeiling && means[2] < DaytimeStress.highBandFloor)
+        assertTrue(means[5] > DaytimeStress.highBandFloor)
+    }
+
+    @Test
+    fun theGateReadsTheSmoothedIntensityTheWalkFloorIsCalibratedOn() {
+        val hr = ArrayList<HrSample>()
+        val gravity = ArrayList<GravitySample>()
+        for (h in listOf(8, 9, 10)) { hr += hourHr(h, 60); gravity += hourGravity(h, 0.0) }
+        hr += hourHr(11, 105)
+        var x = 0.0
+        for (i in 0 until 3_600) {
+            x += if (i % 4 == 0) 0.5 else 0.12
+            gravity += GravitySample(deviceId = "t", ts = 11 * 3_600L + i, x = x, y = 0.0, z = 1.0)
+        }
+        val r = DaytimeStress.analyze(hr, emptyList(), gravity)
+        assertTrue(r.hours.first { it.hour == 11 }.maskedForActivity)
+        assertNull(r.hours.first { it.hour == 11 }.level)
     }
 
     @Test
@@ -415,9 +459,9 @@ class DaytimeStressTest {
                 scores[i] > scores[i - 1],
             )
         }
-        // The at-baseline hour reads at the 1.5 midpoint; +15 bpm (the validated margin) lands
-        // exactly on highBandFloor; the most-elevated hour clears well past it.
-        assertEquals(1.5, scores[0], 0.05)
+        // The at-baseline hour reads calm (the floor IS the calm level); +15 bpm lands exactly on
+        // highBandFloor; the most-elevated hour clears well past it.
+        assertTrue(scores[0] < DaytimeStress.calmBandCeiling)
         assertEquals(
             "the validated +15 bpm margin should land exactly on highBandFloor",
             DaytimeStress.highBandFloor, scores[2], 0.01,
@@ -435,8 +479,8 @@ class DaytimeStressTest {
             mode = DaytimeStress.ScoringMode.BaselineRelative(hrBaseline, null))
 
         for (p in r.scored) {
-            assertEquals("a day flat at the personal baseline should read ~1.5, not elevated",
-                1.5, p.level!!, 0.05)
+            assertTrue("a day flat at the personal calm floor should read calm, not medium",
+                p.level!! < DaytimeStress.calmBandCeiling)
         }
         assertEquals(0, r.highStressMinutes)
         assertFalse(r.sustainedHigh)

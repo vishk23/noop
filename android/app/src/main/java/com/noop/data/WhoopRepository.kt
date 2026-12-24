@@ -1,7 +1,9 @@
 package com.noop.data
 
 import android.content.Context
-import androidx.room.withTransaction
+import com.noop.core.CoreThreads
+import com.noop.core.CoreUserInputs
+import com.noop.data.withTransaction
 import com.noop.protocol.DroppedRtcEvent
 import com.noop.protocol.RrSourceChannel
 import com.noop.protocol.Whoop5Ecg
@@ -10,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -56,6 +59,8 @@ data class StreamBatch(
      * carried verbatim for a later census. Empty on a WHOOP 4.0 and on the live path. Nothing reads it.
      */
     val v18Aux: List<V18AuxRow> = emptyList(),
+    /** #85: the WHOOP 4.0 v24 per-second fields (@35, @36, @19, @86). Empty on 5/MG. Twin of Swift `Streams.whoop4Aux`. */
+    val whoop4Aux: List<Whoop4AuxRow> = emptyList(),
     /**
      * #547: how many historical records this batch DROPPED because their timestamp was implausible
      * (older than 2023-11 or more than a day ahead of now) , a bad strap clock/flash artefact. A
@@ -111,6 +116,8 @@ data class StreamBatch(
      * a migration. Diag only (excluded from [isEmpty]). Byte-identical twin of Swift `Streams.dynAccel`.
      */
     val dynAccel: DynAccelDiag = DynAccelDiag(),
+    /** #2945 WHOOP 4.0 v24 tail candidates for the strap log. Diag only (excluded from [isEmpty]). */
+    val whoop4Tail: com.noop.protocol.Whoop4TailProbe = com.noop.protocol.Whoop4TailProbe(),
 ) {
     // [v18Aux] counts here, and it is load-bearing rather than cosmetic: `insert` early-returns on
     // `isEmpty`, so a batch carrying ONLY aux rows would silently bank nothing. Swift's `Streams.isEmpty`
@@ -119,7 +126,23 @@ data class StreamBatch(
         get() = hr.isEmpty() && rr.isEmpty() && events.isEmpty() && battery.isEmpty() &&
             spo2.isEmpty() && skinTemp.isEmpty() && resp.isEmpty() && gravity.isEmpty() &&
             steps.isEmpty() && sleepState.isEmpty() && ppgHr.isEmpty() && ppgWaveform.isEmpty() &&
-            ecgWaveform.isEmpty() && v18Aux.isEmpty()
+            ecgWaveform.isEmpty() && v18Aux.isEmpty() && whoop4Aux.isEmpty()
+}
+
+/**
+ * #85: four WHOOP 4.0 v24 per-second fields, raw; each null when the record did not carry it. `byte86` keeps 0
+ * (outside a measurement window). Twin of Swift `Whoop4AuxSample`. The shared core stores it in `whoop4AuxSample`
+ * (WhoopStore v114) on both platforms, which covers a connected sync here (`CoreShadow`). This Kotlin decode feeds
+ * capture import and archive replay, whose insert does not store it yet.
+ */
+data class Whoop4AuxRow(
+    val ts: Long,
+    val beatConfidence: Int? = null,
+    val motionIntensity: Double? = null,
+    val coarseTemp: Int? = null,
+    val byte86: Int? = null,
+) {
+    val isEmpty: Boolean get() = beatConfidence == null && motionIntensity == null && coarseTemp == null && byte86 == null
 }
 
 /**
@@ -476,7 +499,15 @@ class WhoopRepository(
     private val transactor: Transactor = object : Transactor {
         override suspend fun <R> run(block: suspend () -> R): R = block()
     },
+    private val coreInputs: CoreUserInputs? = null,
+    private val inputLanes: com.noop.core.CoreInputLanes? = null,
 ) {
+
+    /**
+     * Parity plan 1.3: whether reads that the shared core can answer come from it (the Lab switch
+     * `CoreDailyRows.coreReads`). Set by [from]; off for a repository built without a context, as in tests.
+     */
+    var coreReads: () -> Boolean = { false }
 
     /** Transaction boundary injected so repository writes remain testable without a Room runtime. */
     interface Transactor {
@@ -509,12 +540,33 @@ class WhoopRepository(
     private var readoutRevisions = ReadoutDataRevisions()
     private val stepRevisionIndex = StepDataRevisionIndex()
 
-    constructor(db: WhoopDatabase) : this(
+    constructor(db: WhoopDatabase, sharedInputs: CoreUserInputs? = null,
+                lanes: com.noop.core.CoreInputLanes? = null) : this(
         dao = db.whoopDao(),
         transactor = object : Transactor {
             override suspend fun <R> run(block: suspend () -> R): R = db.withTransaction { block() }
         },
+        coreInputs = sharedInputs,
+        inputLanes = lanes,
     )
+
+    /** Complete Room snapshot is read transactionally once; the core owns replay protection. The other input
+     *  lanes (workouts, health days, markers, sessions, imported series and nights, sleep edits) follow. */
+    suspend fun ensureSharedJournalHydration() {
+        coreInputs?.ensure {
+            transactor.run { dao.legacyJournalInputs() to dao.legacyHydrationInputs() }
+        }
+        inputLanes?.ensure()
+    }
+
+    // Mirrors of the input lanes into the core, by primary key as Room now holds them (parity plan 1.3).
+    private suspend fun mirror(table: String, keys: List<List<Any?>>) { inputLanes?.mirror(table, keys) }
+    private suspend fun keysWhere(table: String, where: String, vararg args: Any?): List<List<Any?>> =
+        inputLanes?.keysWhere(table, where, arrayOf(*args)).orEmpty()
+    private fun workoutKey(row: WorkoutRow): List<Any?> = listOf(row.deviceId, row.startTs, row.sport)
+    private fun sleepKey(row: SleepSession): List<Any?> = listOf(row.deviceId, row.startTs)
+    private suspend fun mirrorSleep(rows: List<SleepSession>) =
+        mirror("sleepSession", rows.filter { !it.deviceId.endsWith("-noop") || it.userEdited }.map(::sleepKey))
 
     // MARK: - Device
 
@@ -568,8 +620,23 @@ class WhoopRepository(
         ppgWaveformPruneEveryRows: Int = PPG_WAVEFORM_PRUNE_EVERY_ROWS,
         ecgWaveformRetentionRows: Int = ECG_WAVEFORM_RETENTION_ROWS,
         ecgWaveformPruneEveryRows: Int = ECG_WAVEFORM_PRUNE_EVERY_ROWS,
+        bankedByCore: Boolean = false,
     ): InsertCounts {
         if (streams.isEmpty) return InsertCounts()
+        // Fork (DX23876), Android without Room: a WHOOP strap's frames reach the shared core too, and its Collector
+        // and Backfiller bank them in the store this repository reads (CoreShadow). Writing the Kotlin decode as
+        // well would put a second decoding of the same records beside the core's, so nothing is written here.
+        //
+        // These counts are therefore what this batch OFFERED, not what reached the store: a row the store
+        // already held is counted here all the same. Every caller's reader must say so rather than "banked"
+        // (`ConnectionReadout.linkBankedSummary` still does not, see CORE-ONLY-PLAN). The history ack does not
+        // rely on them: it waits for the core (`CoreShadow.awaitBanked`).
+        if (bankedByCore && com.noop.core.CoreShadow.running) {
+            return InsertCounts(hr = streams.hr.size, rr = streams.rr.size, events = streams.events.size,
+                                battery = streams.battery.size, spo2 = streams.spo2.size,
+                                skinTemp = streams.skinTemp.size, steps = streams.steps.size,
+                                resp = streams.resp.size, gravity = streams.gravity.size)
+        }
 
         val result = transactor.run {
             insertWithinTransaction(
@@ -768,44 +835,6 @@ class WhoopRepository(
             }
         }
 
-        // DURABLE SpO2 (v34 / MIGRATION_33_34) — the in-band `@82` percentages, forked out of the SAME
-        // v18 aux samples banked just above into a narrow table that is NEVER pruned. The aux blob is
-        // capped at ~7 days (the sweep above); this is the copy that survives, and without it every
-        // reading older than a week is destroyed with no second copy anywhere (the strap trims its own
-        // history as soon as an offload is acked).
-        //
-        // READ OFF THE DECODED ROW, NOT THE BLOB. `it.auxByte82` is the slot value; the alternative —
-        // indexing byte 23 of the packed `fields` blob, which is what the cloud reader does — is correct
-        // ONLY while every slot ahead of [V18AuxSlot.AUX_BYTE_82] is present, because [V18AuxCodec] is a
-        // presence-bitmap format that omits absent slots from the body entirely. With all slots present
-        // the arithmetic happens to land on 23 (5-byte header + 4+1+1+1+1+2+1+1+2+2+2 = 18 body bytes
-        // ahead of it), which is why `fields[23]` yields physiologically valid values in production — but
-        // a single absent earlier slot silently shifts it onto a neighbouring byte and the read becomes
-        // garbage that STILL looks like a plausible percentage. `V18AuxCodecOffsetTest` pins both halves.
-        // Here the decoded row is already in hand, so the fragile path is not merely avoided, it is
-        // unreachable.
-        //
-        // Separate loop rather than a branch inside the one above, so the empty-blob skip there can never
-        // silently drop an SpO2 reading. (In practice a present `auxByte82` guarantees a non-empty blob,
-        // but coupling the two would make that a load-bearing invariant nobody stated.)
-        //
-        // Gate: [SPO2_CANDIDATE_IN_BAND] only. `@82` is multiplexed — bit-7 sentinels (0x80/0x88/0x90/
-        // 0xA0/0xA8), sub-70 diagnostic codes, and 0-for-not-emitted share the byte with real percentages,
-        // and 101..127 is an empty band that keeps the two separable. Nothing else is applied: no run
-        // grouping, no acquisition-ramp trim, no smoothing. Those are read-time policies (they have
-        // already changed once on the cloud reader) and baking one in here would destroy the evidence
-        // needed to change it again. Swift twin: the `spo2PctSample` insert in `StreamStore.insert`.
-        if (streams.v18Aux.isNotEmpty()) {
-            val spo2PctRows = streams.v18Aux.mapNotNull {
-                val v = it.auxByte82 ?: return@mapNotNull null
-                if (v.toInt() !in SPO2_CANDIDATE_IN_BAND) null
-                else Spo2PctSampleEntity(deviceId, it.ts, v.toInt())
-            }
-            // IGNORE keeps the FIRST value banked for a second, matching every other per-second stream's
-            // dedupe rule and making a re-offload of the same window idempotent.
-            if (spo2PctRows.isNotEmpty()) dao.insertSpo2Pct(spo2PctRows)
-        }
-
         // OnConflictStrategy.IGNORE returns -1 for skipped (already-present) rows; count the inserts.
         val counts = InsertCounts(
             hr = hrIds.countInserted() + ppgHrIds.countInserted(),
@@ -872,7 +901,10 @@ class WhoopRepository(
 
     // MARK: - Server-derived caches (latest value wins on conflict)
 
-    suspend fun upsertDailyMetrics(days: List<DailyMetric>) = dao.upsertDailyMetrics(days)
+    suspend fun upsertDailyMetrics(days: List<DailyMetric>) {
+        dao.upsertDailyMetrics(days)
+        mirror("dailyMetric", days.map { listOf(it.deviceId, it.day) })
+    }
 
     /**
      * Upsert cached sleep sessions without letting a partial re-serve replace a fuller night.
@@ -895,6 +927,7 @@ class WhoopRepository(
                 }
             }
         }
+        mirrorSleep(sessions)
     }
 
     /** Delete the computed source's cached daily rows whose day-key is in [from, to] (inclusive,
@@ -947,7 +980,10 @@ class WhoopRepository(
     suspend fun upsertMetricSeriesWithProvenance(
         rows: List<MetricSeriesRow>,
         provenance: List<ScoreInputProvenanceRow>,
-    ) = dao.upsertMetricSeriesWithProvenance(rows, provenance)
+    ) {
+        dao.upsertMetricSeriesWithProvenance(rows, provenance)
+        mirror("metricSeries", rows.map { listOf(it.deviceId, it.day, it.key) })
+    }
 
     /** Hand-correct the bed (onset) / wake (end) time of an existing sleep session, DURABLY , port
      *  of iOS PR #395 (Repository.editSleepTimes + MetricsCache.applySleepEdit).
@@ -983,31 +1019,7 @@ class WhoopRepository(
                 stagesJSON = reclipped ?: session.stagesJSON,
             )),
         )
-    }
-
-    /** Apply a hand-corrected bed/wake window across a BRIDGED night — every fragment, not just one.
-     *
-     *  A split night displays as one group whose bedtime is the FIRST fragment's onset and whose wake is
-     *  the group's LATEST end, while [updateSleepSessionTimes] edits the single winning fragment. On a
-     *  fragmented night that fragment is usually neither end, so correcting a night "detected too long"
-     *  narrowed an interior block and left both displayed bounds untouched: the save worked and nothing
-     *  the user could see changed. (#1492)
-     *
-     *  Fragments overlapping the new window are clipped to it and marked `userEdited`; fragments left
-     *  entirely outside are retired through [deleteSleepSession], so a DETECTED one is tombstoned and the
-     *  next analyzeRecent cannot re-detect it straight back into the night — without that, a shortened
-     *  night simply grows again on the next pass.
-     *
-     *  A one-fragment group reproduces [updateSleepSessionTimes] exactly (the lone fragment takes both
-     *  drawn bounds), so an unfragmented night keeps its previous behaviour through the same code. */
-    suspend fun updateSleepGroupTimes(group: List<SleepSession>, newStartTs: Long, newEndTs: Long) {
-        val (safeStartTs, safeEndTs) = com.noop.analytics.SleepEditGuard.clampedEditWindow(
-            newStartTs, newEndTs, System.currentTimeMillis() / 1000L,
-        ) ?: return
-        val plan = com.noop.analytics.SleepGroupEdit.plan(group, safeStartTs, safeEndTs)
-        if (plan.clipped.isEmpty()) return
-        dao.upsertSleepSessions(plan.clipped)
-        plan.dropped.forEach { deleteSleepSession(it) }
+        mirror("sleepSession", listOf(sleepKey(session)))
     }
 
     /** Remove a sleep session entirely , the delete half of [updateSleepSessionTimes] with no
@@ -1033,6 +1045,7 @@ class WhoopRepository(
             dao.insertDismissedSleep(listOf(DismissedSleep(session.deviceId, session.startTs, session.endTs)))
         }
         dao.deleteSleepSession(session.deviceId, session.startTs)
+        mirror("sleepSession", listOf(sleepKey(session)))
     }
 
     /** Undo a [deleteSleepSession] (#65): lift the tombstone and restore the deleted row into its ORIGINAL
@@ -1043,6 +1056,7 @@ class WhoopRepository(
     suspend fun undoDeleteSleepSession(session: SleepSession) {
         dao.deleteDismissedSleep(session.deviceId, session.startTs)
         dao.upsertSleepSessions(listOf(session))
+        mirror("sleepSession", listOf(sleepKey(session)))
     }
 
     /** Lift a deleted-sleep tombstone by (deviceId, startTs) (#65 "Allow re-detection" escape hatch): the
@@ -1050,6 +1064,13 @@ class WhoopRepository(
      *  re-created (no raw to re-derive); the caller shows that honest caption. */
     suspend fun allowSleepReDetection(deviceId: String, startTs: Long) =
         dao.deleteDismissedSleep(deviceId, startTs)
+
+    /** Record that the wearer took this night out, so the next analysis pass cannot detect it straight
+     *  back in. The DECISION whether a row wants one is the core's ([com.noop.core.CoreSleepEdit.Retired]
+     *  carries it, from `DismissedSleepSpans.writesTombstoneOnDelete`); where the marker is kept stays
+     *  this platform's, which on Android is the store's own table and on Apple is defaults. */
+    suspend fun markSleepDismissed(deviceId: String, startTs: Long, endTs: Long) =
+        dao.insertDismissedSleep(listOf(DismissedSleep(deviceId, startTs, endTs)))
 
     /** Remove one deletion marker from the Sleep screen's management list without deleting the marker
      *  itself. The detector-facing [dismissedSleeps] read intentionally still returns hidden markers, so
@@ -1064,6 +1085,8 @@ class WhoopRepository(
      *  the Swift heal, which calls the tombstone-free store-level delete directly. */
     suspend fun deleteSleepSessionRowOnly(session: SleepSession) {
         dao.deleteSleepSession(session.deviceId, session.startTs)
+        // An imported or hand-edited duplicate sits in the core's lanes too.
+        mirrorSleep(listOf(session))
     }
 
     /**
@@ -1107,14 +1130,21 @@ class WhoopRepository(
         deleted += dao.prunePpgWaveformByTs(minTs, maxTs)
         deleted += dao.pruneEcgWaveformByTs(minTs, maxTs)
         deleted += dao.pruneV18AuxByTs(minTs, maxTs)
-        deleted += dao.pruneSpo2PctByTs(minTs, maxTs)
         deleted += dao.pruneEventByTs(minTs, maxTs)
         deleted += dao.pruneBatteryByTs(minTs, maxTs)
         // (b) computed daily metrics (by day key) + sleep sessions (by startTs). The prune queries apply
         // the far-past floor ONLY to `-noop` computed rows, so a multi-year import (bare "my-whoop")
         // survives; future rows are always purged (v8.2.1).
+        // The lane rows among them (imported days and nights, hand-edited computed nights), read before the
+        // deletes with the DAO's own predicates so the core's lanes lose them too.
+        val laneDays = keysWhere("dailyMetric", "day > ? OR (day < ? AND deviceId LIKE '%-noop')", today, minDay)
+        val laneNights = keysWhere("sleepSession",
+            "(startTs > ? OR (startTs < ? AND deviceId LIKE '%-noop')) AND (deviceId NOT LIKE '%-noop' OR userEdited = 1)",
+            maxTs, minTs)
         deleted += dao.pruneDailyMetricByDay(today, minDay)
         deleted += dao.pruneSleepSessionByTs(minTs, maxTs)
+        mirror("dailyMetric", laneDays)
+        mirror("sleepSession", laneNights)
         return deleted
     }
 
@@ -1136,7 +1166,7 @@ class WhoopRepository(
             startTs, endTs, System.currentTimeMillis() / 1000L,
         ) ?: return
         val computedId = computedDeviceId(strapDeviceId)
-        val stagesJSON = com.noop.analytics.SleepStageHealer.restageFromRaw(this, strapDeviceId, safeStartTs, safeEndTs)
+        val stagesJSON = com.noop.analytics.SleepStageHealer.restageFromRaw(strapDeviceId, safeStartTs, safeEndTs)
             ?: com.noop.analytics.AnalyticsEngine.encodeStages(
                 listOf(com.noop.analytics.StageSegment(start = safeStartTs, end = safeEndTs, stage = "wake")),
             )
@@ -1151,6 +1181,7 @@ class WhoopRepository(
                 startTsAdjusted = null,
             ),
         )
+        mirror("sleepSession", listOf(listOf(computedId, safeStartTs)))
     }
 
     /** Asleep fraction (light+deep+rem ÷ total in-bed) of a segment-array [stagesJSON], or null when the
@@ -1180,7 +1211,10 @@ class WhoopRepository(
      *  the corrected bed/wake bounds and the userEdited flag untouched. Scoped to userEdited=1 rows by
      *  the DAO query; keyed by the IMMUTABLE detected [detectedStartTs]. Returns rows changed. */
     suspend fun updateSleepStages(deviceId: String, detectedStartTs: Long, stagesJSON: String): Int =
-        dao.updateSleepStages(deviceId, detectedStartTs, stagesJSON)
+        dao.updateSleepStages(deviceId, detectedStartTs, stagesJSON).also { changed ->
+            // Only hand-edited rows change, and those are mirrored into the core's lanes.
+            if (changed > 0) mirror("sleepSession", listOf(listOf(deviceId, detectedStartTs)))
+        }
 
     // MARK: - Per-epoch sleep analytics (v18: motionJSON / sleepStateJSON). Banked beside stagesJSON on
     // the sleepSession row; written/read through targeted methods, then carried through recompute/import
@@ -1235,13 +1269,44 @@ class WhoopRepository(
     suspend fun sessionSleepState(deviceId: String, sessionStart: Long): List<Int>? =
         dao.sessionSleepStateJson(deviceId, sessionStart)?.let { decodeIntArray(it) }
 
-    suspend fun upsertMetricSeries(rows: List<MetricSeriesRow>) = dao.upsertMetricSeries(rows)
-    suspend fun deleteMetricSeriesPoint(deviceId: String, day: String, key: String) =
-        dao.deleteMetricSeriesPoint(deviceId, day, key)
-    suspend fun deleteMetricSeries(deviceId: String, key: String) =
-        dao.deleteMetricSeries(deviceId, key)
-    suspend fun upsertJournal(rows: List<JournalEntry>) = dao.upsertJournal(rows)
-    suspend fun upsertWorkouts(rows: List<WorkoutRow>) = dao.upsertWorkouts(rows)
+    suspend fun upsertMetricSeries(rows: List<MetricSeriesRow>) {
+        val core = coreInputs
+        if (core == null) { dao.upsertMetricSeries(rows); return }
+        val (water, other) = rows.partition { CoreUserInputs.isWater(it.deviceId, it.key) }
+        if (water.isNotEmpty()) { ensureSharedJournalHydration(); core.writeWater(water) }
+        if (other.isNotEmpty()) {
+            dao.upsertMetricSeries(other)
+            mirror("metricSeries", other.map { listOf(it.deviceId, it.day, it.key) })
+        }
+    }
+    suspend fun deleteMetricSeriesPoint(deviceId: String, day: String, key: String) {
+        val core = coreInputs
+        if (core != null && CoreUserInputs.isWater(deviceId, key)) {
+            ensureSharedJournalHydration(); core.deleteWater(key, day)
+        } else {
+            dao.deleteMetricSeriesPoint(deviceId, day, key)
+            mirror("metricSeries", listOf(listOf(deviceId, day, key)))
+        }
+    }
+    suspend fun deleteMetricSeries(deviceId: String, key: String) {
+        val core = coreInputs
+        if (core != null && CoreUserInputs.isWater(deviceId, key)) {
+            ensureSharedJournalHydration(); core.deleteWater(key)
+        } else {
+            val gone = keysWhere("metricSeries", "deviceId = ? AND key = ?", deviceId, key)
+            dao.deleteMetricSeries(deviceId, key)
+            mirror("metricSeries", gone)
+        }
+    }
+    suspend fun upsertJournal(rows: List<JournalEntry>) {
+        val core = coreInputs
+        if (core != null) { ensureSharedJournalHydration(); core.writeJournal(rows) }
+        else dao.upsertJournal(rows)
+    }
+    suspend fun upsertWorkouts(rows: List<WorkoutRow>) {
+        dao.upsertWorkouts(rows)
+        mirror("workout", rows.map(::workoutKey))
+    }
 
     /**
      * Persist analytics-derived fields onto workouts the user already logged. This is deliberately
@@ -1249,18 +1314,28 @@ class WhoopRepository(
      * performs no DAO call and can never delete grandfathered `sport="detected"` history (#2187).
      */
     suspend fun persistWorkoutBackfills(rows: List<WorkoutRow>) {
-        if (rows.isNotEmpty()) dao.upsertWorkouts(rows)
+        if (rows.isNotEmpty()) { dao.upsertWorkouts(rows); mirror("workout", rows.map(::workoutKey)) }
     }
-    suspend fun upsertAppleDaily(rows: List<AppleDaily>) = dao.upsertAppleDaily(rows)
+    suspend fun upsertAppleDaily(rows: List<AppleDaily>) {
+        dao.upsertAppleDaily(rows)
+        mirror("appleDaily", rows.map { listOf(it.deviceId, it.day) })
+    }
+    suspend fun upsertAppleStepHours(rows: List<AppleStepHour>) {
+        dao.upsertAppleStepHours(rows)
+        mirror("appleStepHour", rows.map { listOf(it.deviceId, it.ts) })
+    }
 
     // MARK: - Live Sessions (silent guardian, v22). The runner banks the row at start (endTs null) and
     // again at end (totals); the summary reads the recent rows for its guarded-count / streak line.
-    suspend fun upsertLiveSession(row: LiveSessionRow) = dao.upsertLiveSession(
-        deviceId = row.deviceId, startTs = row.startTs, endTs = row.endTs,
-        chargeAtStart = row.chargeAtStart, floorBpm = row.floorBpm, ceilingBpm = row.ceilingBpm,
-        inBandSec = row.inBandSec, belowSec = row.belowSec, aboveSec = row.aboveSec,
-        pushCount = row.pushCount, easeCount = row.easeCount, hrSource = row.hrSource,
-    )
+    suspend fun upsertLiveSession(row: LiveSessionRow) {
+        dao.upsertLiveSession(
+            deviceId = row.deviceId, startTs = row.startTs, endTs = row.endTs,
+            chargeAtStart = row.chargeAtStart, floorBpm = row.floorBpm, ceilingBpm = row.ceilingBpm,
+            inBandSec = row.inBandSec, belowSec = row.belowSec, aboveSec = row.aboveSec,
+            pushCount = row.pushCount, easeCount = row.easeCount, hrSource = row.hrSource,
+        )
+        mirror("liveSession", listOf(listOf(row.deviceId, row.startTs)))
+    }
 
     /** #1410: append one app-level event (e.g. APP_VERSION_CHANGED) onto the event table. */
     suspend fun recordEvent(deviceId: String, ts: Long, kind: String, payloadJSON: String) {
@@ -1271,16 +1346,36 @@ class WhoopRepository(
 
     // MARK: - Lab Book markers (Swift labMarker, v17). Writing also projects the daily series into
     // metricSeries under WhoopDao.LAB_BOOK_SOURCE_ID, so Compare/Explore/Coach see markers unchanged.
-    suspend fun upsertLabMarkers(rows: List<LabMarkerRow>) = dao.upsertLabMarkers(rows)
-    suspend fun deleteLabMarker(id: String): Boolean = dao.deleteLabMarker(id)
+    suspend fun upsertLabMarkers(rows: List<LabMarkerRow>) {
+        val keys = rows.map { it.markerKey }.distinct()
+        val before = labBookKeys(keys)
+        dao.upsertLabMarkers(rows)
+        mirror("labMarker", rows.map { listOf(it.id) })
+        mirror("metricSeries", (before + labBookKeys(keys)).distinct())
+    }
+    suspend fun deleteLabMarker(id: String): Boolean {
+        val keys = if (inputLanes != null) markerKeysOf(id) else emptyList()
+        val before = labBookKeys(keys)
+        val removed = dao.deleteLabMarker(id)
+        mirror("labMarker", listOf(listOf(id)))
+        mirror("metricSeries", (before + labBookKeys(keys)).distinct())
+        return removed
+    }
+    /** The daily marker projection's keys for these markers, which the DAO rewrites beside each marker. */
+    private suspend fun labBookKeys(markerKeys: List<String>): List<List<Any?>> = markerKeys.flatMap {
+        keysWhere("metricSeries", "deviceId = ? AND key = ?", WhoopDao.LAB_BOOK_SOURCE_ID, it)
+    }
+    private suspend fun markerKeysOf(id: String): List<String> =
+        dao.labMarkerById(id)?.let { listOf(it.markerKey) }.orEmpty()
     suspend fun labMarkersByKey(deviceId: String, markerKey: String) = dao.labMarkersByKey(deviceId, markerKey)
-    suspend fun labMarkersByCategory(deviceId: String, category: String) = dao.labMarkersByCategory(deviceId, category)
+    suspend fun labMarkersByCategory(deviceId: String, category: String): List<LabMarkerRow> =
+        coreLaneRead { com.noop.core.CoreLabMarkers.read(deviceId, category) } ?: dao.labMarkersByCategory(deviceId, category)
     suspend fun markerKeysPresent(deviceId: String) = dao.markerKeysPresent(deviceId)
 
     // MARK: - Reads
 
     suspend fun hrSamplesForDevice(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT) =
-        dao.hrSamples(deviceId, from, to, limit)
+        hrInChunks(from, to, limit) { f, t, n -> dao.hrSamples(deviceId, f, t, n) }
 
     /** #856: HR samples over an EXPLICIT id list, deduped by ts with earlier ids winning — the sample
      *  twin of [hrBucketsFor], so a workout's ZONE MINUTES bin the same rows its chart plots and its
@@ -1288,7 +1383,7 @@ class WhoopRepository(
     suspend fun hrSamplesFor(deviceIds: List<String>, from: Long, to: Long, limit: Int = DEFAULT_LIMIT):
         List<HrSample> =
         if (deviceIds.isEmpty()) emptyList()
-        else mergeHrByTs(deviceIds.map { dao.hrSamples(it, from, to, limit) })
+        else mergeHrByTs(deviceIds.map { id -> hrInChunks(from, to, limit) { f, t, n -> dao.hrSamples(id, f, t, n) } })
 
     /** Count and newest timestamp of measured HR per source [hrSamplesUnion] reads, as one opaque string:
      *  an index-only witness of whether a window's heart rate changed, without fetching a row.
@@ -1337,11 +1432,12 @@ class WhoopRepository(
      * A single-WHOOP install resolves [activeDeviceId] to "my-whoop" ⇒ ONE id ⇒ byte-identical read.
      */
     suspend fun hrSamplesUnion(activeDeviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT):
-        List<HrSample> = mergeHrByTs(rawWhoopSourceIds(activeDeviceId).map { dao.hrSamples(it, from, to, limit) })
+        List<HrSample> = mergeHrByTs(rawWhoopSourceIds(activeDeviceId)
+            .map { id -> hrInChunks(from, to, limit) { f, t, n -> dao.hrSamples(id, f, t, n) } })
 
     /** Raw measured HR only (no v26 PPG-derived union) for the raw-sensor diagnostic export. */
     suspend fun rawHrSamples(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT) =
-        dao.rawHrSamples(deviceId, from, to, limit)
+        hrInChunks(from, to, limit) { f, t, n -> dao.rawHrSamples(deviceId, f, t, n) }
 
     /** v26 PPG-derived HR samples (own stream) for the raw-sensor diagnostic export. (#156) */
     suspend fun ppgHrSamples(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT) =
@@ -1370,26 +1466,6 @@ class WhoopRepository(
         List<V18AuxRow> =
         dao.v18AuxSamples(deviceId, from, to, limit)
             .map { V18AuxCodec.unpack(it.fields, it.ts) }
-
-    /**
-     * Durable in-band `@82` SpO2 percentages (v34 / MIGRATION_33_34) in [from, to] for one device,
-     * ascending by ts.
-     *
-     * Unlike [v18AuxSamples], this reaches back over the WHOLE recorded history: `spo2PctSample` is never
-     * pruned, while the aux table it is forked from is capped at ~7 days. Empty for a WHOOP 4.0 (no v18
-     * aux stream) and for any window offloaded before MIGRATION_33_34 — the older aux rows still on the
-     * device DO carry the byte, but only for whatever slice of the last seven days survives, and this
-     * reader deliberately does NOT fall back to them: a series that silently changed source partway
-     * through would be unusable as evidence. Backfilling those survivors is a one-shot migration's job,
-     * not a read path's.
-     *
-     * Values are RAW in-band bytes. Run grouping and acquisition-ramp trimming are the CALLER's policy —
-     * see [com.noop.analytics.AnalyticsEngine.nightlySpo2Pct] for the nightly one. Kotlin twin of the
-     * Swift `WhoopStore.spo2PctSamples(deviceId:from:to:)`.
-     */
-    suspend fun spo2PctSamples(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT):
-        List<Spo2PctRow> =
-        dao.spo2PctSamples(deviceId, from, to, limit).map { Spo2PctRow(it.ts, it.pct) }
 
 
     /** Downsampled HR (mean bpm per [bucketSeconds]) for the strap, for the Today 24h trend chart. */
@@ -1501,8 +1577,16 @@ class WhoopRepository(
             // let StrainScorer return null on a still-too-thin window (never a fabricated number).
             val filledStrain = if (needsStrainFill && strainMaxHR != null) {
                 val samples = dao.hrSamples(hrIds[0], row.startTs, row.endTs, 8000)
-                com.noop.analytics.StrainScorer.strain(
-                    samples, maxHR = strainMaxHR, method = effortMethod, sex = strainSex)
+                // Scored against its day's Effort resting heart rate (core `EffortRestingHR`), as the day is.
+                val day = java.time.Instant.ofEpochSecond(row.startTs)
+                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
+                withContext(CoreThreads.store) {
+                    com.noop.analytics.StrainScorer.strain(
+                        samples, maxHR = strainMaxHR,
+                        restingHR = com.noop.core.CoreLiveEffort.effortRestingHR(day)
+                            ?: com.noop.analytics.StrainScorer.defaultRestingHR,
+                        method = effortMethod, sex = strainSex, workout = true)
+                }
             } else null
             if (strapNative) {
                 // True mean / peak of the very samples the graph + zones + effort use; FILL a null Effort
@@ -1736,6 +1820,7 @@ class WhoopRepository(
     suspend fun saveManualWorkout(row: WorkoutRow, replacing: WorkoutRow? = null) {
         if (replacing != null && replacing.source.lowercase().endsWith("-noop")) {
             dao.upsertWorkouts(listOf(row))
+            mirror("workout", listOf(workoutKey(row)))
             dismissDetected(replacing)
             return
         }
@@ -1743,10 +1828,13 @@ class WhoopRepository(
             // A failed insert must not erase history. If the later delete fails, retaining both rows is
             // safer and recoverable; the caller can retry the edit.
             dao.upsertWorkouts(listOf(row))
+            withContext(CoreThreads.store) { com.noop.ui.IntervalCore.moveLaps(replacing, row) }
             dao.deleteWorkoutByKey(replacing.deviceId, replacing.startTs, replacing.sport)
+            mirror("workout", listOf(workoutKey(row), workoutKey(replacing)))
             return
         }
         dao.upsertWorkouts(listOf(row))
+        mirror("workout", listOf(workoutKey(row)))
     }
 
     /**
@@ -1760,6 +1848,7 @@ class WhoopRepository(
         if (trimmed.isEmpty()) return
         val manual = row.copy(deviceId = strapDeviceId, sport = trimmed, source = "manual")
         dao.upsertWorkouts(listOf(manual))
+        mirror("workout", listOf(workoutKey(manual)))
         dismissDetected(row)
     }
 
@@ -1774,6 +1863,7 @@ class WhoopRepository(
         // half-open overlap semantics even though the analytics engine no longer creates generic rows.
         dao.insertDismissed(listOf(DismissedWorkout(row.deviceId, row.startTs, row.endTs)))
         dao.deleteWorkoutsBySport(row.deviceId, row.sport, row.startTs, row.startTs)
+        mirror("workout", listOf(workoutKey(row)))
     }
 
     /**
@@ -1782,7 +1872,9 @@ class WhoopRepository(
      */
     suspend fun deleteWorkout(row: WorkoutRow) {
         if (row.source.lowercase().endsWith("-noop")) { dismissDetected(row); return }
+        withContext(CoreThreads.store) { com.noop.ui.IntervalCore.deleteLaps(row) }
         dao.deleteWorkoutByKey(row.deviceId, row.startTs, row.sport)
+        mirror("workout", listOf(workoutKey(row)))
     }
 
     /**
@@ -1799,13 +1891,18 @@ class WhoopRepository(
         val keptRoute = originals.mapNotNull { it.routePolyline }.maxByOrNull { it.length }
         val mergedWithRoute = if (keptRoute != null) merged.copy(routePolyline = keptRoute) else merged
         saveManualWorkout(mergedWithRoute)
+        withContext(CoreThreads.store) { com.noop.ui.IntervalCore.carryMeasures(originals, mergedWithRoute) }
         // Retire each original. Skip any row whose natural key matches the merged row's, so we never
         // dismiss/delete the span the merged row now owns.
         for (r in originals) {
             if (r.startTs == merged.startTs && r.sport == merged.sport) continue
             when {
                 r.source.lowercase().endsWith("-noop") -> dismissDetected(r)
-                r.source.lowercase() == "manual" -> dao.deleteWorkoutByKey(r.deviceId, r.startTs, r.sport)
+                r.source.lowercase() == "manual" -> {
+                    withContext(CoreThreads.store) { com.noop.ui.IntervalCore.deleteLaps(r) }
+                    dao.deleteWorkoutByKey(r.deviceId, r.startTs, r.sport)
+                    mirror("workout", listOf(workoutKey(r)))
+                }
                 // Defensive: canMerge already excludes imported rows; never rewrite imported history.
                 else -> continue
             }
@@ -1821,7 +1918,11 @@ class WhoopRepository(
         for (r in rows) {
             when {
                 r.source.lowercase().endsWith("-noop") -> dismissDetected(r)
-                r.source.lowercase() == "manual" -> dao.deleteWorkoutByKey(r.deviceId, r.startTs, r.sport)
+                r.source.lowercase() == "manual" -> {
+                    withContext(CoreThreads.store) { com.noop.ui.IntervalCore.deleteLaps(r) }
+                    dao.deleteWorkoutByKey(r.deviceId, r.startTs, r.sport)
+                    mirror("workout", listOf(workoutKey(r)))
+                }
                 else -> continue
             }
         }
@@ -1883,6 +1984,11 @@ class WhoopRepository(
         val now = System.currentTimeMillis() / 1000L
         val lo = now - days * 86_400L
         val hi = now + 86_400L
+        // Parity plan 1.3: the core learns it from the mirrored sleep lane (`StoreReader.habitualMidsleepSec`).
+        coreLaneRead {
+            com.noop.core.CoreSleepSessions.habitualMidsleep(lo, hi,
+                (java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 1000).toLong())
+        }?.let { return it.getOrNull() }
         // UNION every registered WHOOP (active first, including archived, canonical last) and their
         // computed siblings,
         // de-duplicating identical (startTs, endTs) blocks recorded under both ids so a night present in
@@ -1908,8 +2014,64 @@ class WhoopRepository(
         return com.noop.analytics.SleepStageTotals.habitualMidsleepSec(blocks, offsetSec)
     }
 
-    suspend fun metricSeries(deviceId: String, key: String, from: String, to: String) =
-        dao.metricSeries(deviceId, key, from, to)
+    suspend fun metricSeries(deviceId: String, key: String, from: String, to: String): List<MetricSeriesRow> {
+        val core = coreInputs
+        return if (core != null && CoreUserInputs.isWater(deviceId, key)) {
+            ensureSharedJournalHydration(); core.water(key, from, to)
+        } else storedInput(deviceId) { com.noop.core.CoreStoredInputs.metricSeries(deviceId, key, from, to) }
+            ?: dao.metricSeries(deviceId, key, from, to)
+    }
+
+    /**
+     * Parity plan 1.3: with the Lab switch on, a source the input lanes mirror is read back from the core's
+     * INPUT LANES; null for a computed source, and in every case [coreLaneRead] falls back.
+     *
+     * Corrected 2026-11-15: "Room reads" is what the fallback used to mean and no longer does. Since
+     * 2026-11-01 the app builds no Room database ([WhoopDatabase] supplies `CoreWhoopDao()` as its only
+     * DAO), so falling back to `dao` is a different read of the SAME core store, not a second store. The
+     * branch is kept as a net, not because anything else can answer.
+     */
+    private suspend fun <T> storedInput(deviceId: String, read: () -> T?): T? =
+        // The switch and the lanes first: `owns` loads the core, which a repository without one must never touch.
+        if (inputLanes != null && coreReads() && com.noop.core.CoreStoredInputs.owns(deviceId)) coreLaneRead(read) else null
+
+    /**
+     * A read the shared core answers from its input lanes, with the Lab switch on: off the main thread, since
+     * the core call blocks where a suspending DAO would not, and only once the lanes hold the adopted rows.
+     * Null without a core or lanes, while the lanes are not adopted or wait for a repair, and when the core
+     * read fails; the caller then takes its `dao` path, which since 2026-11-01 is the core as well
+     * (`CoreWhoopDao`), so the fallback is a plainer read of one store rather than a fall back to Room.
+     */
+    private suspend fun <T> coreLaneRead(read: () -> T?): T? {
+        val lanes = inputLanes ?: return null
+        if (!coreReads()) return null
+        if (!com.noop.core.CoreInputLanes.ready) {
+            runCatching { lanes.ensure() }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            if (!com.noop.core.CoreInputLanes.ready) return null
+        }
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { read() }
+    }
+
+    /**
+     * AI-35: the stored Rest traits of the wearer's nights ([RestTraitLookup]), from the computed union, so a
+     * Rest rebuilt from a daily row uses the night's own need and regularity. Swift twin: `StoreReader.restTraits`.
+     */
+    suspend fun restTraits(activeStrapId: String, from: String = "0000-01-01", to: String = "9999-12-31"):
+        com.noop.analytics.RestTraitLookup = com.noop.analytics.RestTraitLookup(
+        metricSeriesComputedUnion(activeStrapId, com.noop.analytics.RestTraitLookup.NEED_KEY, from, to)
+            .associate { it.day to it.value },
+        metricSeriesComputedUnion(activeStrapId, com.noop.analytics.RestTraitLookup.CONSISTENCY_KEY, from, to)
+            .associate { it.day to it.value },
+    )
+
+    /** [restTraits] as a flow over the computed union. */
+    fun restTraitsFlow(activeStrapId: String, from: String = "0000-01-01", to: String = "9999-12-31"):
+        Flow<com.noop.analytics.RestTraitLookup> = combine(
+        metricSeriesComputedUnionFlow(activeStrapId, com.noop.analytics.RestTraitLookup.NEED_KEY, from, to),
+        metricSeriesComputedUnionFlow(activeStrapId, com.noop.analytics.RestTraitLookup.CONSISTENCY_KEY, from, to),
+    ) { need, cons ->
+        com.noop.analytics.RestTraitLookup(need.associate { it.day to it.value }, cons.associate { it.day to it.value })
+    }
 
     /**
      * Computed ("-noop") [key] series across the active-strap UNION (the active strap's own computed
@@ -1944,11 +2106,22 @@ class WhoopRepository(
         )
 
     /** Scalar row count for one (deviceId, key) series — the COUNT twin of [metricSeries]. */
-    suspend fun metricSeriesKeyCount(deviceId: String, key: String): Int =
-        dao.metricSeriesKeyCount(deviceId, key)
+    suspend fun metricSeriesKeyCount(deviceId: String, key: String): Int {
+        val core = coreInputs
+        return if (core != null && CoreUserInputs.isWater(deviceId, key)) {
+            ensureSharedJournalHydration(); core.waterCount(key)
+        } else storedInput(deviceId) { com.noop.core.CoreStoredInputs.metricCount(deviceId, key) }
+            ?: dao.metricSeriesKeyCount(deviceId, key)
+    }
 
     /** Distinct metric keys present for a [deviceId]/source, sorted ascending. */
-    suspend fun metricKeys(deviceId: String): List<String> = dao.metricKeys(deviceId)
+    suspend fun metricKeys(deviceId: String): List<String> {
+        val core = coreInputs
+        return if (core != null && deviceId == "hydration") {
+            ensureSharedJournalHydration()
+            (core.waterKeys() + dao.metricKeys(deviceId).filterNot { CoreUserInputs.isWater(deviceId, it) }).distinct().sorted()
+        } else storedInput(deviceId) { com.noop.core.CoreStoredInputs.metricKeys(deviceId) } ?: dao.metricKeys(deviceId)
+    }
 
     /** Workouts whose startTs falls in [from, to] (unix seconds), oldest first, row-limited. */
     suspend fun workouts(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT): List<WorkoutRow> =
@@ -1963,33 +2136,47 @@ class WhoopRepository(
         dao.sumWorkoutSteps(deviceId, from, to)
 
     /** Journal entries for the inclusive day range [from, to] (YYYY-MM-DD), oldest first. */
-    suspend fun journal(deviceId: String, from: String, to: String): List<JournalEntry> =
-        dao.journal(deviceId, from, to)
+    suspend fun journal(deviceId: String, from: String, to: String): List<JournalEntry> {
+        val core = coreInputs
+        return if (core != null) { ensureSharedJournalHydration(); core.journal(deviceId, from, to) }
+        else dao.journal(deviceId, from, to)
+    }
 
     /** Delete one native journal answer by natural key (only ever called with the "noop-journal"
      *  source id , imported rows are never touched). */
-    suspend fun deleteJournalEntry(deviceId: String, day: String, question: String) =
-        dao.deleteJournalEntry(deviceId, day, question)
+    suspend fun deleteJournalEntry(deviceId: String, day: String, question: String) {
+        val core = coreInputs
+        if (core != null) { ensureSharedJournalHydration(); core.deleteJournal(deviceId, day, question) }
+        else dao.deleteJournalEntry(deviceId, day, question)
+    }
 
     /** Atomically replace a device's imported journal within a day range (#136) — the WHOOP importer
      *  clears the span it re-writes and upserts in ONE transaction, so the wake-day re-keying leaves no
      *  pre-fix onset-keyed duplicates and a crash mid-import can't drop the range's journal. */
-    suspend fun replaceJournalRange(deviceId: String, from: String, to: String, rows: List<JournalEntry>) =
-        dao.replaceJournalRange(deviceId, from, to, rows)
+    suspend fun replaceJournalRange(deviceId: String, from: String, to: String, rows: List<JournalEntry>) {
+        val core = coreInputs
+        if (core != null) { ensureSharedJournalHydration(); core.replaceJournal(deviceId, from, to, rows) }
+        else dao.replaceJournalRange(deviceId, from, to, rows)
+    }
 
     /** Apple-Health daily aggregates for the inclusive day range [from, to] (YYYY-MM-DD), oldest first. */
     suspend fun appleDaily(deviceId: String, from: String, to: String): List<AppleDaily> =
-        dao.appleDaily(deviceId, from, to)
+        storedInput(deviceId) { com.noop.core.CoreStoredInputs.appleDaily(deviceId, from, to) } ?: dao.appleDaily(deviceId, from, to)
 
     /** Scalar COUNT twin of [appleDaily] for count badges. */
     suspend fun appleDailyCount(deviceId: String, from: String, to: String): Int =
-        dao.appleDailyCount(deviceId, from, to)
+        storedInput(deviceId) { com.noop.core.CoreStoredInputs.appleDaily(deviceId, from, to)?.size }
+            ?: dao.appleDailyCount(deviceId, from, to)
 
-    /** All cached daily metrics for a device, oldest first. Feeds com.noop.analytics.IllnessWatch. */
-    suspend fun days(deviceId: String): List<DailyMetric> = dao.days(deviceId)
+    /** All cached daily metrics for a device, oldest first. Feeds the core's illness reading (`CoreIllness`). */
+    suspend fun days(deviceId: String): List<DailyMetric> =
+        storedInput(deviceId) { com.noop.core.CoreStoredInputs.dailyMetrics(deviceId, "0000-01-01", "9999-12-31") }
+            ?: dao.days(deviceId)
 
     /** Scalar COUNT twin of [days] for count badges. */
-    suspend fun daysCount(deviceId: String): Int = dao.daysCount(deviceId)
+    suspend fun daysCount(deviceId: String): Int =
+        storedInput(deviceId) { com.noop.core.CoreStoredInputs.dailyMetrics(deviceId, "0000-01-01", "9999-12-31")?.size }
+            ?: dao.daysCount(deviceId)
 
     /** #1304/#512: the newest HR-sample ts across the active-strap union, or null — the union twin of
      *  [latestHrSampleTs] for the Data Sources "has HR" badge (a 2nd strap banks HR under its own id, so a
@@ -2015,8 +2202,13 @@ class WhoopRepository(
      * stage minutes) or user-edited rows, so real data survives. Idempotent — a re-run matches
      * nothing. Returns the TOTAL rows deleted (for the heal log).
      */
-    suspend fun purgeHcShadowedStrapDays(): Int =
-        dao.purgeHcShadowedSleepSessions() + dao.purgeHcShadowedDailyMetrics()
+    suspend fun purgeHcShadowedStrapDays(): Int {
+        val nights = keysWhere("sleepSession", "deviceId = 'my-whoop'")
+        val days = keysWhere("dailyMetric", "deviceId = 'my-whoop'")
+        val removed = dao.purgeHcShadowedSleepSessions() + dao.purgeHcShadowedDailyMetrics()
+        if (removed > 0) { mirror("sleepSession", nights); mirror("dailyMetric", days) }
+        return removed
+    }
 
     /**
      * One-time #34 refile: move legacy Health Connect data out of the shared "apple-health" bucket into
@@ -2026,9 +2218,13 @@ class WhoopRepository(
      * Idempotent + safe (runs before this import writes any HC data, so no PK conflict).
      */
     suspend fun refileLegacyHealthConnect() {
+        val moved = keysWhere("workout", "deviceId = 'apple-health' AND source = 'health-connect'")
         dao.reassignWorkoutsBySource(from = "apple-health", to = "health-connect", source = "health-connect")
+        mirror("workout", moved + moved.map { listOf("health-connect") + it.drop(1) })
         if (dao.metricSeriesCount("apple-health") == 0) {
+            val days = keysWhere("appleDaily", "deviceId = 'apple-health'")
             dao.reassignAppleDaily(from = "apple-health", to = "health-connect")
+            mirror("appleDaily", days + days.map { listOf("health-connect") + it.drop(1) })
             upsertDevice("health-connect", name = "Health Connect")
         }
     }
@@ -2067,10 +2263,10 @@ class WhoopRepository(
     suspend fun dataVolumeSnapshot(
         strapDeviceId: String = WHOOP_SOURCE,
     ): com.noop.analytics.DataVolume {
-        val dbRows = runCatching {
-            dao.countHr() + dao.countRr() + dao.countEvents() + dao.countSpo2() +
-                dao.countSkinTemp() + dao.countSteps() + dao.countResp() + dao.countGravity()
-        }.getOrDefault(0)
+        // Estimated by the core, not counted: a COUNT walks every raw table, over 30 seconds on a 5 GB store.
+        val dbRows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.noop.core.CoreStorage.estimatedRows()
+        }
         val imported = runCatching { dao.days(strapDeviceId) }.getOrDefault(emptyList())
         val workouts = runCatching {
             dao.workouts(strapDeviceId, 0L, 4_102_444_800L, 1_000_000)
@@ -2090,39 +2286,6 @@ class WhoopRepository(
             lastRenderRows = renderDays.size,
         )
     }
-
-    /**
-     * #1002: per-table row counts for meta.json's storage block, read via the store (the same COUNTs
-     * [dataVolumeSnapshot] sums), so a Test Centre export shows the REAL on-device footprint instead of
-     * the Phase-1 zeros. Keys mirror the Swift probe (TestCentreReport.storageProbe) so a maintainer
-     * reads the same map from either platform. Best-effort: a read failure returns empty (the caller's
-     * zeroed fallback stays an honest "unreadable"), never a fabricated figure.
-     *
-     * THE KEY SET IS A CROSS-PLATFORM CONTRACT. Apple pins it in `WhoopStoreTests.ReadTests`
-     * (`testStorageRowCountsNamesEveryAccumulatingTable`) against this exact list, so adding a table
-     * there fails loudly until both sides agree. There is no equivalent pin on this side: these counts
-     * need a DAO, and the JVM unit tests have no in-memory Room, so a key added HERE and not there goes
-     * unnoticed. Add it to `WhoopStore.rawTableKeys` in the same change - the Apple probe reads that list
-     * for both its total and its breakdown, so a table missing from it is invisible in the footprint,
-     * which is how ppgWaveform - the only blob table, and the one a row-count model misprices worst -
-     * stayed unreported on Apple until #1911 asked which table was large.
-     */
-    suspend fun storageRowCounts(): Map<String, Int> = runCatching {
-        mapOf(
-            "hr" to dao.countHr(), "rr" to dao.countRr(), "events" to dao.countEvents(),
-            "battery" to dao.countBattery(), "spo2" to dao.countSpo2(),
-            "skinTemp" to dao.countSkinTemp(), "steps" to dao.countSteps(),
-            "resp" to dao.countResp(), "gravity" to dao.countGravity(),
-            // The rest of the accumulating decoded raw streams, so the Test-Centre footprint counts ALL of
-            // them (keep in sync with Swift storageStats / TimestampHeal's raw-table list). ppgHr/ppgWaveform
-            // /v18Aux can each be large.
-            "ppgHr" to dao.countPpgHr(), "sleepState" to dao.countSleepState(),
-            "ppgWaveform" to dao.countPpgWaveform(),
-            "ecgWaveform" to dao.countEcgWaveform(),
-            "v18Aux" to dao.countV18Aux(),
-            "spo2Pct" to dao.countSpo2Pct(),
-        )
-    }.getOrDefault(emptyMap())
 
     /**
      * All cached daily metrics for [deviceId], oldest first, MERGED with the on-device
@@ -2256,13 +2419,16 @@ class WhoopRepository(
      *  caller's, exactly as before). Mirrors Swift Repository.unionSleepSessions. */
     suspend fun sleepSessionsUnion(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT):
         List<SleepSession> =
-        dedupSleepBlocks(rawWhoopSourceIds(deviceId).flatMap { dao.sleepSessions(it, from, to, limit) })
+        // Parity plan 1.3: the core's union over the mirrored sleep lane (`StoreReader.unionSleepSessions`).
+        coreLaneRead { com.noop.core.CoreSleepSessions.union(false, from, to, limit, deviceId) }
+            ?: dedupSleepBlocks(rawWhoopSourceIds(deviceId).flatMap { dao.sleepSessions(it, from, to, limit) })
 
     /** The COMPUTED ("-noop") twin of [sleepSessionsUnion]: all computed sleep blocks across the computed
      *  union ids, near-identical nights collapsed (active's computed sibling first). Mirrors Swift
      *  Repository.unionComputedSleepSessions. */
     suspend fun computedSleepSessionsUnion(deviceId: String, from: Long, to: Long, limit: Int = DEFAULT_LIMIT):
         List<SleepSession> {
+        coreLaneRead { com.noop.core.CoreSleepSessions.union(true, from, to, limit, "$deviceId-noop") }?.let { return it }
         val ids = rawWhoopSourceIds(deviceId).map { "$it-noop" }
         return dedupSleepBlocks(ids.flatMap { dao.sleepSessions(it, from, to, limit) })
     }
@@ -2309,7 +2475,8 @@ class WhoopRepository(
 
     /** Cached daily metrics for the inclusive day range [from, to] (YYYY-MM-DD), oldest first. */
     suspend fun dailyMetrics(deviceId: String, from: String, to: String): List<DailyMetric> =
-        dao.dailyMetricsRange(deviceId, from, to)
+        storedInput(deviceId) { com.noop.core.CoreStoredInputs.dailyMetrics(deviceId, from, to) }
+            ?: dao.dailyMetricsRange(deviceId, from, to)
 
     // MARK: - Cross-source resolver (PR#196 , freshest-wins charts/metrics)
     //
@@ -2376,6 +2543,13 @@ class WhoopRepository(
         to: String,
         strapDeviceId: String = "my-whoop",
     ): MetricSeriesResolution {
+        // The core resolves as Apple's `MetricResolver`; the #1705 one-scale rule below stays on this path too.
+        coreLaneRead { com.noop.core.CoreResolvedSeries.read(key, preferredSource, from, to, strapDeviceId) }?.let { r ->
+            return if (key != "skin_temp") r else {
+                val keep = com.noop.analytics.SkinTempDisplay.dominantKind(r.points.map { it.value })
+                if (keep == null) r else r.copy(points = r.points.filter { com.noop.analytics.SkinTempDisplay.kind(it.value) == keep })
+            }
+        }
         val candidates = sourceCandidates(key, preferredSource, strapDeviceId)
         // First candidate wins per day; later candidates only fill days no earlier one covered.
         // #993 exception inside [resolveFirstWins]: a day held only by a WEAK sleep-total (the bare
@@ -2431,9 +2605,16 @@ class WhoopRepository(
         // candidate's real scored night can supersede it in [resolveFirstWins]. metricSeries points
         // and every other daily column stay strong , byte-identical precedence.
         val sleepTotalKey = candidate.key == "sleep_total_min" || candidate.key == "asleep_min"
+        // AI-35: a Rest rebuilt from the row uses the night's stored traits (under the candidate's own id).
+        val traits = if (candidate.key == "sleep_performance") com.noop.analytics.RestTraitLookup(
+            dao.metricSeries(candidate.source, com.noop.analytics.RestTraitLookup.NEED_KEY, "0000-01-01", "9999-12-31")
+                .associate { it.day to it.value },
+            dao.metricSeries(candidate.source, com.noop.analytics.RestTraitLookup.CONSISTENCY_KEY, "0000-01-01", "9999-12-31")
+                .associate { it.day to it.value },
+        ) else com.noop.analytics.RestTraitLookup.EMPTY
         for (row in dao.dailyMetricsRange(candidate.source, from, bufferDayAfter(to))) {
             if (!byDay.containsKey(row.day)) {
-                dailyColumn(candidate.key, row)?.let {
+                dailyColumn(candidate.key, row, traits)?.let {
                     byDay[row.day] = CandidateRow(row.day, it, sleepTotalKey && bareSleepAggregate(row))
                 }
             }
@@ -2535,7 +2716,7 @@ class WhoopRepository(
          *
          *  Why MANUAL cannot key on its own `rowDeviceId`: [com.noop.ui.WorkoutEditing.buildManualRow]
          *  stores whatever `deviceId` its CALLER passes, and the two callers disagree — the Workouts screen
-         *  passes the canonical "my-whoop" placeholder, while [com.noop.ui.AutoWorkoutNudge] deliberately
+         *  passes the canonical "my-whoop" placeholder, while the old Today auto-detect card deliberately
          *  passes the ACTIVE strap id (mirroring iOS `saveDetectedWorkout`). Both write source "manual", so
          *  the source string cannot tell them apart. Keying on the stored id therefore served the nudge rows
          *  and broke the placeholder ones: a manual workout on a SECOND WHOOP ("whoop-<mac>") or any re-added
@@ -2554,6 +2735,43 @@ class WhoopRepository(
 
         /** Default row cap on range reads. Matches the Swift call sites' bounded scans. */
         const val DEFAULT_LIMIT = 100_000
+
+        /** Rows per hand-over in [hrInChunks]; a few hundred kilobytes of JSON rather than tens of MB. */
+        const val HR_CHUNK = 20_000
+
+        /**
+         * One window's heart rate, fetched as several smaller reads rather than one.
+         *
+         * Every row of a read crosses to the core as JSON and is parsed back here, so while a read is in
+         * flight the same rows exist as text, as a parsed tree and as objects at once. The screens ask for a
+         * lot of them: the full-day chart and the Stress screen for up to 200,000, Today for [DEFAULT_LIMIT].
+         * At that size the text and the tree together are the larger part of the app's heap, and they are
+         * alive only until the rows are built — which is the shape of the out-of-memory report of
+         * 2026-11-19, whose own throwing frame was a 592-byte allocation in an unrelated call.
+         *
+         * The result is the same list, row for row. The statement orders by timestamp ascending and the
+         * limit keeps the earliest rows, so reading forward from a cursor and stopping at [limit] selects
+         * exactly the same rows; `hrSample` is keyed on (deviceId, ts) and the PPG union leaves out a
+         * timestamp the measured stream already has, so no row shares a timestamp with the next chunk's
+         * first, and `ts + 1` skips nothing.
+         */
+        internal suspend fun hrInChunks(from: Long, to: Long, limit: Int,
+                                        read: suspend (Long, Long, Int) -> List<HrSample>): List<HrSample> {
+            if (limit <= HR_CHUNK) return read(from, to, limit)
+            val out = ArrayList<HrSample>(HR_CHUNK)
+            var cursor = from
+            while (out.size < limit && cursor <= to) {
+                val want = minOf(HR_CHUNK, limit - out.size)
+                val chunk = read(cursor, to, want)
+                out.addAll(chunk)
+                // Short of what was asked for means the window is exhausted, whatever is left of the limit.
+                if (chunk.size < want) break
+                val last = chunk.last().ts
+                if (last >= to) break
+                cursor = last + 1
+            }
+            return out
+        }
 
         /**
          * #1911: rolling retention for the v27 PPG waveform table (Swift twin
@@ -2776,7 +2994,14 @@ class WhoopRepository(
         }
 
         /** Build a repository backed by the process-wide singleton database. */
-        fun from(context: Context): WhoopRepository = WhoopRepository(WhoopDatabase.get(context))
+        fun from(context: Context): WhoopRepository =
+            WhoopDatabase.get(context).let { db ->
+                WhoopRepository(db, CoreUserInputs(context.applicationContext),
+                                com.noop.core.CoreInputLanes(context.applicationContext, db)).also { repo ->
+                    val app = context.applicationContext
+                    repo.coreReads = { com.noop.core.CoreDailyRows.coreReads(app) }
+                }
+            }
 
         // MARK: - Compact per-epoch JSON (v18 motionJSON / sleepStateJSON), byte-equivalent with Swift's
         // JSONEncoder/JSONDecoder on [Double] / [Int]: a bare `[..]` array, whole doubles emitted WITHOUT a
@@ -2897,7 +3122,7 @@ class WhoopRepository(
          * carries), so the day resolves to its own Rest. Consistency is left to the scorer's neutral
          * default here (the daily row carries no regularity term).
          */
-        internal fun dailyColumn(key: String, d: DailyMetric): Double? = when (key) {
+        internal fun dailyColumn(key: String, d: DailyMetric, traits: com.noop.analytics.RestTraitLookup): Double? = when (key) {
             "recovery" -> d.recovery
             "hrv" -> d.avgHrv
             "rhr", "resting_hr" -> d.restingHr?.toDouble()
@@ -2906,13 +3131,14 @@ class WhoopRepository(
             "spo2" -> d.spo2Pct
             "skin_temp" -> d.skinTempDevC
             "sleep_total_min", "asleep_min" -> d.totalSleepMin
-            "sleep_efficiency" -> d.efficiency
+            "sleep_efficiency" -> com.noop.ui.efficiencyPercent(d.efficiency)
             "sleep_deep_min", "deep_min" -> d.deepMin
             "sleep_rem_min", "rem_min" -> d.remMin
             "sleep_light_min", "core_min" -> d.lightMin
-            "sleep_performance" -> com.noop.analytics.RestScorer.restFromDaily(d)
+            "sleep_performance" -> com.noop.analytics.RestScorer.restFromDaily(d, traits)
             "steps" -> d.steps?.toDouble()
-            "active_kcal", "energy_kcal" -> d.activeKcalEst
+            // AI-35: no calorie column; `activeKcalEst` is the retired Keytel whole-day estimate. Calories
+            // resolve through the energy model, as the Energy screen shows them.
             else -> null
         }
 

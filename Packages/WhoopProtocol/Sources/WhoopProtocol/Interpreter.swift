@@ -84,6 +84,9 @@ public struct ParsedFrame: Codable, Equatable {
     let raw = UInt16(f[off]) | (UInt16(f[off + 1]) << 8)
     return Int(Int16(bitPattern: raw))
 }
+@inline(__always) private func readI32(_ f: [UInt8], _ off: Int, _ limit: Int) -> Int? {
+    readU32(f, off, limit).map { Int(Int32(truncatingIfNeeded: $0)) }
+}
 
 @inline(__always) private func readF32(_ f: [UInt8], _ off: Int, _ limit: Int) -> Double? {
     guard off >= 0, off + 4 <= limit else { return nil }
@@ -113,6 +116,7 @@ private func readDType(_ f: [UInt8], _ off: Int, _ dtype: String, _ limit: Int) 
     case "u16": return readU16(f, off, limit)
     case "u32": return readU32(f, off, limit)
     case "i16": return readI16(f, off, limit)
+    case "i32": return readI32(f, off, limit)
     default: return nil
     }
 }
@@ -535,10 +539,14 @@ private func decodeWhoop5Historical(_ frame: [UInt8], fb: FieldBuilder, payloadE
     if let v = readDType(frame, 40, "u8", limit) {
         fb.add(40, 1, "cardiac_status", "cardiac", value: .int(v), note: "raw status-like byte near the HR fields")
     }
-    for (name, off) in [("gravity_x", 45), ("gravity_y", 49), ("gravity_z", 53)] {
-        if let d = readF32(frame, off, limit) {
-            fb.add(off, 4, name, "accel", value: .double(d), note: "g")
-        }
+    // The triplet only whole and finite: a NaN axis was stored as NULL in the NOT NULL gravity column, which
+    // failed the whole chunk's insert so it was never acknowledged and came back every sync, and an axis left
+    // out would be read downstream as 0 beside the other two.
+    let gravity = [("gravity_x", 45), ("gravity_y", 49), ("gravity_z", 53)].map { name, off in
+        (name, off, readF32(frame, off, limit))
+    }
+    if gravity.allSatisfy({ $0.2?.isFinite == true }) {
+        for (name, off, d) in gravity { fb.add(off, 4, name, "accel", value: .double(d!), note: "g") }
     }
     // Per-second fields beyond HR/gravity, each gated to a physically-real range and cross-validated
     // against real v18 frames (worn vs off-wrist), so a wrong offset on an unmapped layout stores
@@ -833,12 +841,15 @@ private func decodeWhoop5HistoricalV26(_ frame: [UInt8], fb: FieldBuilder, limit
     // #2019: the ABSOLUTE optical code the 24 values below are deltas FROM. The window is 25 samples,
     // not 24: sample 0 is this code and delta i produces sample i+1. Reading only the deltas and calling
     // them the waveform stored a derivative as if it were a signal, and discarded the DC level, which is
-    // the half an SpO2 ratio-of-ratios needs. Verified on the captured frame in the waveform tests:
-    // 378,307 here, a valid 20-bit code, against 24 deltas that are every one NEGATIVE, which no
-    // absolute optical reading can be.
-    if let base = readDType(frame, 23, "u32", limit) {
+    // the half an SpO2 ratio-of-ratios needs. The captured frame in the waveform tests reads 378,307.
+    //
+    // SIGNED. Read unsigned, a code just below zero comes out near 4.29 billion. On #2019 three straps
+    // carry negative bases in 1.2% to 12.9% of records, and on the one checked for it, base plus running
+    // sum lands nearest the next base across zero only when both are read signed (279 of 279 pairs). Its
+    // values also fit the signed 20-bit range `Whoop5RawOptical` documents for the v20 samples.
+    if let base = readDType(frame, 23, "i32", limit) {
         fb.add(23, 4, "ppg_base_code", "ppg", value: .int(base),
-               note: "absolute optical ADC code; ppg_waveform holds the deltas from it")
+               note: "absolute optical ADC code (signed); ppg_waveform holds the deltas from it")
     }
     var samples: [Int] = []
     for off in stride(from: 27, to: 75, by: 2) {
@@ -856,7 +867,7 @@ private func decodeWhoop5HistoricalV26(_ frame: [UInt8], fb: FieldBuilder, limit
     // block and @75/@79/@81/@82 trail it. (`@27…@75` is the proven waveform handled above.)
     //
     // @23 and @25 USED to be here, described as framing the block. They are not: #2019 identified
-    // @23…@27 as the window's absolute optical base, which `ppg_base_code` above now carries as one u32.
+    // @23…@27 as the window's absolute optical base, which `ppg_base_code` above now carries as one i32.
     // Leaving them would describe the same two bytes twice, once as an identified field and once as a
     // byte whose "meaning is not pinned", and the second reading is simply no longer true. A field
     // viewer showing both would invite someone to re-derive what has already been worked out.
@@ -1042,19 +1053,26 @@ private func decodeWhoop5CommandResponse(_ frame: [UInt8], fb: FieldBuilder, sch
             fb.parsed["history_newest"] = .int(Int(newest))
         }
     } else if respCmd == 145, pay.count >= 26 {
-        // GET_HELLO info block. We surface the two user-facing fields the app shows — the device NAME
-        // (the model-style label the strap calls itself) and the firmware VERSION — and deliberately never
-        // read the session token (also in this response). Both offsets are anchored to a real
-        // 50.38.1.0 capture: the name is printable ASCII at pay[16]; the version is 4 bytes at pay[93],
-        // after the (fixed-width on this firmware) name+token region. Re-verify the version offset
-        // across firmwares; the guards (printable name / pay[93]==50 "5.0" generation) fail closed.
-        var nameBytes: [UInt8] = []
+        // GET_HELLO info block: the strap SERIAL and the firmware VERSION; the session token (also in this
+        // response) is deliberately never read. The printable ASCII at pay[16] was first read as a
+        // model-style device name, but on a WHOOP MG (fw 50.41.1.0, 2026-10-31) it starts with "5AM", the
+        // MG prefix of the DIS serial (`Whoop5Variant.mgSerialPrefix`), so it is published as
+        // `strap_serial` (#1303). Nothing logs it. The version is 4 bytes at pay[93], after the
+        // (fixed-width on this firmware) serial+token region. Re-verify the version offset across
+        // firmwares; the guards (printable serial / pay[93]==50 "5.0" generation) fail closed.
+        var serialBytes: [UInt8] = []
         var i = 16
-        while i < pay.count, pay[i] != 0, (32...126).contains(pay[i]), nameBytes.count < 24 {
-            nameBytes.append(pay[i]); i += 1
+        while i < pay.count, pay[i] != 0, (32...126).contains(pay[i]), serialBytes.count < 24 {
+            serialBytes.append(pay[i]); i += 1
         }
-        if nameBytes.count >= 6 {
-            fb.parsed["device_name"] = .string(String(decoding: nameBytes, as: UTF8.self))
+        if serialBytes.count >= 6 {
+            fb.parsed["strap_serial"] = .string(String(decoding: serialBytes, as: UTF8.self))
+        }
+        // Carried raw for comparison across straps: 0 on that MG capture. Meaning not established, so it
+        // keeps an offset name and nothing reads it.
+        if pay.count >= 93 {
+            let word = UInt32(pay[89]) | (UInt32(pay[90]) << 8) | (UInt32(pay[91]) << 16) | (UInt32(pay[92]) << 24)
+            fb.parsed["hello_u32_89"] = .int(Int(word))
         }
         if pay.count >= 97, pay[93] == 50 {
             fb.parsed["fw_version"] = .string("\(pay[93]).\(pay[94]).\(pay[95]).\(pay[96])")
@@ -1064,6 +1082,10 @@ private func decodeWhoop5CommandResponse(_ frame: [UInt8], fb: FieldBuilder, sch
             // the evidence instead; see `firmwareGateDiagnostic`.
             fb.parsed["fw_gate"] = .string(firmwareGateDiagnostic(payload: pay, nameEndIndex: i))
         }
+        if let lock = HelloLockState.decode(payload: pay) {
+            fb.parsed["lock_state"] = .string(lock.state.rawValue)
+            if let counter = lock.counterSeconds { fb.parsed["lock_counter_s"] = .int(Int(counter)) }
+        }
     }
 }
 
@@ -1071,7 +1093,8 @@ private func decodeWhoop5CommandResponse(_ frame: [UInt8], fb: FieldBuilder, sch
 ///
 /// `event` (u8 @10, EventNumber) and `event_timestamp` (u32 @12, real unix) are already set by the
 /// static +4 walk. This hook adds the BATTERY_LEVEL payload, which follows the same +4 rule as the
-/// rest of the 5.0 layout: 4.0's soc@17 / mv@21 / charge@26 become soc@21 / mv@25 / charge@30. Unlike
+/// rest of the 5.0 layout for soc@21 / mv@25; the charger flag is at 29, not at the +4 image of 4.0's
+/// charge@26 (see the body below). Unlike
 /// the 5.0 COMMAND_RESPONSE (which switched to a DIRECT percent), the EVENT battery keeps 4.0's
 /// deci-percent (÷10) — confirmed by a clean monotonic discharge across a real capture (49.9 → 47.7 %).
 /// The same range guards as the 4.0 `event` post-hook fail closed.
@@ -1087,11 +1110,14 @@ private func decodeWhoop5Event(_ frame: [UInt8], fb: FieldBuilder, schema: Schem
     if let raw = readDType(frame, 21, "u16", limit), raw <= 1100 {
         fb.add(21, 2, "battery_pct", "battery", value: .double(Double(raw) / 10), note: "%")
     }
-    if let mv = readDType(frame, 25, "u16", limit), (3000...4300).contains(mv) {
+    // 4500, not 4300: an MG on its charger reports up to 4472 mV (2026-10-31 capture), which the old cap
+    // silently dropped. The charger flag is byte 29: in that capture's 185 on-charger events byte 29 is 1
+    // and byte 30 is 0 in every one, so the old read of byte 30 said "not charging" throughout.
+    if let mv = readDType(frame, 25, "u16", limit), (3000...4500).contains(mv) {
         fb.add(25, 2, "battery_mV", "battery", value: .int(mv), note: "mV")
     }
-    if let ch = readDType(frame, 30, "u8", limit), ch <= 1 {
-        fb.add(30, 1, "battery_charging", "battery", value: .int(ch & 1))
+    if let ch = readDType(frame, 29, "u8", limit), ch <= 1 {
+        fb.add(29, 1, "battery_charging", "battery", value: .int(ch & 1))
     }
 }
 

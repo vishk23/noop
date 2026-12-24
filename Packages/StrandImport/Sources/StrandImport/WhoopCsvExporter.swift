@@ -149,7 +149,10 @@ public enum WhoopCsvExporter {
             let s = series[d.day] ?? [:]
             let cols: [String] = [
                 d.day + " 00:00:00", "", "UTC+00:00",
-                num(d.recovery), num(d.restingHr), num(d.avgHrv), num(d.skinTempDevC), num(d.spo2Pct),
+                // "Skin temp (celsius)" is an absolute: `skinTempC`, else an absolute an older import or an
+                // Apple row left in the deviation column (>= 20 °C), never a deviation.
+                num(d.recovery), num(d.restingHr), num(d.avgHrv),
+                num(d.skinTempC ?? d.skinTempDevC.flatMap { $0 >= 20 ? $0 : nil }), num(d.spo2Pct),
                 // Day Strain column is WHOOP's 0–21 scale → convert our 0–100 Effort down so the CSV is
                 // WHOOP-format and a NOOP→NOOP round-trip is lossless (importer scales it back up).
                 num(WhoopExportImporter.whoopDayStrainFromEffort(d.strain)), num(s["energy_kcal"]), num(s["max_hr"]), num(s["avg_hr"]),
@@ -238,6 +241,13 @@ public enum WhoopCsvExporter {
             ]
             out += cols.joined(separator: ",") + "\r\n"
         }
+        return out
+    }
+
+    /// A plain CSV table with the same field escaping as the WHOOP-shaped files (formula guard, quoting).
+    public static func table(_ header: [String], _ rows: [[String?]]) -> String {
+        var out = header.map { field($0) }.joined(separator: ",") + "\r\n"
+        for row in rows { out += row.map { field($0) }.joined(separator: ",") + "\r\n" }
         return out
     }
 

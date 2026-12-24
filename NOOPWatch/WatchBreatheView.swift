@@ -2,12 +2,18 @@ import SwiftUI
 import Foundation
 import StrandDesign
 import StrandAnalytics
+import StrandWatchLink
 
 // MARK: - WatchBreatheView — wrist-native catalog-driven breathing
 //
 // Reimplements the phone Breathe trainer on-watch: [BreathProtocolCatalog.watchSubset] protocols,
 // stage-accurate inhale/hold/exhale pacing, session length Open/5/10/15 with auto-stop, and Taptic cues
-// (one tap inhale, double exhale; holds silent). Zero-arg init; nav lane wires it by name.
+// (one tap inhale, double exhale; holds silent). Pattern and length are chosen in an Options sheet so the
+// page itself stays a ring and a button. Zero-arg init; the page deck wires it by name.
+//
+// Forge on the wrist: true black canvas and the Breathe colour from ForgeWatchPalette. A session of at
+// least `minimumLoggedSeconds` is handed to the phone as a breathing entry when it ends (Stop, the
+// length running out, or leaving the page); under Always On the ring holds still.
 
 struct WatchBreatheView: View {
 
@@ -43,13 +49,23 @@ struct WatchBreatheView: View {
 
     private enum Phase { case inhale, hold, exhale, textOnly }
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    /// No breathing animation with Reduce Motion, nor while the wrist is down (Always On).
+    private var reduceMotion: Bool { accessibilityReduceMotion || isLuminanceReduced }
+
+    /// Shorter sessions are a tap by mistake, not practice worth storing.
+    private static let minimumLoggedSeconds = 30
 
     @State private var protocolId: String = "coherence_5_5"
     @State private var sessionLength: SessionLength = .ten
     @State private var running = false
 
     @State private var ringProgress: CGFloat = 0
+    /// The curve for the next ring change. Applied to the orb alone so a 5 s inhale never drags the
+    /// text changes made in the same update along with it.
+    @State private var ringAnimation: Animation?
     @State private var phase: Phase = .inhale
     @State private var phaseLabel: String? = nil
     @State private var stageIndex: Int = 0
@@ -59,9 +75,8 @@ struct WatchBreatheView: View {
 
     @State private var breathCount = 0
     @State private var sessionSeconds = 0
-
-    private let phaseTimer = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
-    private let secondTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+    @State private var sessionStart = Date()
+    @State private var showingOptions = false
 
     private let reducedSteadyRing: CGFloat = 0.5
 
@@ -79,91 +94,96 @@ struct WatchBreatheView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let totalH = geo.size.height
-            let totalW = geo.size.width
-            let vSpacing: CGFloat = 4
-
-            let headerH: CGFloat = 14
-            let lengthH: CGFloat = 26
-            let pillsH: CGFloat = 28
-            let controlH: CGFloat = 36
-            let reserved = headerH + lengthH + pillsH + controlH + vSpacing * 4
-
-            let remaining = max(totalH - reserved, 36)
-            let ringSide = min(min(totalW, remaining), 140)
-
-            VStack(spacing: vSpacing) {
-                paceLine
-                    .frame(height: headerH)
-                sessionLengthPicker
-                    .frame(height: lengthH)
-                ring(side: ringSide)
-                Spacer(minLength: 0)
-                pacePicker
-                    .frame(height: pillsH)
-                control
-                    .frame(height: controlH)
-            }
-            .frame(width: totalW, height: totalH)
-            .padding(.horizontal, 4)
+        // The face holds only what a session needs: the breathing ring, one status line and Start/Stop.
+        // The pattern and the length live in an Options sheet behind the toolbar button, so the ring gets
+        // the screen instead of sharing it with two rows of pills.
+        // The status line sits above the ring, under the title; Start/Stop is a full-width capsule below
+        // it. A bottom-bar button squeezed the icon into a sliver between two spacers.
+        VStack(spacing: 4) {
+            statusLine
+            ring
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            control
         }
-        .background(StrandPalette.surfaceBase.ignoresSafeArea())
-        .onReceive(phaseTimer) { now in
-            guard running else { return }
-            advance(now: now)
-            updateCountdown(now: now)
-        }
-        .onReceive(secondTimer) { _ in
-            guard running else { return }
-            sessionSeconds += 1
-            if let target = sessionLength.targetSeconds, sessionSeconds >= target {
-                stop()
+        .scenePadding(.horizontal)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Options", systemImage: "slider.horizontal.3") { showingOptions = true }
+                    .disabled(running)
             }
         }
-        .onChange(of: protocolId) { newId in
+        .sheet(isPresented: $showingOptions) { optionsSheet }
+        // One loop drives the whole session and only exists while a session runs (task(id:) cancels it
+        // on Stop). Times are read off the clock rather than counted, so a dimmed wrist or a late wake-up
+        // never stretches the session or a phase.
+        .task(id: running) {
+            guard running else { return }
+            while running, !Task.isCancelled {
+                let now = Date()
+                advance(now: now)
+                updateCountdown(now: now)
+                sessionSeconds = Int(now.timeIntervalSince(sessionStart))
+                if let target = sessionLength.targetSeconds, sessionSeconds >= target {
+                    stop()
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        .onChange(of: protocolId) { _, newId in
             if running { stop() }
             if let proto = BreathProtocolCatalog.protocolById(newId) {
                 sessionLength = SessionLength.from(recommendedMs: proto.recommendedDurationMs)
             }
         }
         .onDisappear { stop() }
+        // A complication or a control asked for a session: begin it once the page shows.
+        .onChange(of: WatchBreatheRequest.shared.pendingStart, initial: true) { _, pending in
+            if pending, WatchBreatheRequest.shared.consume(), !running { start() }
+        }
+        .watchCanvas()
     }
 
     // MARK: - Ring
 
-    private func ring(side: CGFloat) -> some View {
-        let maxDiameter = side
-        let minScale: CGFloat = 0.46
-        let scale = minScale + (1.0 - minScale) * ringProgress
-        let guideDiameter = maxDiameter * scale
+    private var ring: some View {
+        GeometryReader { geo in
+            let maxDiameter = min(geo.size.width, geo.size.height)
+            let minScale: CGFloat = 0.46
+            let guideDiameter = maxDiameter * (minScale + (1.0 - minScale) * ringProgress)
 
-        return ZStack {
-            Circle()
-                .strokeBorder(StrandPalette.restColor.opacity(0.26), lineWidth: 1)
-                .frame(width: maxDiameter, height: maxDiameter)
+            ZStack {
+                Circle()
+                    .strokeBorder(ForgeWatchPalette.breathe.opacity(0.26), lineWidth: 1)
+                    .frame(width: maxDiameter, height: maxDiameter)
 
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [StrandPalette.restBright.opacity(0.85),
-                                 StrandPalette.restColor.opacity(0.55),
-                                 StrandPalette.restDeep.opacity(0.80)],
-                        center: .init(x: 0.4, y: 0.35),
-                        startRadius: 1,
-                        endRadius: guideDiameter * 0.62
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [ForgeWatchPalette.breathe.opacity(0.85),
+                                     ForgeWatchPalette.breathe.opacity(0.55),
+                                     ForgeWatchPalette.rest.opacity(0.80)],
+                            center: .init(x: 0.4, y: 0.35),
+                            startRadius: 1,
+                            endRadius: guideDiameter * 0.62
+                        )
                     )
-                )
-                .frame(width: guideDiameter, height: guideDiameter)
+                    .frame(width: guideDiameter, height: guideDiameter)
+                    .animation(ringAnimation, value: ringProgress)
 
-            Circle()
-                .strokeBorder(StrandPalette.restBright.opacity(running ? 0.70 : 0.40), lineWidth: 2)
-                .frame(width: guideDiameter, height: guideDiameter)
+                Circle()
+                    .strokeBorder(ForgeWatchPalette.breathe.opacity(running ? 0.70 : 0.40), lineWidth: 2)
+                    .frame(width: guideDiameter, height: guideDiameter)
+                    .animation(ringAnimation, value: ringProgress)
 
-            centerLabel
+                // Inside the ring: a long localized pace unit wraps to a second line instead of running
+                // across the hairline track.
+                centerLabel
+                    .frame(maxWidth: maxDiameter * 0.86)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .frame(width: maxDiameter, height: maxDiameter)
-        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
@@ -171,36 +191,31 @@ struct WatchBreatheView: View {
         VStack(spacing: 2) {
             if running {
                 Text(phaseWord)
-                    .font(StrandFont.rounded(14, weight: .semibold))
-                    .foregroundStyle(StrandPalette.restBright)
+                    .font(ForgeWatchPalette.Font.value)
+                    .foregroundStyle(ForgeWatchPalette.primaryText)
+                    .multilineTextAlignment(.center)
                     .animation(.easeInOut(duration: 0.2), value: phase)
                 if !isGuided {
                     Text("\(max(phaseRemaining, 0))")
-                        .font(StrandFont.number(26))
-                        .foregroundStyle(StrandPalette.textPrimary)
+                        .font(ForgeWatchPalette.Font.large)
+                        .foregroundStyle(ForgeWatchPalette.primaryText)
                         .monospacedDigit()
                         .contentTransition(.numericText())
                 }
-            } else {
-                Text("Breathe")
-                    .font(StrandFont.rounded(15, weight: .semibold))
-                    .foregroundStyle(StrandPalette.textPrimary)
-                if selectedBpm > 0 {
-                    Text(String(format: String(localized: "%@ br/min"), String(format: "%.1f", selectedBpm)))
-                        .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                } else if isGuided {
-                    Text(String(localized: "Guided"))
-                        .font(StrandFont.caption)
-                        .foregroundStyle(StrandPalette.textTertiary)
-                }
             }
+            // Idle, the orb stays empty: the pattern, its pace and its length are on the status lines.
         }
-        .lineLimit(1)
-        .minimumScaleFactor(0.55)
-        .padding(.horizontal, 2)
+        .lineLimit(2)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(running ? phaseAccessibilityLabel : String(localized: "Ready to breathe"))
+    }
+
+    /// The idle centre's second line: the pace for a timed pattern, "Guided" for a cue-driven one.
+    private var idleDetail: String {
+        if isGuided { return String(localized: "Guided") }
+        guard selectedBpm > 0 else { return sessionLength.label }
+        let bpm = selectedBpm.formatted(.number.precision(.fractionLength(1)))
+        return String(format: String(localized: "%@ br/min"), bpm)
     }
 
     private var phaseWord: String {
@@ -225,15 +240,23 @@ struct WatchBreatheView: View {
         }
     }
 
-    // MARK: - Pickers
+    // MARK: - Status line
 
-    private var paceLine: some View {
-        Text(running ? sessionReadout : idlePaceLine)
-            .font(StrandFont.caption)
-            .foregroundStyle(StrandPalette.textTertiary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .frame(maxWidth: .infinity)
+    /// Idle: the chosen pattern and length. Running: breaths and time against the target.
+    private var statusLine: some View {
+        VStack(spacing: 0) {
+            Text(running ? sessionReadout : idlePaceLine)
+                .font(ForgeWatchPalette.Font.label)
+                .foregroundStyle(ForgeWatchPalette.secondaryText)
+            if !running {
+                Text(idleDetail)
+                    .font(ForgeWatchPalette.Font.caption)
+                    .foregroundStyle(ForgeWatchPalette.tertiaryText)
+            }
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
     }
 
     private var sessionReadout: String {
@@ -251,56 +274,30 @@ struct WatchBreatheView: View {
         return String(localized: "\(title) · \(sessionLength.label)")
     }
 
-    private var sessionLengthPicker: some View {
-        HStack(spacing: 4) {
-            ForEach(SessionLength.allCases, id: \.self) { len in
-                Button {
-                    StrandHaptic.selection.play()
-                    sessionLength = len
-                } label: {
-                    Text(len.label)
-                        .font(StrandFont.caption)
-                        .foregroundStyle(len == sessionLength ? StrandPalette.textPrimary : StrandPalette.textTertiary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(len == sessionLength ? StrandPalette.restColor.opacity(0.22) : StrandPalette.surfaceRaised)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(running)
-            }
-        }
-    }
+    // MARK: - Options
 
-    private var pacePicker: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(protocols, id: \.id) { proto in
-                    Button {
-                        StrandHaptic.selection.play()
-                        protocolId = proto.id
-                    } label: {
-                        Text(watchLabel(for: proto))
-                            .font(StrandFont.caption)
-                            .foregroundStyle(proto.id == protocolId ? StrandPalette.textPrimary : StrandPalette.textTertiary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(proto.id == protocolId ? StrandPalette.restColor.opacity(0.22) : StrandPalette.surfaceRaised)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(proto.id == protocolId ? StrandPalette.restBright.opacity(0.6) : Color.clear,
-                                                  lineWidth: 1)
-                            )
+    /// Pattern and length as two inline pickers, the standard watch list with a checkmark on the choice.
+    private var optionsSheet: some View {
+        NavigationStack {
+            List {
+                Picker("Pattern", selection: $protocolId) {
+                    ForEach(protocols, id: \.id) { proto in
+                        Text(watchLabel(for: proto)).tag(proto.id)
                     }
-                    .buttonStyle(.plain)
                 }
+                .pickerStyle(.inline)
+
+                Picker("Length", selection: $sessionLength) {
+                    ForEach(SessionLength.allCases, id: \.self) { length in
+                        Text(length.label).tag(length)
+                    }
+                }
+                .pickerStyle(.inline)
             }
+            .navigationTitle("Options")
         }
+        .onChange(of: protocolId) { StrandHaptic.selection.play() }
+        .onChange(of: sessionLength) { StrandHaptic.selection.play() }
     }
 
     private func watchLabel(for proto: BreathProtocol) -> String {
@@ -322,25 +319,16 @@ struct WatchBreatheView: View {
     // MARK: - Control
 
     private var control: some View {
+        // A full-width capsule under the ring, as on the Intervals page.
         Button {
             running ? stop() : start()
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: running ? "stop.fill" : "play.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(running ? String(localized: "Stop") : String(localized: "Start"))
-                    .font(StrandFont.rounded(14, weight: .semibold))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(running ? StrandPalette.statusCritical.opacity(0.22)
-                                  : StrandPalette.restColor.opacity(0.28))
-            )
-            .foregroundStyle(running ? StrandPalette.statusCritical : StrandPalette.restBright)
+            Label(running ? String(localized: "Stop") : String(localized: "Start"),
+                  systemImage: running ? "stop.fill" : "play.fill")
+                .font(ForgeWatchPalette.Font.label)
+                .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.watchAction(running ? ForgeWatchPalette.negative : ForgeWatchPalette.breathe))
         .accessibilityLabel(running ? String(localized: "Stop session") : String(localized: "Start session"))
     }
 
@@ -352,6 +340,7 @@ struct WatchBreatheView: View {
 
     private func start() {
         running = true
+        sessionStart = Date()
         sessionSeconds = 0
         breathCount = 0
         stageIndex = 0
@@ -361,7 +350,8 @@ struct WatchBreatheView: View {
             phase = .textOnly
             phaseLabel = selectedProtocol?.title
             phaseDeadline = .distantFuture
-            if reduceMotion { ringProgress = reducedSteadyRing } else { ringProgress = reducedSteadyRing }
+            ringAnimation = nil
+            ringProgress = reducedSteadyRing
         } else {
             armCurrentStage(from: Date(), buzz: true)
         }
@@ -370,14 +360,16 @@ struct WatchBreatheView: View {
     private func stop() {
         guard running else { return }
         running = false
+        let elapsed = Date().timeIntervalSince(sessionStart)
+        if Int(elapsed) >= Self.minimumLoggedSeconds {
+            WatchLink.shared.log(.breath(protocolId: protocolId, seconds: elapsed, start: sessionStart),
+                                 source: "tap")
+        }
         phaseDeadline = .distantFuture
         phaseLabel = nil
         StrandHaptic.commit.play()
-        if reduceMotion {
-            ringProgress = 0
-        } else {
-            withAnimation(.easeInOut(duration: 0.7)) { ringProgress = 0 }
-        }
+        ringAnimation = reduceMotion ? nil : .easeInOut(duration: 0.7)
+        ringProgress = 0
     }
 
     private func armCurrentStage(from now: Date, buzz: Bool) {
@@ -397,14 +389,14 @@ struct WatchBreatheView: View {
         phaseRemaining = Int(duration.rounded(.up))
 
         if reduceMotion {
+            ringAnimation = nil
             ringProgress = reducedSteadyRing
         } else {
-            withAnimation(.easeInOut(duration: duration)) {
-                switch phase {
-                case .inhale: ringProgress = 1.0
-                case .exhale: ringProgress = 0.0
-                case .hold, .textOnly: break
-                }
+            ringAnimation = .easeInOut(duration: duration)
+            switch phase {
+            case .inhale: ringProgress = 1.0
+            case .exhale: ringProgress = 0.0
+            case .hold, .textOnly: break
             }
         }
 
@@ -439,5 +431,24 @@ struct WatchBreatheView: View {
 
     private func timeString(_ total: Int) -> String {
         String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - Start request
+
+/// A request from outside the Breathe page (a complication or a control) to begin a session as soon as
+/// the page shows. Read once, then cleared.
+@Observable
+final class WatchBreatheRequest {
+    static let shared = WatchBreatheRequest()
+    private(set) var pendingStart = false
+
+    func requestStart() { pendingStart = true }
+
+    /// True once per request.
+    func consume() -> Bool {
+        guard pendingStart else { return false }
+        pendingStart = false
+        return true
     }
 }

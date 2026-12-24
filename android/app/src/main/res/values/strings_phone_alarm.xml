@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- "Use the phone's alarm": the strap alarm follows the phone's own next alarm (PhoneAlarmFollow). -->
+    <string name="phone_alarm_follow_label">Use the phone\'s alarm</string>
+    <string name="phone_alarm_follow_help">The strap buzzes when your phone\'s next alarm goes off, so you only set one alarm. If no alarm is set on your phone, the strap stays quiet.</string>
+    <string name="phone_alarm_follow_next">Next buzz %1$s, from your phone alarm.</string>
+    <string name="phone_alarm_follow_none">No alarm is set on your phone, so the strap stays quiet.</string>
+</resources>

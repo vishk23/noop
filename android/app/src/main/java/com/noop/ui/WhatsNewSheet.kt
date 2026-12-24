@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -47,6 +48,19 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 fun WhatsNewSheet(onClose: () -> Unit) {
+    // Fork: inside the Forge Settings only the cards are drawn, in the host's chrome (one look, as on iOS).
+    LocalHostedChrome.current?.let { hosted ->
+        LazyColumn(
+            Modifier.fillMaxSize().widthIn(max = hosted.maxContentWidth),
+            contentPadding = PaddingValues(start = hosted.horizontalPadding, end = hosted.horizontalPadding, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(hosted.rowSpacing),
+        ) {
+            item { hosted.header(null, null, null) }
+            item { ExpectationsCard() }
+            itemsIndexed(AppChangelog.releases) { index, release -> ReleaseCard(release, isLatest = index == 0) }
+        }
+        return
+    }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = Palette.surfaceBase,
@@ -119,7 +133,7 @@ private fun Header(onClose: () -> Unit) {
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Overline("What's new", color = Palette.textTertiary)
+            Overline(uiString(R.string.l10n_settings_screen_what_s_new_4d8dc5fe), color = Palette.textTertiary)
             Text(uiString(R.string.l10n_whats_new_sheet_noop_appchangelog_current_version_05dae27c, AppChangelog.CURRENT_VERSION), style = NoopType.display(26f), color = Palette.textPrimary)
             Text(uiString(R.string.l10n_whats_new_sheet_release_notes_cd5af734), style = NoopType.caption, color = Palette.textSecondary)
         }
@@ -140,7 +154,7 @@ private fun Header(onClose: () -> Unit) {
 private fun ExpectationsCard() {
     NoopCard(padding = 20.dp, tint = Palette.accent) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Overline("What to expect")
+            Overline(uiString(R.string.l10n_onboarding_screen_what_to_expect_ed98f851))
             AppChangelog.expectations.forEach { e ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -181,13 +195,16 @@ private fun ReleaseCard(release: AppChangelog.Release, isLatest: Boolean = false
             ) {
                 SourceBadge("v${release.version}")
                 Text(
-                    release.title,
+                    parseInline(release.title, Palette.textPrimary),
                     style = NoopType.headline,
                     color = Palette.textPrimary,
                     modifier = Modifier.weight(1f),
                 )
                 Text(release.date, style = NoopType.caption, color = Palette.textTertiary)
             }
+            // Through [parseInline], as iOS renders the same entries through `LocalizedStringKey`: every
+            // item is written `**Lead.** rest`, and a plain Text() prints those asterisks on the card.
+            // The strings are already translated here (`uiString`), so only the markup is left to render.
             release.items.forEach { item ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -202,7 +219,7 @@ private fun ReleaseCard(release: AppChangelog.Release, isLatest: Boolean = false
                             .background(Palette.accent),
                     )
                     Text(
-                        item,
+                        parseInline(item, Palette.textSecondary),
                         style = NoopType.subhead,
                         color = Palette.textSecondary,
                         modifier = Modifier.weight(1f),

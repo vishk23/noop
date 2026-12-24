@@ -1,12 +1,16 @@
 #if os(iOS)
 import Foundation
 import HealthKit
+import CryptoKit
 import WhoopProtocol
 import CoreLocation
 import UIKit
 import WhoopStore
 import StrandAnalytics
 import StrandImport
+import StrandTraining
+import StrandDesign
+import StrandCore
 
 /// Two-way Apple Health bridge for the iOS app.
 ///
@@ -29,12 +33,46 @@ final class HealthKitBridge: ObservableObject {
     }
 
     @Published private(set) var auth: AuthState = .unknown
+
+    /// Why the last `sync` declined, or nil when it ran. `sync` answers with a bare Bool, which reads to
+    /// every caller as "Apple Health could not be reached" — and that is what the pull gesture told the
+    /// owner about a sync that was merely already running (2026-11-22). A refusal that cannot be
+    /// attributed is the thing AGENTS.md warns about; this is the attribution.
+    enum SyncRefusal: String, Sendable {
+        case notAuthorized
+        case deviceLocked
+        case alreadyRunning
+        case noStore
+        case badWindow
+        case stepsUnreadable
+        case cancelled
+        case readsFailed
+        case workoutsUnreadable
+        case importFailed
+        /// What Health holds was read and stored; only writing the strap's own values back failed.
+        case writeBackFailed
+    }
+
+    @Published private(set) var lastRefusal: SyncRefusal?
+    /// Which reads failed, or the error's domain and code, for the log line beside `lastRefusal`.
+    private(set) var lastRefusalDetail: String?
+
+    /// Declines the running pass with its reason, and answers the `false` every caller returns.
+    private func refuse(_ reason: SyncRefusal, _ detail: String? = nil) -> Bool {
+        lastRefusal = reason
+        lastRefusalDetail = detail
+        return false
+    }
     @Published private(set) var lastSync: Date?
     @Published private(set) var syncing = false
     /// Coalesces a fresh-data notification that arrives while another HealthKit pass owns the bridge.
     /// Without this, a strap offload finishing during the foreground read/write pass was deferred until
     /// the next app open even though the newly-banked rows were already available locally.
     private var writeBackPending = false
+    /// The pending write follows a pass whose reads failed, so its success must not clear that message.
+    private var writeBackFollowsFailedRead = false
+    /// The permission request for types HealthKit still calls undecided went out in this process.
+    private var askedForUndecidedTypes = false
     /// How many days the last COMPLETED sync covered, so an observer wake can tell whether a sync that
     /// just ran already read its window. Paired with `lastSync` (the time). Reset to 0 by a failed sync,
     /// so a failure never lets a later wake be skipped on the strength of it.
@@ -61,8 +99,47 @@ final class HealthKitBridge: ObservableObject {
     /// The most recent failure surfaced by `sync` / `writeBack`. Cleared on a successful run. UI binds
     /// here so an Apple Health auth revoke, quota hit, or invalid sample is visible instead of silent.
     @Published private(set) var lastError: String?
+    /// The newest realistic body-weight (kg) seen in the last successful sync, or nil when Health carried
+    /// none. Published so the app can one-time seed an unset profile weight (see
+    /// `ProfileStore.seedWeightFromHealthIfUnset`); the profile field itself stays the source of truth.
+    @Published private(set) var latestImportedWeightKg: Double?
+    /// The body weight of the last sample NOOP itself wrote back to Health (see `writeWeight`). The
+    /// twin of `latestImportedWeightKg` for the outbound direction: `StrandiOSApp`'s profile-weight
+    /// publisher uses it to tell its own echo — a weigh-in logged in NOOP updating the profile — from
+    /// a genuine edit of the profile field, which is the only change that should write to Health here.
+    /// Not `@Published`: nothing renders it, it is only ever read at the moment the publisher fires.
+    private(set) var lastSelfWrittenWeightKg: Double?
+    /// A user-requested historical import, deliberately separate from normal foreground/background
+    /// synchronisation. The app stores daily aggregates, never raw HealthKit samples.
+    @Published private(set) var fullHistoryImporting = false
+    @Published private(set) var fullHistoryProgress: Double?
+    @Published private(set) var lastFullHistoryImport: Date?
+    @Published private(set) var lastWritebackReport: HealthWritebackReport?
+    @Published private(set) var heartRateExperiment: HealthHeartRateExperiment?
+    private var fullHistoryTask: Task<Void, Never>?
+    /// The RMSSD→SDNN repair walk. Explicit like `fullHistoryImporting` and for the same reason: it
+    /// rewrites years of Apple Health samples, which must never happen as a launch side effect.
+    @Published private(set) var hrvRepairRunning = false
+    @Published private(set) var hrvRepairProgress: Double?
+    private var hrvRepairTask: Task<Void, Never>?
 
     private let store = HKHealthStore()
+
+    #if DEBUG
+    /// Simulator only: fill Health with a seeded Apple Watch when launched with `--health-seed`.
+    func debugSeedIfRequested() async { await DebugHealthKitSeed.seedIfRequested(store: store) }
+    #endif
+
+    /// Whether any write type is shared. Each status read is a synchronous round trip to healthd, so
+    /// the reads run off the main actor: this is called on every foreground and background transition.
+    func hasWriteAuthorization() async -> Bool {
+        guard Self.hasHealthKitEntitlement, HKHealthStore.isHealthDataAvailable(),
+              !HealthConnectionPolicy.isDisconnected() else { return false }
+        let store = self.store, types = writeTypes
+        return await Task.detached(priority: .userInitiated) {
+            types.contains { store.authorizationStatus(for: $0) == .sharingAuthorized }
+        }.value
+    }
     private let repo: Repository
     /// Source id imported HealthKit data lands under (matches `AppModel.appleDeviceId`).
     private let appleDeviceId: String
@@ -73,6 +150,39 @@ final class HealthKitBridge: ObservableObject {
     /// `writeBack` must read this, not the raw import id: a Bluetooth-only WHOOP user has no imported
     /// `noopDeviceId` daily row, so those metrics exist ONLY here.
     private var computedDeviceId: String { noopDeviceId + "-noop" }
+
+    private static let heartRateEncodingKey = "noop.health.hrSampleEncoding.v1"
+    private static let heartRateExperimentKey = "noop.health.hrGraphExperiment.v1"
+    private static let heartRateMigrationEndKey = "noop.health.hrEncodingMigrationEnd.v1"
+    private static let heartRateMigrationFloorKey = "noop.health.hrEncodingMigrationFloor.v1"
+    /// Stable across bundle ids, re-signing and reinstalls. `HKSource.default()` only identifies the
+    /// currently-running build, so source-only filtering can re-import samples an older NOOP build
+    /// wrote. Every new write carries this marker; the legacy `noop:` external UUID remains the
+    /// fallback for samples produced before the marker existed.
+    nonisolated private static let originMetadataKey = "com.noop.health.origin"
+    nonisolated private static let originMetadataValue = "noop"
+    /// The v1 destructive migration's marker. Still READ (it tells the UI whether this install already
+    /// had its HRV history truncated), never written again.
+    private static let hrvSdnnMigrationKey = "noop.health.hrvSdnnMigration.v1"
+    /// The chunked repair's cursor, floor and completion marker — same shape as the HR-encoding
+    /// migration's `heartRateMigrationEndKey`/`FloorKey`, so an interrupted walk resumes where it
+    /// stopped instead of restarting.
+    private static let hrvRepairEndKey = "noop.health.hrvSdnnRepair.v2.end"
+    private static let hrvRepairFloorKey = "noop.health.hrvSdnnRepair.v2.floor"
+    private static let hrvRepairDoneKey = "noop.health.hrvSdnnRepair.v2.done"
+    /// Bigger than the HR migration's 14 days: one nightly value per day is a few hundred samples per
+    /// chunk, not a per-second series. Starting value — tune it from a measured run.
+    private static let hrvRepairChunkDays = 90
+
+    /// Did the v1 migration truncate this install's Apple Health HRV series? Lets the UI say WHY the
+    /// repair is offered instead of presenting an unexplained button.
+    var hrvHistoryWasTruncated: Bool { UserDefaults.standard.bool(forKey: Self.hrvSdnnMigrationKey) }
+    var hrvRepairCompleted: Bool { UserDefaults.standard.bool(forKey: Self.hrvRepairDoneKey) }
+
+    var heartRateEncoding: HealthWriteback.HeartRateSampleEncoding {
+        let raw = UserDefaults.standard.string(forKey: Self.heartRateEncodingKey)
+        return HealthWriteback.HeartRateSampleEncoding(rawValue: raw ?? "") ?? .interval60Seconds
+    }
 
     init(repo: Repository, appleDeviceId: String, noopDeviceId: String) {
         self.repo = repo
@@ -87,6 +197,10 @@ final class HealthKitBridge: ObservableObject {
         } else if !HealthKitBridge.hasHealthKitEntitlement {
             auth = .entitlementMissing
         }
+        if let data = UserDefaults.standard.data(forKey: Self.heartRateExperimentKey),
+           let saved = try? JSONDecoder().decode(HealthHeartRateExperiment.self, from: data) {
+            heartRateExperiment = saved
+        }
     }
 
     // MARK: - Types
@@ -95,24 +209,35 @@ final class HealthKitBridge: ObservableObject {
         var s = Set<HKObjectType>()
         for id in HealthKitBridge.quantityReadIds { if let t = HKObjectType.quantityType(forIdentifier: id) { s.insert(t) } }
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { s.insert(sleep) }
+        for id in HealthKitBridge.journalCategoryReadIds { if let t = HKObjectType.categoryType(forIdentifier: id) { s.insert(t) } }
         s.insert(HKObjectType.workoutType())
         // #1205: workout routes (GPS) so imported workouts can show their map. Routes are separate
         // samples associated with each HKWorkout; without this in readTypes the route query returns
         // empty and the imported workout shows distance but no map — same as today, so the addition
         // is strictly additive.
         s.insert(HKSeriesType.workoutRoute())
+        // NOOP without a strap: the watch's beat-to-beat series, from which its night HRV is the strap's RMSSD.
+        s.insert(HKSeriesType.heartbeat())
         return s
     }
+
+    /// Lookback (days) for the sparse body-composition reads (weight/body-fat/lean/BMI), decoupled from
+    /// the 30-day daily-vitals window. ~10 years so a monthly-or-rarer weigh-in still lands, and the
+    /// history matches the all-history file importer. Cheap: sparse discrete reads yield only real days.
+    private static let bodyCompositionLookbackDays = 3650
 
     private var writeTypes: Set<HKSampleType> {
         var s = Set<HKSampleType>()
         for id in HealthKitBridge.quantityWriteIds + HealthKitBridge.highResQuantityWriteIds
+            + HealthKitBridge.bodyMassWriteIds + FoodHealthSync.writeIds
             where !HealthKitBridge.writeDenied.contains(id) {
             if let t = HKObjectType.quantityType(forIdentifier: id) { s.insert(t) }
         }
+        if HealthWriteKind.steps.isOn(), let steps = HKQuantityType.quantityType(forIdentifier: .stepCount) { s.insert(steps) }
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { s.insert(sleep) }
         s.insert(HKObjectType.workoutType())
         s.insert(HKSeriesType.workoutRoute())
+        s.insert(HKSeriesType.heartbeat())
         return s
     }
 
@@ -121,22 +246,39 @@ final class HealthKitBridge: ObservableObject {
     // noisier and surfaces a privacy ask we don't honour.
     private static let quantityReadIds: [HKQuantityTypeIdentifier] = [
         .heartRate, .restingHeartRate, .heartRateVariabilitySDNN, .oxygenSaturation,
-        .respiratoryRate, .bodyTemperature, .stepCount, .activeEnergyBurned,
-        .basalEnergyBurned, .vo2Max,
-        // Body composition — READ-ONLY (#20). Imported under the apple-health source like the file
-        // importer already ingests; deliberately NOT in quantityWriteIds (we never write these back).
+        .respiratoryRate, .bodyTemperature, .appleSleepingWristTemperature, .stepCount, .activeEnergyBurned,
+        .basalEnergyBurned, .distanceWalkingRunning, .walkingStepLength, .vo2Max,
+        // Body composition — READ-ONLY (#20) for body-fat/lean-mass/BMI (no reliable NOOP-computed
+        // source for them). Weight is the one exception: see `bodyMassWriteIds`/`writeWeight` below —
+        // a later, user-requested reversal of this file's original "never write these back" stance,
+        // scoped to weight only. All four still import under the apple-health source as before.
         .bodyMass, .bodyFatPercentage, .leanBodyMass, .bodyMassIndex,
+        // Waist is the ONLY circumference HealthKit models. Chest, thigh, biceps and the rest have no
+        // HK type at all and stay NOOP-local — the Body page says so, or their absence from Health
+        // reads as a sync fault rather than as a gap in Apple's own schema.
+        .waistCircumference,
         // Water — READ-ONLY (#949), so drinks logged in a dedicated hydration app (or by a smart bottle)
         // show up without being typed in twice. Lands in the hydration source rather than apple-health,
         // because the hydration screen is what consumes it. Never written back.
         .dietaryWater,
+        // Nutrition — read as daily totals from other apps. Since the fork's food log (decision 2026-11-08)
+        // NOOP also WRITES what is logged here, one food correlation per entry (`FoodHealthSync`); the
+        // import below skips NOOP's own samples, so a logged meal is never counted twice. The totals feed
+        // the energy-balance check, which for a strap-only setup is the only way to validate the daily
+        // figure at all.
+        .dietaryEnergyConsumed, .dietaryProtein, .dietaryCarbohydrates, .dietaryFatTotal,
         // Caffeine — READ-ONLY (#949). Feeds the caffeine window's decay estimate, which already stores
         // time + optional mg per intake, so a Health sample maps onto it directly. Apple exposes this as
         // its own narrow type; Health Connect has no caffeine-only scope (caffeine is a field on
         // NutritionRecord, behind READ_NUTRITION — the whole food log), which is why Android is not
         // matched here. Never written back.
-        .dietaryCaffeine
+        .dietaryCaffeine,
+        // Journal (journal plan 2026-12-07) — READ-ONLY. Drinks logged in another app answer the journal's alcohol,
+        // time in daylight its time outdoors and morning light. Prefills only; the wearer's answer wins.
+        .numberOfAlcoholicBeverages, .timeInDaylight
     ]
+    /// Journal categories read from Health: mindful minutes answer meditation, sexual activity its own entry.
+    private static let journalCategoryReadIds: [HKCategoryTypeIdentifier] = [.mindfulSession, .sexualActivity]
     private static let quantityWriteIds: [HKQuantityTypeIdentifier] = [
         .restingHeartRate, .heartRateVariabilitySDNN, .oxygenSaturation, .respiratoryRate
     ]
@@ -177,12 +319,21 @@ final class HealthKitBridge: ObservableObject {
     /// makes that structural: a read-only id added to a write list by mistake is dropped from the ask
     /// instead of bricking launch, turning a ship-and-crash into a no-op.
     private static let writeDenied: Set<HKQuantityTypeIdentifier> = [.appleSleepingWristTemperature]
-    // High-res write-back shares: the continuous 1-minute HR stream, and the energy/distance samples
-    // attached to written workouts. Kept separate from the four nightly-vital ids so the permission
+    // High-res write-back shares: the continuous 1-minute HR stream and the energy/distance samples attached
+    // to written workouts. Steps join the ask only while their switch is on (`writeTypes`). Kept separate from the four nightly-vital ids so the permission
     // expansion and each independently-authorized writer remain explicit.
     private static let highResQuantityWriteIds: [HKQuantityTypeIdentifier] = [
         .heartRate, .activeEnergyBurned, .distanceWalkingRunning, .distanceCycling
     ]
+    // Weight write-back: the user's own PROFILE edit, not strap-derived data — see `writeWeight` below.
+    // Kept as its own array for the same reason as `highResQuantityWriteIds`: `legacyCoreWriteTypes`
+    // must stay exactly what pre-update users granted, or a returning user regresses to unauthorized.
+    private static let bodyMassWriteIds: [HKQuantityTypeIdentifier] = [.bodyMass, .waistCircumference]
+
+    /// Opt-in switch for writing waist measurements back to Health. Default off, like every other
+    /// outbound write in this file: requesting the permission is not the same as using it, and a
+    /// measurement leaving the device is the user's decision to make.
+    static let waistWriteEnabledKey = "health.write.waist.enabled"
 
     // MARK: - Authorization
 
@@ -200,12 +351,23 @@ final class HealthKitBridge: ObservableObject {
     /// `writeTypes` applies `writeDenied`, so forbidden share types never expand the request.
     private var authorizationTypeSignature: String {
         let reads = readTypes.map { "read:" + $0.identifier }
+        // The steps switch asks by itself (`allowWritingSteps`); as part of the fingerprint it would read all of
+        // Health's history again every time it is flipped.
         let writes = writeTypes.map { "write:" + $0.identifier }
+            .filter { $0 != "write:" + HKQuantityTypeIdentifier.stepCount.rawValue }
         return (reads + writes).sorted().joined(separator: ",")
     }
 
-    private func persistAuthorizationTypeSignature() {
+    private func persistAuthorizationTypeSignature(rewindHistory: Bool = false) {
+        let changed = UserDefaults.standard.string(forKey: Self.readTypeSignatureKey) != authorizationTypeSignature
         UserDefaults.standard.set(authorizationTypeSignature, forKey: Self.readTypeSignatureKey)
+        if changed || rewindHistory {
+            Task {
+                guard let db = await repo.storeHandle() else { return }
+                do { try await db.requestHealthImportRepair(endTs: Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)) }
+                catch { lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)") }
+            }
+        }
     }
 
     /// Re-request authorization when the app adds a read or share type (#949, #2644).
@@ -225,17 +387,25 @@ final class HealthKitBridge: ObservableObject {
         // FOREGROUND only. `sync` is also driven by background observer wakes, and asking there would
         // spend the one request we get where no sheet can be presented — if that call reported success
         // without showing anything, the signature would be stored and the user never asked at all.
-        guard auth == .authorized,
-              UIApplication.shared.applicationState == .active,
-              UserDefaults.standard.string(forKey: HealthKitBridge.readTypeSignatureKey)
-                  != authorizationTypeSignature
-        else { return }
+        guard auth == .authorized, UIApplication.shared.applicationState == .active else { return }
+        let changed = UserDefaults.standard.string(forKey: HealthKitBridge.readTypeSignatureKey)
+            != authorizationTypeSignature
+        // The stored signature only proves that a request was sent. HealthKit itself knows whether a type, read
+        // or write, was never decided: a request that ran where no sheet could show, or a grant that did not
+        // survive a re-signed install. Asking it needs no sheet.
+        let undecided = askedForUndecidedTypes || changed ? false
+            : (try? await store.statusForAuthorizationRequest(toShare: writeTypes, read: readTypes)) == .shouldRequest
+        guard HealthConnectionPolicy.asksAgain(
+            inForeground: UIApplication.shared.applicationState == .active, typeListChanged: changed,
+            healthReportsUndecided: undecided, askedThisLaunch: askedForUndecidedTypes) else { return }
+        askedForUndecidedTypes = true
         do {
             try await store.requestAuthorization(toShare: writeTypes, read: readTypes)
-            persistAuthorizationTypeSignature()
+            persistAuthorizationTypeSignature(rewindHistory: undecided)
         } catch {
             // Leave the signature unset so the next sync tries again. Not surfaced in `lastError`: the
-            // user did not ask for this, and the rest of the sync is unaffected.
+            // user did not ask for this, and the rest of the sync is unaffected. The export keeps it.
+            HealthSyncStats.recordAuthorizationError(HealthSyncStats.describe(error))
         }
     }
 
@@ -260,14 +430,24 @@ final class HealthKitBridge: ObservableObject {
             // normal Settings guidance — never the file-import reroute. The provisioning-profile check is
             // the authoritative signal; the `.notDetermined` fallback only matters when that check can't
             // run, which on iOS means an App Store build that by definition has the entitlement.
+            // A request that decided nothing at all is the exception: no sheet was answered, so the page
+            // keeps offering the connection instead of claiming it (`HealthConnectionPolicy`).
+            guard HealthConnectionPolicy.requestConnects(everyWriteUndecided: await writeStatuses().everyUndecided)
+            else { auth = .unknown; return }
+            askedForUndecidedTypes = true
+            HealthConnectionPolicy.setDisconnected(false)
             auth = .authorized
             // Record the current read and share sets — see `requestNewAuthorizationTypesIfNeeded`.
-            persistAuthorizationTypeSignature()
+            persistAuthorizationTypeSignature(rewindHistory: true)
         } catch {
             // A thrown error here is on a build that carries the entitlement (guarded above), so it's a
             // genuine denial / request failure — keep the normal `.denied` "enable in Settings" path,
-            // never the entitlement-missing reroute.
-            auth = .denied
+            // never the entitlement-missing reroute. The error itself goes into the export (#2514): a
+            // re-signed build whose signature does not fit the app lands here too, and the error is
+            // what tells that apart from a person who said no.
+            HealthSyncStats.recordAuthorizationError(HealthSyncStats.describe(error))
+            auth = HealthConnectionPolicy.signatureLacksHealth(errorText: error.localizedDescription)
+                ? .entitlementMissing : .denied
         }
         // First successful grant in this process: arm the live HealthKit stream so a watch-only user
         // gets continuous ingestion (new SDNN/RHR/sleep/etc. land within the hour) instead of only on
@@ -276,19 +456,59 @@ final class HealthKitBridge: ObservableObject {
         enableLiveDelivery()
     }
 
+    /// Ask for the one type the steps switch needs. True when Apple Health lets NOOP write steps; HealthKit shows
+    /// its sheet only the first time, so an earlier refusal can only be changed in Health's own settings.
+    func allowWritingSteps() async -> Bool {
+        guard auth == .authorized, let steps = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return false }
+        do { try await store.requestAuthorization(toShare: [steps], read: []) }
+        catch { HealthSyncStats.recordAuthorizationError(HealthSyncStats.describe(error)) }
+        return store.authorizationStatus(for: steps) == .sharingAuthorized
+    }
+
+    /// Whether the app's own signature lets it reach Apple Health. The provisioning profile can allow it while the
+    /// tool that signed the app left the permission out; only HealthKit knows, and this question shows no sheet.
+    func checkSignatureAllowsHealth() async {
+        guard auth == .unknown, HKHealthStore.isHealthDataAvailable() else { return }
+        do { _ = try await store.statusForAuthorizationRequest(toShare: writeTypes, read: readTypes) }
+        catch {
+            guard auth == .unknown, HealthConnectionPolicy.signatureLacksHealth(errorText: error.localizedDescription) else { return }
+            HealthSyncStats.recordAuthorizationError(HealthSyncStats.describe(error))
+            auth = .entitlementMissing
+        }
+    }
+
+    /// The share status of every write type, read off the main actor: each is a synchronous round trip to healthd.
+    private func writeStatuses() async -> (granted: Bool, pending: Bool, everyUndecided: Bool) {
+        let store = self.store, types = writeTypes
+        return await Task.detached(priority: .userInitiated) {
+            let statuses = types.map { store.authorizationStatus(for: $0) }
+            return (statuses.contains(.sharingAuthorized), statuses.contains(.notDetermined),
+                    statuses.allSatisfy { $0 == .notDetermined })
+        }.value
+    }
+
     /// Resume a prior grant on launch without re-prompting. `auth` is a fresh `.unknown` every
     /// process (the bridge isn't persisted), so a user who already enabled Apple Health would
     /// otherwise have to re-tap "Enable" each session before the scenePhase sync runs. HealthKit
     /// never reveals *read* status, but *write*/share status is observable — if the user already
     /// authorized all of our write types, treat the bridge as `.authorized`. This only reads
     /// status, so no system permission sheet is shown.
-    func refreshAuthIfPreviouslyGranted() {
+    func refreshAuthIfPreviouslyGranted() async {
+        await checkSignatureAllowsHealth()
         guard auth == .unknown, HKHealthStore.isHealthDataAvailable() else { return }
         // Share authorization is per type. Resume when at least one write type is granted so a person
         // who intentionally declined (for example) workouts still gets sleep/vitals exported after a
         // relaunch. Requiring every legacy type made partial grants look wholly disconnected.
-        let granted = writeTypes.contains { store.authorizationStatus(for: $0) == .sharingAuthorized }
-        if granted {
+        // Each status read is a synchronous round trip to healthd; off the main actor, so a slow daemon
+        // on launch leaves the UI responsive instead of frozen.
+        // The not-determined probe below is read in the same pass, for the same reason.
+        let (granted, newTypesPending, everyUndecided) = await writeStatuses()
+        // Another caller may have resolved `auth` while this one waited.
+        guard auth == .unknown else { return }
+        if HealthConnectionPolicy.resumes(
+            anyWriteGranted: granted, everyWriteUndecided: everyUndecided,
+            askedBefore: UserDefaults.standard.string(forKey: Self.readTypeSignatureKey) != nil,
+            disconnected: HealthConnectionPolicy.isDisconnected()) {
             auth = .authorized
             // A returning user who already granted access should get the live stream re-armed for this
             // process. enableLiveDelivery is idempotent (HealthKit dedups observers + background
@@ -298,6 +518,13 @@ final class HealthKitBridge: ObservableObject {
             // pre-update grant has as `.notDetermined`. Re-request once: HealthKit shows a single sheet
             // listing ONLY the new types, and each write feature independently guards on its own type's
             // share status, so declining any checkbox just skips that feature.
+            //
+            // Read-only additions need the SAME top-up but can't be seen via `authorizationStatus`
+            // (HealthKit never reveals read status), so `newTypesPending` — a WRITE-only probe — misses
+            // them: body composition (#20) is read-only, so a returning user whose writes were already
+            // determined was never asked for weight/BMI/lean/body-fat and HealthKit silently returned
+            // nothing. Compare the persisted read-scope signature to detect a grown read set and re-request.
+            //
             // Raw request, NOT requestAuthorization(): that method reclassifies a thrown error as
             // `.denied`, which must never demote a bridge that just resumed a valid legacy grant.
             //
@@ -305,12 +532,48 @@ final class HealthKitBridge: ObservableObject {
             // also called from the offload write-back (#1021), which runs in processes that were never
             // foregrounded. Asking there would spend the one request we get where no sheet can be
             // presented. The status read above is unaffected, so a legacy grant still resumes.
-            let newTypesPending = writeTypes.contains { store.authorizationStatus(for: $0) == .notDetermined }
-            if newTypesPending, UIApplication.shared.applicationState == .active {
-                Task { try? await store.requestAuthorization(toShare: writeTypes, read: readTypes) }
+            // One signature for the read AND share sets (#2644): a grown read set or new share access
+            // for an already-readable type both change it.
+            let readGrew = UserDefaults.standard.string(forKey: HealthKitBridge.readTypeSignatureKey)
+                != authorizationTypeSignature
+            if (newTypesPending || readGrew), UIApplication.shared.applicationState == .active {
+                askedForUndecidedTypes = true
+                Task {
+                    do {
+                        try await store.requestAuthorization(toShare: writeTypes, read: readTypes)
+                        // Only record the signature on success, so a dismissed/failed request retries next
+                        // resume instead of being marked satisfied.
+                        self.persistAuthorizationTypeSignature()
+                    } catch {
+                        // Keep the old signature; try again on the next resume. The export keeps the error.
+                        HealthSyncStats.recordAuthorizationError(HealthSyncStats.describe(error))
+                    }
+                }
             }
         }
     }
+
+    /// Stop reading from and writing to Apple Health until the wearer connects again. Nothing is deleted on either
+    /// side, and the permission itself stays: only iOS Settings can take that back.
+    func disconnect() {
+        HealthConnectionPolicy.setDisconnected(true)
+        auth = .unknown
+        for query in observerQueries.values { store.stop(query) }
+        observerQueries = [:]
+        store.disableAllBackgroundDelivery { _, _ in }
+        cancelFullHistoryImport()
+        cancelHrvSdnnRepair()
+        importHistoryRepairTask?.cancel()
+        (syncOwedAfterUnlock, writeBackOwedAfterUnlock) = (false, false)
+        observerWakesOwedAfterUnlock = [:]
+        writeBackPending = false
+        writeBackFollowsFailedRead = false
+        lastError = nil
+        lastSync = nil
+    }
+
+    /// A pass already running when the wearer disconnects stops at its next step, like a cancelled one.
+    private var passStopped: Bool { Task.isCancelled || auth != .authorized }
 
     // MARK: - Live delivery (continuous ingestion)
 
@@ -385,9 +648,88 @@ final class HealthKitBridge: ObservableObject {
             observerQueries[key] = observer
 
             // Hourly is the finest cadence HealthKit honours for most types and is plenty for daily
-            // aggregate scores. Failure here is non-fatal: the foreground catch-up still backfills.
-            store.enableBackgroundDelivery(for: type, frequency: .hourly) { _, _ in }
+            // aggregate scores. Failure here is non-fatal: the foreground catch-up still backfills. It is
+            // recorded for the export, though: a profile without the background-delivery entitlement
+            // fails every type here, and Health then syncs only while the app is open (#2514).
+            store.enableBackgroundDelivery(for: type, frequency: .hourly) { success, error in
+                let failure: String? = success ? nil : HealthSyncStats.describe(error)
+                Task { @MainActor in HealthSyncStats.recordBackgroundDelivery(type: key, failure: failure) }
+            }
         }
+    }
+
+    // MARK: - Locked device
+
+    /// A pass that found the Health store locked and is owed once the device unlocks.
+    private enum OwedPass { case writeBack, sync, observerWake(HKSampleType) }
+    private var syncOwedAfterUnlock = false
+    private var writeBackOwedAfterUnlock = false
+    /// Observer wakes that arrived while locked, keyed by type identifier. Their anchors were not
+    /// advanced, so replaying `syncFromObserver` after the unlock reads exactly the window they named.
+    private var observerWakesOwedAfterUnlock: [String: HKSampleType] = [:]
+    private var unlockObserver: NSObjectProtocol?
+
+    /// HealthKit encrypts its store while the device is locked and refuses every read with
+    /// `errorDatabaseInaccessible` ("Protected health data is inaccessible"). The background passes hit
+    /// this routinely: the overnight strap offload writes back with the phone on the nightstand, and the
+    /// hourly observer wakes do not wait for an unlock either. Write-back reads too (its dedup looks up
+    /// NOOP's own earlier samples), so it fails the same way.
+    ///
+    /// Nothing is wrong and nothing is lost there: the anchors and write cursors only advance on success.
+    /// The pass is therefore owed rather than failed, and must not reach `lastError`, which used to keep
+    /// the night's message on the Apple Health screen until the next completed pass.
+    nonisolated static func isLockedStoreFailure(_ error: Error?, protectedDataAvailable: Bool) -> Bool {
+        if !protectedDataAvailable { return true }
+        guard let error = error as NSError? else { return false }
+        return error.domain == HKErrorDomain && error.code == HKError.Code.errorDatabaseInaccessible.rawValue
+    }
+
+    private var protectedDataAvailable: Bool { UIApplication.shared.isProtectedDataAvailable }
+
+    /// Record a pass the lock refused and run it after the next unlock.
+    private func deferUntilUnlock(_ pass: OwedPass) {
+        switch pass {
+        case .writeBack: writeBackOwedAfterUnlock = true
+        case .sync: syncOwedAfterUnlock = true
+        case .observerWake(let type): observerWakesOwedAfterUnlock[type.identifier] = type
+        }
+        guard unlockObserver == nil else { return }
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in await self?.runOwedAfterUnlock() }
+        }
+    }
+
+    private func runOwedAfterUnlock() async {
+        if let unlockObserver {
+            NotificationCenter.default.removeObserver(unlockObserver)
+            self.unlockObserver = nil
+        }
+        let wakes = Array(observerWakesOwedAfterUnlock.values)
+        observerWakesOwedAfterUnlock = [:]
+        let (syncOwed, writeBackOwed) = (syncOwedAfterUnlock, writeBackOwedAfterUnlock)
+        (syncOwedAfterUnlock, writeBackOwedAfterUnlock) = (false, false)
+        for type in wakes { await syncFromObserver(type: type) }
+        // `sync` writes back as well, so an owed sync covers an owed write-back.
+        if syncOwed {
+            _ = await sync()
+        } else if writeBackOwed {
+            await writeBackAfterNewData()
+        }
+    }
+
+    /// Surface a failed pass in `lastError`, unless the lock caused it: then the pass is owed instead.
+    private func reportFailure(_ error: Error?, detail: String, owing pass: OwedPass) {
+        if Self.isLockedStoreFailure(error, protectedDataAvailable: protectedDataAvailable) {
+            deferUntilUnlock(pass)
+            return
+        }
+        lastError = String(localized: "Apple Health sync failed: \(detail)")
+    }
+
+    private func reportFailure(_ error: Error, owing pass: OwedPass) {
+        reportFailure(error, detail: error.localizedDescription, owing: pass)
     }
 
     /// Drive an incremental sync off an observer wake. We use an `HKAnchoredObjectQuery` per type to
@@ -400,19 +742,51 @@ final class HealthKitBridge: ObservableObject {
         // #1578: counted before any early return, so the ratio of wakes to syncs is honest. Coalescing
         // cuts the work per wake, not the wakes — this is what shows whether the wake itself is the cost.
         HealthSyncStats.recordWake()
-        let (touched, newAnchor) = await fetchTouchedDayWindow(type: type)
+        guard protectedDataAvailable else { deferUntilUnlock(.observerWake(type)); return }
+        let delta: (oldest: Date?, latest: Date?, deleted: [UUID], newAnchor: HKQueryAnchor?)
+        do { delta = try await fetchTouchedDayWindow(type: type) }
+        catch { reportFailure(error, owing: .observerWake(type)); return }
+        let (touched, latest, deleted, newAnchor) = delta
+        if !deleted.isEmpty {
+            guard let db = await repo.storeHandle() else { return }
+            do {
+                if type == HKObjectType.workoutType() {
+                    try await db.queueDeletedHealthWorkoutRepair(externalIds: deleted.map { $0.uuidString })
+                    _ = try await db.deleteImportedHealthWorkouts(externalIds: deleted.map { $0.uuidString }, deviceId: appleDeviceId)
+                    guard await processPendingWorkoutImports() else { return }
+                    await repo.fillCardioLoadLedger()
+                    await repo.refresh(days: 120)
+                } else {
+                    // Deleted objects have no timestamps. Revisit retained history, rather than pretend
+                    // the normal recent window can account for a deletion anywhere in Health.
+                    try await db.requestHealthImportRepair(endTs: Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970))
+                    scheduleImportHistoryRepair()
+                }
+            } catch { reportFailure(error, owing: .observerWake(type)); return }
+        }
         // No new samples since the last anchor (a spurious wake): nothing to ingest, so advancing the
         // anchor now loses nothing and skips a redundant re-query next wake.
         guard let touched else {
             HealthSyncStats.recordEmptyWake()
+            if !deleted.isEmpty, type != HKObjectType.workoutType(), await sync(days: 31) == false { return }
             if let newAnchor { persistAnchor(newAnchor, for: type) }
             return
         }
         let cal = Calendar.current
         let daysBack = cal.dateComponents([.day], from: cal.startOfDay(for: touched),
                                           to: cal.startOfDay(for: Date())).day ?? 0
-        // Clamp to a sane window: at least today, and never re-walk more than a month from one wake.
         let window = max(1, min(31, daysBack + 1))
+        if type == HKObjectType.workoutType(), daysBack >= 31 {
+            var start = cal.startOfDay(for: touched)
+            let top = cal.startOfDay(for: latest ?? touched).addingTimeInterval(86_400)
+            while start < top {
+                let end = min(cal.date(byAdding: .day, value: 31, to: start)!, top)
+                guard await sync(days: 31, from: start, through: end, repairingHistory: true) else { return }
+                start = end
+            }
+            if let newAnchor { persistAnchor(newAnchor, for: type) }
+            return
+        }
         // A sync completed moments ago and covered at least this wake's window, so a second full pass
         // would burn ~15 HealthKit aggregate queries and a write-back to re-derive rows that sync just
         // wrote. Stand down. This is what collapses the hourly burst of observers into one sync (seven of
@@ -448,7 +822,7 @@ final class HealthKitBridge: ObservableObject {
     /// deltas are neither re-ingested nor missed across launches. We don't consume the samples here —
     /// `sync(days:)` re-reads the aggregate for the affected window — the anchor's only job is to tell
     /// us how far back the change reached.
-    private func fetchTouchedDayWindow(type: HKSampleType) async -> (oldest: Date?, newAnchor: HKQueryAnchor?) {
+    private func fetchTouchedDayWindow(type: HKSampleType) async throws -> (oldest: Date?, latest: Date?, deleted: [UUID], newAnchor: HKQueryAnchor?) {
         let key = HealthKitBridge.anchorDefaultsKey(for: type)
         let priorAnchor: HKQueryAnchor? = {
             guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
@@ -461,24 +835,38 @@ final class HealthKitBridge: ObservableObject {
         // still advance only after the corresponding aggregate sync commits.
         let cal = Calendar.current
         guard let oldestRelevant = cal.date(byAdding: .day, value: -31,
-                                            to: cal.startOfDay(for: Date())) else { return (nil, nil) }
+                                            to: cal.startOfDay(for: Date())) else { throw CocoaError(.fileReadUnknown) }
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            HKQuery.predicateForSamples(withStart: oldestRelevant, end: nil, options: []),
+            HKQuery.predicateForSamples(withStart: type == HKObjectType.workoutType() ? nil : oldestRelevant, end: nil, options: []),
             Self.notNoopAuthored,
         ])
-        return await withCheckedContinuation { (cont: CheckedContinuation<(Date?, HKQueryAnchor?), Never>) in
+        return try await HealthQueryWait.run(store) { (cont: HealthQueryAnswer<(Date?, Date?, [UUID], HKQueryAnchor?)>) in
             let q = HKAnchoredObjectQuery(
                 type: type, predicate: predicate,
                 anchor: priorAnchor, limit: HKObjectQueryNoLimit
-            ) { _, samples, _, newAnchor, _ in
+            ) { _, samples, deleted, newAnchor, error in
+                if let error { cont.resume(throwing: error); return }
+                guard let samples, let deleted else { cont.resume(throwing: CocoaError(.fileReadUnknown)); return }
                 // Return the advanced anchor but do NOT persist it here: the caller commits it only after
                 // the ensuing sync has actually stored the window (@bhelm). Persisting in this callback,
                 // before ingestion was known to run, advanced the cursor past samples a later-bailed
                 // sync() never stored — silently losing days for the background/watch-only path.
-                let oldest = (samples ?? []).map { $0.startDate }.min()
-                cont.resume(returning: (oldest, newAnchor))
+                //
+                // The query predicate excludes the current source and the stable origin marker. HealthKit
+                // does not support `.beginsWith` for HKExternalUUID in object-query predicates (it raises
+                // an Objective-C exception rather than returning an error), so legacy `noop:` external ids
+                // are deliberately excluded only by this client-side check.
+                let oldest = samples
+                    .filter { !Self.isNoopAuthored($0) }
+                    .map { $0.startDate }
+                    .min()
+                let latest = samples.filter { !Self.isNoopAuthored($0) }.map(\.endDate).max()
+                let foreignDeletions = deleted
+                    .filter { !Self.isNoopSyncIdentifier($0.metadata?[HKMetadataKeySyncIdentifier] as? String) }
+                    .map(\.uuid)
+                cont.resume(returning: (oldest, latest, foreignDeletions, newAnchor))
             }
-            store.execute(q)
+            return q
         }
     }
 
@@ -494,7 +882,7 @@ final class HealthKitBridge: ObservableObject {
     /// UserDefaults key for a type's persisted HealthKit anchor. Namespaced so it can't collide with
     /// other app defaults, and keyed by the stable HK identifier so it survives across launches.
     private static func anchorDefaultsKey(for type: HKSampleType) -> String {
-        "hkAnchor.v1.\(type.identifier)"
+        "hkAnchor.v2.\(type.identifier)"
     }
 
     // MARK: - Read → store
@@ -503,31 +891,63 @@ final class HealthKitBridge: ObservableObject {
     /// then write NOOP's own computed metrics back into Health. Safe to call repeatedly (idempotent
     /// upserts keyed by day).
     @discardableResult
-    func sync(days: Int = 30) async -> Bool {
-        guard auth == .authorized else { return false }
+    func sync(days: Int = 30, importingFullHistory: Bool = false,
+              from explicitStart: Date? = nil, through explicitEnd: Date? = nil,
+              repairingHistory: Bool = false) async -> Bool {
+        guard auth == .authorized else { return refuse(.notAuthorized) }
+        guard protectedDataAvailable else {
+            deferUntilUnlock(.sync)
+            return refuse(.deviceLocked)
+        }
         guard !syncing else {
             // A full sync includes write-back. If new strap data is landing concurrently, guarantee one
             // final write-only reconciliation after the current owner releases the bridge.
             writeBackPending = true
-            return false
+            return refuse(.alreadyRunning)
         }
         syncing = true
-        // #1578: time the whole pass — the ~15 aggregate reads, the upserts and the write-back. Recorded in
-        // `defer` so an early or thrown exit still contributes; a pass that cost time and then failed is
-        // exactly the one a drain report needs to show.
+        lastRefusal = nil
+        lastRefusalDetail = nil
+        // #1578: include aggregate reads, writes, and failed attempts in the health-sync diagnostics.
         let passStart = Date()
+        HealthSyncStats.beginSync()
+        if importingFullHistory {
+            fullHistoryImporting = true
+            fullHistoryProgress = 0
+        }
         defer {
             HealthSyncStats.recordSync(millis: Int(Date().timeIntervalSince(passStart) * 1000))
             finishHealthPass()
+            if importingFullHistory {
+                fullHistoryImporting = false
+                fullHistoryProgress = nil
+            }
         }
         // Before syncing: pick up any read or share type this version added (#949, #2644).
         // No-op once the stored signature matches, which is every sync after the first.
         await requestNewAuthorizationTypesIfNeeded()
-        guard let store = await repo.storeHandle() else { return false }
+        guard let store = await repo.storeHandle() else { return refuse(.noStore) }
+
+        func progress(_ value: Double) {
+            guard importingFullHistory else { return }
+            fullHistoryProgress = min(1, max(0, value))
+        }
 
         let cal = Calendar.current
-        let end = Date()
-        guard let start = cal.date(byAdding: .day, value: -days, to: cal.startOfDay(for: end)) else { return false }
+        let end = explicitEnd ?? Date()
+        guard let start = explicitStart ?? cal.date(byAdding: .day, value: -days, to: cal.startOfDay(for: end)) else {
+            return refuse(.badWindow)
+        }
+        let fromDay = Self.dayString(start)
+        let toDay = Self.dayString(end.addingTimeInterval(-0.001))
+        // Body composition (weight/body-fat/lean/BMI) is SPARSE and slow-moving — a weigh-in can be weeks
+        // or months apart — so the 30-day vitals window frequently holds no sample at all and the metric
+        // silently never imports (the daily HR/steps/sleep reads are unaffected). Give these four types a
+        // long lookback so the latest value AND the full history land, matching the all-history file
+        // importer. Cheap despite the span: they're sparse discrete reads, so enumeration only yields the
+        // handful of days that actually carry a sample.
+        let bodyStart = repairingHistory ? start : (cal.date(byAdding: .day, value: -Self.bodyCompositionLookbackDays,
+                                 to: cal.startOfDay(for: end)) ?? start)
 
         var byDay: [String: DayAgg] = [:]
         func agg(_ day: String) -> DayAgg { byDay[day] ?? DayAgg() }
@@ -577,14 +997,15 @@ final class HealthKitBridge: ObservableObject {
         // The next foreground or observer sync can retry without losing the last good reading.
         guard stepsReadOk != .failed else {
             lastSyncDays = 0
-            lastError = String(localized: "Apple Health sync failed: \(String(localized: "Steps"))")
-            return false
+            reportFailure(nil, detail: String(localized: "Steps"), owing: .sync)
+            writeDespiteFailedRead(repairingHistory: repairingHistory)
+            return refuse(.stepsUnreadable)
         }
-        let activeEnergyBurnedRead = await collect(.activeEnergyBurned, unit: .kilocalorie(), start: start, end: end, op: .cumulativeSum) { day, v in
+        let activeEnergyBurnedRead = await collectPreferredCumulative(.activeEnergyBurned, unit: .kilocalorie(), start: start, end: end) { day, v in
             var a = agg(day); a.activeKcal = v; byDay[day] = a
         }
         note(activeEnergyBurnedRead, "activeEnergyBurned")
-        let basalEnergyBurnedRead = await collect(.basalEnergyBurned, unit: .kilocalorie(), start: start, end: end, op: .cumulativeSum) { day, v in
+        let basalEnergyBurnedRead = await collectPreferredCumulative(.basalEnergyBurned, unit: .kilocalorie(), start: start, end: end) { day, v in
             var a = agg(day); a.basalKcal = v; byDay[day] = a
         }
         note(basalEnergyBurnedRead, "basalEnergyBurned")
@@ -592,26 +1013,49 @@ final class HealthKitBridge: ObservableObject {
             var a = agg(day); a.vo2max = v; byDay[day] = a
         }
         note(vo2MaxRead, "vo2Max")
+        progress(0.40)
+        guard !passStopped else { return refuse(.cancelled) }
 
         // Body composition — READ-ONLY import under the apple-health source (#20). Weight, lean mass
         // and BMI are point-in-time readings, so take the latest-of-day; body-fat reads fine as a
         // daily average. Body-fat HealthKit gives a 0…1 fraction, scaled to percent like spo2 above.
-        let bodyMassRead = await collect(.bodyMass, unit: .gramUnit(with: .kilo), start: start, end: end, op: .discreteMostRecent) { day, v in
+        // These use `bodyStart` (long lookback), NOT the 30-day vitals `start`, because they're sparse.
+        let bodyMassRead = await collect(.bodyMass, unit: .gramUnit(with: .kilo), start: bodyStart, end: end, op: .mostRecent) { day, v in
             var a = agg(day); a.weightKg = v; byDay[day] = a
         }
         note(bodyMassRead, "bodyMass")
-        let bodyFatPercentageRead = await collect(.bodyFatPercentage, unit: .percent(), start: start, end: end, op: .discreteAverage) { day, v in
+        let bodyFatPercentageRead = await collect(.bodyFatPercentage, unit: .percent(), start: bodyStart, end: end, op: .discreteAverage) { day, v in
             var a = agg(day); a.bodyFatPct = v * 100; byDay[day] = a   // 0…1 → percent
         }
         note(bodyFatPercentageRead, "bodyFatPercentage")
-        let leanBodyMassRead = await collect(.leanBodyMass, unit: .gramUnit(with: .kilo), start: start, end: end, op: .discreteMostRecent) { day, v in
+        let leanBodyMassRead = await collect(.leanBodyMass, unit: .gramUnit(with: .kilo), start: bodyStart, end: end, op: .mostRecent) { day, v in
             var a = agg(day); a.leanMassKg = v; byDay[day] = a
         }
         note(leanBodyMassRead, "leanBodyMass")
-        let bodyMassIndexRead = await collect(.bodyMassIndex, unit: .count(), start: start, end: end, op: .discreteMostRecent) { day, v in
+        let bodyMassIndexRead = await collect(.bodyMassIndex, unit: .count(), start: bodyStart, end: end, op: .mostRecent) { day, v in
             var a = agg(day); a.bmi = v; byDay[day] = a
         }
         note(bodyMassIndexRead, "bodyMassIndex")
+        // Waist becomes a `LabMarkerRow` rather than a daily-metric cell, because that is where every
+        // other body measurement lives and where the Body page reads it. Latest-of-day, like the
+        // point-in-time readings above.
+        var waistByDay: [String: Double] = [:]
+        let waistRead = await collect(.waistCircumference, unit: .meterUnit(with: .centi), start: bodyStart, end: end,
+                      op: .mostRecent) { day, v in
+            waistByDay[day] = v
+        }
+        note(waistRead, "waistCircumference")
+        progress(0.60)
+        guard !passStopped else { return refuse(.cancelled) }
+
+        // Keep Apple Watch calibration evidence in a separate five-minute store. It is never projected
+        // into dailyMetric, so importing it cannot change the WHOOP number by itself. Replacing the
+        // bounded window makes Health edits/deletions converge instead of leaving stale buckets.
+        // The write below DELETES the window before inserting, so a failed read must hold the pass like
+        // any other: an empty answer from a query that errored would erase the stored buckets.
+        let energyReferenceRead = await collectEnergyReferenceBuckets(start: start, end: end)
+        if energyReferenceRead == nil { failedReads.append("energyReferenceBuckets") }
+        let energyReferenceRows = energyReferenceRead ?? []
 
         // Water logged in other apps (#949). A cumulative day SUM, like steps — HealthKit re-adds every
         // sample in the day on each sync, so the figure this produces is a full replacement rather than a
@@ -625,12 +1069,24 @@ final class HealthKitBridge: ObservableObject {
             var a = agg(day); a.waterMl = v; byDay[day] = a
         }
 
+        // Nutrition is resolved from exactly one Health writer per day. Food apps commonly mirror the
+        // same meal into Health, so adding sources would double-count it. `nil` means at least one of
+        // the four reads failed; only a complete snapshot may replace the stored window.
+        let nutritionSnapshot = await collectNutrition(start: start, end: end)
+        let nutritionResolution = nutritionSnapshot.map {
+            NutritionHealthResolver.resolve(
+                $0, preferredSourceId: NutritionSourcePreferences.preferredHealthSourceId)
+        }
+
         // Sleep minutes per day (asleep stages summed; attributed to wake day).
-        await collectSleep(start: start, end: end) { day, asleepMin, deepMin, remMin, coreMin in
+        let sleepRead = await collectSleep(start: start, end: end) { day, asleepMin, deepMin, remMin, coreMin in
             var a = agg(day)
             a.asleepMin = asleepMin; a.deepMin = deepMin; a.remMin = remMin; a.coreMin = coreMin
             byDay[day] = a
         }
+        note(sleepRead, "sleepAnalysis")
+        progress(0.75)
+        guard !passStopped else { return refuse(.cancelled) }
 
         // #2561 follow-up: hold the whole write back if ANY aggregate read failed. Every upsert below
         // assigns `column = excluded.column`, so writing now would replace each failed metric's stored
@@ -643,8 +1099,9 @@ final class HealthKitBridge: ObservableObject {
         // next foreground or observer sync re-reads the same window.
         guard failedReads.isEmpty else {
             lastSyncDays = 0
-            lastError = String(localized: "Apple Health sync failed: \(failedReads.joined(separator: ", "))")
-            return false
+            reportFailure(nil, detail: failedReads.joined(separator: ", "), owing: .sync)
+            writeDespiteFailedRead(repairingHistory: repairingHistory)
+            return refuse(.readsFailed, failedReads.joined(separator: ","))
         }
 
         // Build + upsert the store rows under the apple-health source.
@@ -699,18 +1156,71 @@ final class HealthKitBridge: ObservableObject {
         // imports these from a static Health export and Android reads them from Health Connect; iOS now
         // reads them live on-device too, so the platforms reach parity. ON-DEVICE ONLY: this is a plain
         // HealthKit read of workouts NOOP did NOT author, never any cloud/3rd-party API. (#835)
-        let workoutRows = await collectWorkouts(start: start, end: end)
+        guard let workoutImport = await collectWorkouts(start: start, end: end) else {
+            lastSyncDays = 0
+            reportFailure(nil, detail: String(localized: "Workouts"), owing: .sync)
+            writeDespiteFailedRead(repairingHistory: repairingHistory)
+            return refuse(.workoutsUnreadable)
+        }
+        let workoutRows = workoutImport.rows
+        progress(0.85)
+        guard !passStopped else { return refuse(.cancelled) }
 
         // Persist all the apple-health rows AND write back, advancing lastSync only when the WHOLE
         // round-trip succeeds. The three read-side upserts used to be swallowed by `try?`, so a failed
         // import (e.g. a disk-full GRDB write) dropped rows yet still cleared lastError and advanced
         // lastSync — a false "success", and the next delta sync skipped the window. (Reimplemented
         // from @vulnix0x4's PR #375.)
+        var writingBack = false
         do {
-            try await store.upsertAppleDaily(appleRows, deviceId: appleDeviceId)
-            try await store.upsertDailyMetrics(dmRows, deviceId: appleDeviceId)
-            try await store.upsertMetricSeries(points, deviceId: appleDeviceId)
+            try await store.replaceHealthDailySnapshot(appleRows: appleRows, metrics: dmRows, points: points,
+                deviceId: appleDeviceId, from: fromDay, to: toDay,
+                bodyFrom: Self.dayString(bodyStart), bodyTo: toDay)
+            // Apple's waist readings, under the apple-health source so the Body page can tell them from
+            // a tape measurement typed into NOOP. The id is derived from the day rather than random, so
+            // re-importing a window replaces its rows instead of stacking duplicates.
+            do {
+                let waistRows = waistByDay.compactMap { day, cm -> LabMarkerRow? in
+                    guard cm > 20, cm < 250, let date = HealthKitBridge.date(from: day) else {
+                        return nil
+                    }
+                    return LabMarkerRow(
+                        id: "waist-apple-\(day)", deviceId: appleDeviceId, markerKey: "waist",
+                        category: LabMarkerCategory.bodyMeasurement.rawValue, day: day,
+                        takenAt: Int(date.timeIntervalSince1970) + 43_200, value: cm,
+                        valueText: nil, unit: "cm", source: appleDeviceId, note: nil,
+                        referenceText: nil)
+                }
+                try await store.replaceHealthWaistSnapshot(waistRows, from: Self.dayString(bodyStart), to: Self.dayString(end.addingTimeInterval(-0.001)))
+            }
+            if let nutritionResolution {
+                let nutritionPoints = nutritionResolution.days.flatMap(\.points)
+                try await store.replaceMetricSeriesWindow(
+                    nutritionPoints, deviceId: appleDeviceId,
+                    keys: [EnergyPlanStore.caloriesKey, EnergyPlanStore.proteinKey,
+                           EnergyPlanStore.carbsKey, EnergyPlanStore.fatKey],
+                    from: HealthKitBridge.dayString(start), to: HealthKitBridge.dayString(end))
+                NutritionSourcePreferences.setAvailableHealthSources(
+                    nutritionResolution.availableSources)
+                NutritionSourcePreferences.mergeHealthSourceNames(
+                    Dictionary(uniqueKeysWithValues: nutritionResolution.days.map {
+                        ($0.day, $0.source.name)
+                    }),
+                    from: HealthKitBridge.dayString(start), to: HealthKitBridge.dayString(end))
+            }
+            try await store.deleteHealthEnergyBuckets(
+                deviceId: appleDeviceId, from: Int(start.timeIntervalSince1970),
+                to: Int(end.timeIntervalSince1970) + HealthEnergyBucketRow.durationSeconds)
+            try await store.upsertHealthEnergyBuckets(energyReferenceRows)
+            let staleIDs = try await store.staleHealthWorkoutIDs(from: Int(start.timeIntervalSince1970), to: Int(end.timeIntervalSince1970), keeping: Set(workoutImport.metadata.compactMap(\.externalId)))
+            _ = try await store.deleteImportedHealthWorkouts(externalIds: staleIDs, deviceId: appleDeviceId)
             if !workoutRows.isEmpty { try await store.upsertWorkouts(workoutRows, deviceId: appleDeviceId) }
+            try await store.upsertWorkoutSourceMetadata(workoutImport.metadata)
+            try await store.upsertTrainingSessionLinks(workoutImport.sessionLinks)
+            for (componentKey, buckets) in workoutImport.heartRateBuckets {
+                try await store.replaceWorkoutHeartRateBuckets(componentKey: componentKey, rows: buckets)
+            }
+            try await store.upsertWorkoutElevations(workoutImport.elevations)
             // Imported water (#949) goes to the hydration source, not apple-health, because the hydration
             // screen is what reads it. Every day in the window is written — including the ones with no
             // water at all, as 0 — so deleting a drink in the source app takes it away here on the next
@@ -745,7 +1255,14 @@ final class HealthKitBridge: ObservableObject {
                     CaffeineLogStore.shared.replaceImported(imported)
                 }
             }
-            // Hourly step counts (v38-apple-step-hour). `appleDaily.steps` above flattens a whole day to
+            // The journal's Health samples over the sync window, replaced per journal day; a failed read
+            // (nil) deletes nothing (journal plan 2026-12-07).
+            let journalSamples = await collectJournalSamples(start: start, end: end)
+            try await JournalSources.storeHealth(
+                reader: repo.storeReader(store), samples: journalSamples, source: JournalEvent.Source.appleHealth,
+                from: HealthKitBridge.dayString(cal.date(byAdding: .day, value: 1, to: start) ?? start),
+                to: HealthKitBridge.dayString(end))
+            // Hourly step counts (v41-apple-step-hour). `appleDaily.steps` above flattens a whole day to
             // one total, so an hour the phone spent dead/on a desk is invisible — the day just reads low.
             // Walk the same window at HOURLY granularity into `appleStepHour` so a UI can show the shape
             // of the day. First run ever (flag unset) widens to 90 days back: HealthKit keeps hourly
@@ -770,20 +1287,184 @@ final class HealthKitBridge: ObservableObject {
                     UserDefaults.standard.set(true, forKey: Self.hourlyStepsBackfilledKey)
                 }
             }
-            try await writeBack(whoopStore: store)
-            lastSync = Date()
+            // The Apple Watch as a device (NOOP without a strap): its own heart rate, nights, respiratory
+            // rate and wrist temperature as streams under "apple-watch", so its days score like a strap's.
+            // Best-effort and bounded: a failed read leaves the stored window as it was, and one sync reads
+            // at most `HealthWatchStreams.maxWindowDays` (enough for the Charge baselines).
+            var watchStart = max(start, end.addingTimeInterval(-Double(HealthWatchStreams.maxWindowDays) * 86_400))
+            let previousSource = HealthWearableSourceSettings.previous()
+            // A strap NOOP reads itself is not read a second time from its maker's app in Health.
+            let strapRead = HealthWearableSource.readsStrapItself(
+                (try? DeviceRegistryStore(dbQueue: store.registryWriter).all()) ?? [])
+            var collected = await HealthWatchStreams.collect(store: self.store, start: watchStart, end: end,
+                                                             preferred: HealthWearableSourceSettings.preferred(),
+                                                             previous: previousSource, strapRead: strapRead)
+            // The wearer picked another wearable: the whole read window is cleared and read again from it, so its
+            // nights never hold two sensors and it starts with its own history. Older readings stay.
+            if let first = collected,
+               HealthWearableSource.switched(from: previousSource, to: first.source?.key,
+                                             preferred: HealthWearableSourceSettings.preferred(), strapRead: strapRead) {
+                let full = end.addingTimeInterval(-Double(HealthWatchStreams.maxWindowDays) * 86_400)
+                _ = try? await store.clearHealthPlatformStreams(
+                    deviceId: HealthPlatformDevice.appleWatch,
+                    from: Int(full.addingTimeInterval(-86_400).timeIntervalSince1970), to: Int(end.timeIntervalSince1970))
+                if full < watchStart {
+                    watchStart = full
+                    collected = await HealthWatchStreams.collect(store: self.store, start: watchStart, end: end,
+                                                                 preferred: first.source?.key,
+                                                                 previous: first.source?.key)
+                }
+            }
+            if let watch = collected {
+                HealthWearableSourceSettings.remember(read: watch.source, candidates: watch.candidates)
+                if !watch.streams.hr.isEmpty || !watch.streams.resp.isEmpty || !watch.streams.skinTemp.isEmpty {
+                    _ = try? await store.insert(watch.streams, deviceId: HealthPlatformDevice.appleWatch)
+                }
+                _ = try? await store.replaceHealthPlatformSleepSessions(
+                    watch.sessions, deviceId: HealthPlatformDevice.appleWatch,
+                    from: Int(watchStart.addingTimeInterval(-86_400).timeIntervalSince1970),
+                    to: Int(end.timeIntervalSince1970))
+                if TestCentre.active(.dataImport) {
+                    AppModel.shared?.live.append(log: "health watch streams hr=\(watch.heartRateCount) "
+                        + "nights=\(watch.nightCount)", domain: .dataImport)
+                }
+                if TestCentre.active(.sources) {
+                    AppModel.shared?.live.append(log: watch.probeLine, domain: .sources)
+                }
+            }
+            writingBack = true
+            if !repairingHistory { try await writeBack(whoopStore: store) }
+            // Average, peak and Effort for the window's Apple Health workouts (recipe AI-16's fill, run
+            // for every sync so a new Watch workout or a later band offload is reflected). Best-effort:
+            // the rows are written; a failed fill leaves them as Health sent them until the next pass.
+            _ = try? await repo.fillAppleWorkoutHeartRate(from: Int(start.timeIntervalSince1970),
+                                                          to: Int(end.timeIntervalSince1970))
+            if !repairingHistory, auth == .authorized { lastSync = Date() }
+            if importingFullHistory { lastFullHistoryImport = lastSync }
             // Record the window alongside the time: an observer wake may only stand down for a sync that
             // actually covered ITS days (see `observerCoalesceWindow`). Set on the success path only.
-            lastSyncDays = days
+            if !repairingHistory { lastSyncDays = days }
             lastError = nil
+            // This pass read and wrote back everything a locked one could have owed.
+            if !repairingHistory { (syncOwedAfterUnlock, writeBackOwedAfterUnlock) = (false, false) }
+            // Newest realistic weigh-in from this sync, for the one-time profile seed. Latest = the
+            // highest day key carrying a >10 kg reading; nil when Health held none.
+            if !repairingHistory {
+                latestImportedWeightKg = appleRows.filter { ($0.weightKg ?? 0) > 10 }.max { $0.day < $1.day }?.weightKg
+            }
+            progress(1)
+            if !repairingHistory {
+                // These start tasks that inherit task-locals: keep the limit for them even after the
+                // full-history import, which runs this pass without one.
+                HealthQueryWait.$limit.withValue(HealthQueryWait.normalLimit) {
+                    scheduleWorkoutHistoryBackfill()
+                    Task { @MainActor [repo] in await TrainingHealthReader.run(repo: repo) }
+                    scheduleWorkoutElevationBackfill()
+                    scheduleImportHistoryRepair()
+                    schedulePendingWorkoutImports()
+                }
+            }
             return true
         } catch {
             // A failed sync must never let a later wake skip on the strength of it — the rows it would
             // have written are not there. Clearing the window means `window <= lastSyncDays` cannot hold.
             lastSyncDays = 0
-            lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)")
+            reportFailure(error, owing: .sync)
+            return refuse(writingBack ? .writeBackFailed : .importFailed, HealthSyncStats.describe(error))
+        }
+    }
+
+    private var workoutImportRepairTask: Task<Void, Never>?
+
+    private func schedulePendingWorkoutImports() {
+        guard workoutImportRepairTask == nil else { return }
+        workoutImportRepairTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.workoutImportRepairTask = nil }
+            _ = await self.processPendingWorkoutImports()
+        }
+    }
+
+    private func processPendingWorkoutImports() async -> Bool {
+        guard let db = await repo.storeHandle() else { return false }
+        do {
+            guard let change = try await db.pendingHealthExports().first(where: { $0.kind == "importWorkouts" }) else { return true }
+            var start = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(change.fromTs)))
+            let top = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(change.toTs))))!
+            while start < top {
+                try Task.checkCancellation()
+                let end = min(Calendar.current.date(byAdding: .day, value: 31, to: start)!, top)
+                guard await sync(days: 31, from: start, through: end, repairingHistory: true) else { return false }
+                if end < top { try await db.advanceHealthExport(change, pastTs: Int(end.timeIntervalSince1970)) }
+                start = end
+            }
+            try await db.acknowledgeHealthExport(change)
+            return true
+        } catch {
+            reportFailure(error, owing: .sync)
             return false
         }
+    }
+
+    private var importHistoryRepairTask: Task<Void, Never>?
+
+    /// Repair retained imported history in bounded, resumable civil-day windows. Health permission
+    /// changes and unmapped deleted quantities rewind this cursor so old deletions can converge too.
+    private func scheduleImportHistoryRepair() {
+        guard importHistoryRepairTask == nil else { return }
+        importHistoryRepairTask = Task { [weak self] in
+            guard let self, let db = await self.repo.storeHandle() else { return }
+            defer { self.importHistoryRepairTask = nil }
+            do {
+                guard let storedFloor = try await db.healthImportHistoryFloor() else { return }
+                let floor = Int(Calendar.current.startOfDay(for: Date(timeIntervalSince1970: Double(storedFloor))).timeIntervalSince1970)
+                let generation = try await db.cursor("health:importRepairGeneration.v1") ?? 0
+                var endTs = try await db.cursor("health:importRepair.v1") ?? Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+                while endTs > floor && !Task.isCancelled {
+                    let end = Date(timeIntervalSince1970: Double(endTs))
+                    let start = Calendar.current.date(byAdding: .day, value: -31, to: end)!
+                    let startTs = max(floor, Int(start.timeIntervalSince1970))
+                    guard await self.sync(days: 31, from: Date(timeIntervalSince1970: Double(startTs)),
+                                          through: end, repairingHistory: true) else { return }
+                    guard try await db.checkpointHealthImportRepair(endTs: startTs, generation: generation) else {
+                        Task { self.scheduleImportHistoryRepair() }
+                        return
+                    }
+                    endTs = startTs
+                }
+            } catch { self.reportFailure(error, owing: .sync) }
+        }
+    }
+
+    /// Build the local Apple-Health history used by long-range Coach questions. This is an explicit
+    /// action because a multi-year HealthKit query can take noticeable time; subsequent normal syncs
+    /// remain incremental/short-window. Ten years matches the existing sparse body-composition lookback.
+    /// `days` is the wearer's chosen depth (`ImportDepth`), defaulting to the ten-year lookback this has
+    /// always used. The choice exists because this is the one Apple-side read that is years wide: every
+    /// other sync here is anchored and incremental, and the body-composition lookback is sparse.
+    // `HealthKitBridge.` and not `Self.`: a covariant `Self` cannot be referenced from a default
+    // argument expression.
+    func startFullHistoryImport(days: Int = HealthKitBridge.bodyCompositionLookbackDays) {
+        guard auth == .authorized, !syncing, !fullHistoryImporting else { return }
+        // Publish synchronously so the view cannot mistake the scheduling gap for a completed import.
+        fullHistoryImporting = true
+        fullHistoryProgress = 0
+        fullHistoryTask = Task { [weak self] in
+            guard let self else { return }
+            // One read here can span ten years, so it runs without the per-query limit (HealthQueryWait).
+            await HealthQueryWait.$limit.withValue(nil) {
+                await self.sync(days: days, importingFullHistory: true)
+            }
+            self.fullHistoryTask = nil
+        }
+    }
+
+    /// HealthKit queries are cooperative: the current aggregate query may finish, but no later category
+    /// or database write is started after cancellation. A later tap safely starts the full, idempotent
+    /// import again; day-keyed upserts prevent duplicates.
+    func cancelFullHistoryImport() {
+        fullHistoryTask?.cancel()
+        fullHistoryTask = nil
     }
 
     /// Write-back only, for when fresh strap data lands (#1021).
@@ -812,25 +1493,40 @@ final class HealthKitBridge: ObservableObject {
         // only resume runs on scenePhase == .active, so without this the guard below would silently drop
         // exactly the writes this is meant to deliver. Idempotent, and never prompts: it reads share
         // status, and its re-request for new types is foreground-gated.
-        refreshAuthIfPreviouslyGranted()
+        await refreshAuthIfPreviouslyGranted()
         // No authorization is a successful no-op for a background task. The scheduler is cancelled by
         // its app-owned operation after observing this state, so it does not keep waking unnecessarily.
         guard auth == .authorized else { return true }
+        // Deferred, not failed: the scheduler must not read a locked night as a write-back that broke.
+        guard protectedDataAvailable else {
+            deferUntilUnlock(.writeBack)
+            return true
+        }
         guard !syncing else {
             writeBackPending = true
             return true
         }
         syncing = true
+        let afterFailedRead = writeBackFollowsFailedRead
+        writeBackFollowsFailedRead = false
         defer { finishHealthPass() }
         guard let store = await repo.storeHandle() else { return false }
         do {
             try await writeBack(whoopStore: store)
-            lastError = nil
+            if !afterFailedRead { lastError = nil }
             return true
         } catch {
-            lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)")
+            reportFailure(error, owing: .writeBack)
             return false
         }
+    }
+
+    /// A pass that could not read Health still writes the strap's own values: the two have nothing to do with
+    /// each other, and a read that keeps failing must not keep the strap's data out of Health.
+    private func writeDespiteFailedRead(repairingHistory: Bool) {
+        guard !repairingHistory else { return }
+        writeBackPending = true
+        writeBackFollowsFailedRead = true
     }
 
     /// Release the single-flight gate and service one coalesced fresh-data signal. Scheduling a new task
@@ -839,7 +1535,10 @@ final class HealthKitBridge: ObservableObject {
         syncing = false
         guard writeBackPending else { return }
         writeBackPending = false
-        Task { await writeBackAfterNewData() }
+        // With the limit, also when the pass that just ended was the full-history import (see `sync`).
+        HealthQueryWait.$limit.withValue(HealthQueryWait.normalLimit) {
+            Task { await writeBackAfterNewData() }
+        }
     }
 
     // MARK: - Write back (NOOP → Health)
@@ -864,211 +1563,251 @@ final class HealthKitBridge: ObservableObject {
     /// Health checkbox (or a save error) skips that feature without sinking the rest; the first error
     /// is rethrown at the end so `sync` still surfaces it in `lastError` without advancing `lastSync`.
     ///
-    /// Dedup model (vitals): each emitted sample carries a deterministic `HKMetadataKeyExternalUUID`
-    /// from `noopDeviceId + metric + day`. Before saving, we delete any of *our* prior samples that
-    /// carry the same key (scoped to `HKSource.default()` so we never touch another app's data) and
-    /// then save the fresh batch. HealthKit assigns a new UUID per save, so the previous strategy
-    /// (no metadata, no delete) flooded Health with duplicates on every `sync()`.
+    /// Stable sync ids and durable versions skip unchanged payloads. Replacements are saved before
+    /// retiring observed legacy objects; each pending affected interval is acknowledged conditionally
+    /// on its mutation revision, so a new change during an await survives for the next pass.
     ///
     /// Throws on save failure so the caller can decide whether to advance `lastSync`.
     private func writeBack(whoopStore: WhoopStore, days: Int = 14) async throws {
         guard auth == .authorized else { return }
+        // No echo (NOOP without a strap, 2026-12-09): while the Apple Watch is the active device, every
+        // night, heart rate and vital NOOP would write back was derived from the watch's own samples in
+        // Health. Writing them would put each reading into Health a second time under NOOP's name.
+        let registry = DeviceRegistryStore(dbQueue: whoopStore.registryWriter)
+        if ((try? registry.activeDeviceId()) ?? nil) == HealthPlatformDevice.appleWatch { return }
         let now = Date()
         guard let fromDate = Calendar.current.date(byAdding: .day, value: -days, to: now) else { return }
         let fromTs = Int(fromDate.timeIntervalSince1970)
         let nowTs = Int(now.timeIntervalSince1970)
+        let changes = try await whoopStore.pendingHealthExports()
+        let sleepFrom = max(0, fromTs - 2 * 86_400)
 
         // Sleep sessions drive both the sleep write and the vitals' wake-time stamps: computed
         // sessions (deviceId + "-noop") first, imported rows override on startTs collision — the
         // same source precedence as the dailies union below and IntelligenceEngine's sleep reads.
-        let computedSleeps = (try? await whoopStore.sleepSessions(deviceId: computedDeviceId, from: fromTs, to: nowTs, limit: 200)) ?? []
-        let importedSleeps = (try? await whoopStore.sleepSessions(deviceId: noopDeviceId, from: fromTs, to: nowTs, limit: 200)) ?? []
-        var sleepsByStart: [Int: CachedSleepSession] = [:]
-        for s in computedSleeps { sleepsByStart[s.startTs] = s }
-        for s in importedSleeps { sleepsByStart[s.startTs] = s }
+        //
+        // Read a day WIDER than the window this pass owns (#54). A night the detector split on a
+        // mid-night wake is exported as ONE entry keyed by its FIRST fragment's start, and the lower
+        // bound moves with the clock: a pass that ran while it sat between two fragments of one night
+        // read the second half alone, planned it as a night of its own under its own key, and wrote a
+        // second copy of that half into Health beside the whole night already there — permanently, since
+        // the next pass had both starts below the bound. Reading the night whole is what stops the
+        // second copy being written; `writeSleep` then writes only the entries this window owns.
+        let allSleeps = try await repo.healthExportSleeps(
+            from: max(0, sleepFrom - HealthWriteback.sleepReadLeadSeconds), to: nowTs)
+        let sleepsByStart = Dictionary(uniqueKeysWithValues: allSleeps.map { ($0.startTs, $0) })
+        let selectedComputedStarts = Set(allSleeps.filter { $0.deviceId?.hasSuffix("-noop") == true }.map(\.startTs))
         // A night the strap may still be recording is held back, with its day's vitals, until it closes
         // (`HealthWriteback.nightIsStillOpen`).
         // The strap's own heart rate, the same stream the HR write reads, so an Apple Watch still recording
         // cannot make a strap night that stopped at its sync frontier look finished.
-        let newestHeartRateTs = (try? await whoopStore.hrFingerprint(deviceId: noopDeviceId, from: nowTs - 2 * 86_400,
-                                                                     to: nowTs).maxTs) ?? 0
-        let openStarts = Set(computedSleeps.filter {
-            HealthWriteback.nightIsStillOpen(endTs: $0.endTs, newestHeartRateTs: newestHeartRateTs, now: nowTs)
-        }.map(\.startTs))
+        let newestHeartRateTs = try await repo.healthExportHeartRate(from: nowTs - 2 * 86_400, to: nowTs).last?.ts ?? 0
+        let openStarts = Set(selectedComputedStarts.filter { start in
+            guard let session = sleepsByStart[start] else { return false }
+            return HealthWriteback.nightIsStillOpen(endTs: session.endTs,
+                                                     newestHeartRateTs: newestHeartRateTs,
+                                                     now: nowTs)
+        })
         let sessions = sleepsByStart.keys.sorted().filter { !openStarts.contains($0) }.map { sleepsByStart[$0]! }
-        let openDays = Set(computedSleeps.filter { openStarts.contains($0.startTs) }
+        let openDays = Set(openStarts.compactMap { sleepsByStart[$0] }
             .map { HealthKitBridge.dayString(Date(timeIntervalSince1970: TimeInterval($0.endTs))) })
 
         var firstError: Error?
-        func attempt(_ op: () async throws -> Void) async {
-            do { try await op() } catch { if firstError == nil { firstError = error } }
+        var reportEntries: [HealthWritebackReport.Entry] = []
+        // A kind switched off is skipped whole, so what it still owes stays pending until it is switched on again.
+        func attempt(_ id: String, _ kind: HealthWriteKind?, types: [HKObjectType],
+                     onlyWhatChanged: Bool = false, _ op: () async throws -> Int) async {
+            guard auth == .authorized, kind?.isOn() ?? true else { return }
+            let authorized = types.filter { store.authorizationStatus(for: $0) == .sharingAuthorized }.count
+            // `onlyWhatChanged`: a writer that counts changes answers 0 while its data is already in Health;
+            // the others count everything they hold, so their 0 means there is none.
+            let nothing = onlyWhatChanged && authorized > 0
+                ? String(localized: "Nothing new") : String(localized: "No data")
+            do {
+                let count: Int
+                do { count = try await op() } catch where WhoopStore.isBusy(error) {
+                    // Another writer held the database past its busy timeout, as an import or the first
+                    // analysis after Apple Health was switched on can (#88). Every writer here is
+                    // idempotent, so the same kind once more after a pause is safe.
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    count = try await op()
+                }
+                reportEntries.append(.init(id: id, count: count,
+                                           authorizedTypes: authorized, totalTypes: types.count,
+                                           detail: count == 0 ? nothing : String(localized: "Saved")))
+            } catch let failed as HeartbeatNightsFailed {
+                reportEntries.append(.init(id: id, count: failed.written,
+                                           authorizedTypes: authorized, totalTypes: types.count,
+                                           detail: failed.localizedDescription))
+            } catch {
+                reportEntries.append(.init(id: id, count: 0,
+                                           authorizedTypes: authorized, totalTypes: types.count,
+                                           detail: error.localizedDescription))
+                if firstError == nil { firstError = error }
+            }
         }
-        // #1503: one-off sweep to clear records stranded under the OLD device-id-keyed scheme.
-        // The old keys embedded the active strap id (`noop:<deviceId>:<kind>:<identity>`), which
-        // became unreachable after a re-pair. The new keys drop the id segment, so the normal
-        // delete-then-write can never find the old records. This sweep deletes ALL of our prior
-        // records in the write-back window by `HKSource.default()` + date range (the same pattern
-        // the HR path uses), then the normal writes re-add them under the new keys. Runs once,
-        // gated by a UserDefaults flag, BEFORE the new-key writes so nothing is lost.
-        await attempt { try await migrateStrandedHealthRecords(fromTs: fromTs, nowTs: nowTs) }
-        await attempt { try await writeVitals(whoopStore: whoopStore, days: days, sessions: sessions, holdingDays: openDays) }
-        await attempt { try await writeSleep(sessions: sessions) }
-        await attempt { try await writeHeartRate(fromTs: fromTs, nowTs: nowTs) }
-        await attempt { try await writeWorkouts(whoopStore: whoopStore, fromTs: fromTs, toTs: nowTs) }
+        let vitalTypes: [HKObjectType] = [
+            HKQuantityType.quantityType(forIdentifier: .restingHeartRate),
+            HKQuantityType.quantityType(forIdentifier: .heartRateVariabilitySDNN),
+            HKQuantityType.quantityType(forIdentifier: .oxygenSaturation),
+            HKQuantityType.quantityType(forIdentifier: .respiratoryRate),
+        ].compactMap { $0 }
+        await attempt("Vitals", .vitals, types: vitalTypes) {
+            let recent = try await writeVitals(whoopStore: whoopStore, fromDay: Self.dayString(fromDate), toDay: Self.dayString(now), sessions: sessions, holdingDays: openDays)
+            guard let change = changes.first(where: { $0.kind == "vitals" }) else { return recent }
+            let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd"
+            formatter.locale = Locale(identifier: "en_US_POSIX"); formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            let lo = formatter.string(from: Date(timeIntervalSince1970: Double(change.fromTs)))
+            let hi = formatter.string(from: Date(timeIntervalSince1970: Double(change.toTs)))
+            guard let firstDay = Self.date(from: lo), let lastDay = Self.date(from: hi) else { throw CocoaError(.fileReadUnknown) }
+            let historySleeps = try await repo.healthExportSleeps(from: Int(firstDay.timeIntervalSince1970) - 2 * 86_400, to: Int(lastDay.timeIntervalSince1970) + 86_400)
+            let historical = try await writeVitals(whoopStore: whoopStore, fromDay: lo, toDay: hi, sessions: historySleeps, holdingDays: openDays)
+            if vitalTypes.allSatisfy({ store.authorizationStatus(for: $0) == .sharingAuthorized }), openDays.allSatisfy({ $0 < lo || $0 > hi }) {
+                try await whoopStore.acknowledgeHealthExport(change)
+            }
+            return recent + historical
+        }
+        for kind in ["weight", "waist"] {
+            let id: HKQuantityTypeIdentifier = kind == "weight" ? .bodyMass : .waistCircumference
+            await attempt(kind == "weight" ? "Weight" : "Waist", kind == "weight" ? .weight : nil, types: [HKQuantityType.quantityType(forIdentifier: id)].compactMap { $0 }, onlyWhatChanged: kind == "weight") {
+                let change = changes.first { $0.kind == kind }
+                let count = try await writeBodyMeasurements(kind: kind, change: change, whoopStore: whoopStore, fromTs: fromTs, toTs: nowTs)
+                if let change, let type = HKQuantityType.quantityType(forIdentifier: id),
+                   store.authorizationStatus(for: type) == .sharingAuthorized,
+                   kind != "waist" || UserDefaults.standard.bool(forKey: Self.waistWriteEnabledKey) {
+                    try await whoopStore.acknowledgeHealthExport(change)
+                }
+                return count + (kind == "weight" ? try await flushPendingProfileWeights() : 0)
+            }
+        }
+        await attempt("Sleep", .sleep, types: [HKObjectType.categoryType(forIdentifier: .sleepAnalysis)].compactMap { $0 }) {
+            let count = try await writeSleep(sessions: sessions, whoopStore: whoopStore, fromTs: sleepFrom, toTs: nowTs, holdingStarts: openStarts)
+            guard let change = changes.first(where: { $0.kind == "sleep" }) else { return count }
+            let lo = max(0, change.fromTs - 2 * 86_400), hi = min(nowTs, change.toTs + 2 * 86_400)
+            var historical = 0
+            if lo < sleepFrom {
+                // A day wider on BOTH sides, for the reason above (#54): at the upper bound a night whose
+                // first fragment fell inside the window and whose second did not was planned from the
+                // first alone, and the sweep then removed the second half's stages from Health.
+                let history = try await repo.healthExportSleeps(
+                    from: max(0, lo - HealthWriteback.sleepReadLeadSeconds),
+                    to: hi + HealthWriteback.sleepReadLeadSeconds)
+                historical = try await writeSleep(sessions: history.filter { !openStarts.contains($0.startTs) },
+                    whoopStore: whoopStore, fromTs: lo, toTs: hi, holdingStarts: openStarts)
+            }
+            if store.authorizationStatus(for: HKObjectType.categoryType(forIdentifier: .sleepAnalysis)!) == .sharingAuthorized,
+               openStarts.allSatisfy({ $0 < lo || $0 > hi }) { try await whoopStore.acknowledgeHealthExport(change) }
+            return count + historical + (try await retireUntimedSleepOnce(whoopStore: whoopStore, before: sleepFrom, openStarts: openStarts))
+        }
+        await attempt("Beat-to-beat", .vitals, types: [HKSeriesType.heartbeat()], onlyWhatChanged: true) {
+            try await writeHeartbeats(whoopStore: whoopStore, sessions: sessions, fromTs: sleepFrom, toTs: nowTs)
+        }
+        await attempt("Heart rate", .heartRate, types: [HKQuantityType.quantityType(forIdentifier: .heartRate)].compactMap { $0 }) {
+            let change = changes.first { $0.kind == "heartRate" }
+            var current = try await writeHeartRate(whoopStore: whoopStore, fromTs: fromTs, nowTs: nowTs)
+            if let change {
+                current += try await writeHeartRate(whoopStore: whoopStore, fromTs: change.fromTs,
+                    nowTs: min(nowTs, change.toTs / 60 * 60 + 60), forceFromTs: change.fromTs)
+            }
+            if let change, let type = HKQuantityType.quantityType(forIdentifier: .heartRate), store.authorizationStatus(for: type) == .sharingAuthorized { try await whoopStore.acknowledgeHealthExport(change) }
+            let migrated = try await continueHeartRateEncodingMigration(whoopStore: whoopStore)
+            return current + migrated
+        }
+        await attempt("Steps", .steps, types: [HKQuantityType.quantityType(forIdentifier: .stepCount)].compactMap { $0 }, onlyWhatChanged: true) {
+            try await writeSteps(whoopStore: whoopStore, fromTs: fromTs, nowTs: nowTs)
+        }
+        await attempt("Workouts", .workouts, types: [.workoutType()], onlyWhatChanged: true) {
+            // A correction of stored session energy further back than this pass (recipe AI-13) asks for
+            // the Health copies of those sessions to be rewritten too; reach back to it once.
+            let rewriteFrom = min(HealthWorkoutRewrite.pendingFrom ?? fromTs, fromTs)
+            var written = try await writeWorkouts(whoopStore: whoopStore, fromTs: rewriteFrom, toTs: nowTs)
+            if let change = changes.first(where: { $0.kind == "workouts" }), change.fromTs < rewriteFrom {
+                written += try await writeWorkouts(whoopStore: whoopStore, fromTs: change.fromTs, toTs: min(nowTs, change.toTs))
+            }
+            if store.authorizationStatus(for: .workoutType()) == .sharingAuthorized {
+                HealthWorkoutRewrite.complete(through: rewriteFrom)
+                if let change = changes.first(where: { $0.kind == "workouts" }) { try await whoopStore.acknowledgeHealthExport(change) }
+            }
+            return written
+        }
+        // Older nights the backfill gave up on stay visible once nothing retries them any more.
+        if let skipped = Self.heartbeatBackfill?.skipped, skipped > 0 {
+            reportEntries = reportEntries.map { entry in
+                guard entry.id == "Beat-to-beat" else { return entry }
+                return .init(id: entry.id, count: entry.count, authorizedTypes: entry.authorizedTypes,
+                             totalTypes: entry.totalTypes,
+                             detail: entry.detail + " · " + String(localized: "Older nights not written: \(skipped)"))
+            }
+        }
+        lastWritebackReport = .init(completedAt: Date(), entries: reportEntries)
         if let firstError { throw firstError }
     }
 
-    /// UserDefaults key for the #1503 stranded-records sweep completion set. Stores the set of
-    /// type ids whose sweep delete has SUCCEEDED, so a type that was unauthorized or whose delete
-    /// failed is retried on a later write-back run rather than abandoned. Per-type (not a single
-    /// boolean) because partial authorization is a supported state: a user who granted sleep but
-    /// declined workouts must still get the stranded workouts swept once they later grant workouts,
-    /// and a `deleteObjects` that threw must not read as "already done".
-    private static let strandedRecordsSweptKey = "hkStrandedRecordsSweptTypes.v1"
-
-    /// Stable type ids used in the per-type swept set. The quantity identifiers are the
-    /// `HKQuantityTypeIdentifier` raw values; sleep and workout use fixed labels so the set is
-    /// round-trippable through UserDefaults without depending on HealthKit type object identity.
-    private static let sleepSweepTypeId = "sleepAnalysis"
-    private static let workoutSweepTypeId = "workout"
-
-    /// One-off migration (#1503): delete ALL of our prior Apple Health records in the write-back
-    /// window that were written under the old device-id-keyed scheme. The old keys embedded the
-    /// active strap id, which became unreachable after a re-pair; the new keys drop the id segment.
-    /// This sweep uses `HKSource.default()` + date range (like the HR path) to reach records the
-    /// new key-based delete predicate can never find. Runs BEFORE the new-key writes so the fresh
-    /// batch re-adds everything under the stable keys.
-    ///
-    /// Completion is tracked PER-TYPE (not a single boolean): a type is marked swept only when its
-    /// `deleteObjects` call returned a result (succeeded, even if it deleted zero records). A type
-    /// that was unauthorized or whose delete threw is left un-swept, so a later authorization grant
-    /// or a successful retry finishes the migration instead of abandoning the stranded records.
-    /// The decision helpers live in `HealthWriteback` so they are unit-tested without HealthKit.
-    private func migrateStrandedHealthRecords(fromTs: Int, nowTs: Int) async throws {
-        let defaults = UserDefaults.standard
-        let swept: Set<String> = Set(defaults.stringArray(forKey: Self.strandedRecordsSweptKey) ?? [])
-        let bySource = HKQuery.predicateForObjects(from: HKSource.default())
-        let byDate = HKQuery.predicateForSamples(
-            withStart: Date(timeIntervalSince1970: TimeInterval(fromTs)),
-            end: Date(timeIntervalSince1970: TimeInterval(nowTs) + 60),
-            options: [])
-        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [bySource, byDate])
-        var succeededThisRun: Set<String> = []
-        // Vitals: each quantity type that carried an id-keyed external UUID.
-        for id in Self.quantityWriteIds {
-            let typeId = id.rawValue
-            guard !swept.contains(typeId),
-                  let type = HKQuantityType.quantityType(forIdentifier: id),
-                  store.authorizationStatus(for: type) == .sharingAuthorized else { continue }
-            // `try?` returns nil on throw — a failure is NOT recorded as swept, so it retries next run.
-            if (try? await store.deleteObjects(of: type, predicate: pred)) != nil {
-                succeededThisRun.insert(typeId)
-            }
-        }
-        // Sleep.
-        if !swept.contains(Self.sleepSweepTypeId),
-           let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
-           store.authorizationStatus(for: sleep) == .sharingAuthorized {
-            if (try? await store.deleteObjects(of: sleep, predicate: pred)) != nil {
-                succeededThisRun.insert(Self.sleepSweepTypeId)
-            }
-        }
-        // Workouts.
-        if !swept.contains(Self.workoutSweepTypeId),
-           store.authorizationStatus(for: .workoutType()) == .sharingAuthorized {
-            if (try? await store.deleteObjects(of: .workoutType(), predicate: pred)) != nil {
-                succeededThisRun.insert(Self.workoutSweepTypeId)
-            }
-        }
-        // Persist only the types that actually succeeded this run; the rest stay pending.
-        if !succeededThisRun.isEmpty {
-            let updated = HealthWriteback.strandedSweepResult(swept: swept, succeededThisRun: succeededThisRun)
-            defaults.set(Array(updated), forKey: Self.strandedRecordsSweptKey)
-        }
-    }
-
-    /// The nightly vitals write (the original write-back), now stamped at the day's wake time when
-    /// that day has a sleep session — a real timestamp inside the night the value describes, instead
-    /// of a fabricated noon. Keys are unchanged, so re-stamped samples replace their noon ancestors.
-    private func writeVitals(whoopStore: WhoopStore, days: Int, sessions: [CachedSleepSession],
-                             holdingDays: Set<String> = []) async throws {
+    /// Export the same retained-device union used by the dashboard.
+    private func writeVitals(whoopStore: WhoopStore, fromDay: String, toDay: String,
+                             sessions: [CachedSleepSession],
+                             holdingDays: Set<String> = []) async throws -> Int {
         let cal = Calendar.current
-        let to = HealthKitBridge.dayString(Date())
-        guard let fromDate = cal.date(byAdding: .day, value: -days, to: Date()) else { return }
-        let from = HealthKitBridge.dayString(fromDate)
+        let to = toDay
+        let from = fromDay
 
-        // day (of wake) → wake instant. Ascending session order means the latest wake of a day wins,
-        // matching collectSleep's end-date day attribution.
-        var wakeByDay: [String: Date] = [:]
-        for s in sessions where s.endTs > s.effectiveStartTs {
-            let wake = Date(timeIntervalSince1970: TimeInterval(s.endTs))
-            wakeByDay[HealthKitBridge.dayString(wake)] = wake
+        // day (of wake) → mid-night instant of that day's longest bridged night, attributed by wake like
+        // collectSleep's end-date attribution, from the same night plan the sleep write exports.
+        let instantByDay = HealthWriteback.vitalsInstantByDay(Self.sleepPlan(sessions: sessions)) {
+            HealthKitBridge.dayString(Date(timeIntervalSince1970: TimeInterval($0)))
         }
-        // Read NOOP's COMPUTED dailies (deviceId + "-noop"), which is the only place a strap-only
-        // user's recovery/HRV/RHR/SpO₂/resp lives, then union with any imported `noopDeviceId` rows so
-        // a user who ALSO imported a WHOOP export still gets the imported values. Imported overrides
-        // computed per day, matching the dashboard's source precedence.
-        let computed = (try? await whoopStore.dailyMetrics(deviceId: computedDeviceId, from: from, to: to)) ?? []
-        let imported = (try? await whoopStore.dailyMetrics(deviceId: noopDeviceId, from: from, to: to)) ?? []
-        var byDay: [String: DailyMetric] = [:]
-        for r in computed { byDay[r.day] = r }   // computed first
-        // Imported overrides, EXCEPT for a field the importer cannot populate. See HealthExportMerge: a
-        // CSV carries no raw R-R, so an imported row never has `avgSdnn`, and replacing the row wholesale
-        // threw away a computed SDNN that was already correct. The export then fell back to `avgHrv`
-        // (RMSSD for a strap row) under the SDNN type, turning a right value into a wrong one on every day
-        // an import happened to cover (#2264).
-        for r in imported { byDay[r.day] = HealthExportMerge.merged(computed: byDay[r.day], imported: r) }
-        let rows = byDay.keys.sorted().filter { !holdingDays.contains($0) }.map { byDay[$0]! }
+        let rows = try await repo.healthExportDailies(from: from, to: to).filter { !holdingDays.contains($0.day) }
 
+        // HealthKit's HRV identifier is SDNN, while DailyMetric.avgHrv is NOOP's RMSSD. The SDNN this
+        // exports is `DailyMetric.avgSdnn`, computed and stored by the analytics pass; nothing is
+        // recomputed here. This used to derive its own whole-night SDNN from the longest sleep block,
+        // which was the right REFUSAL (untrustworthy R-R spread is rejected) applied to the wrong
+        // QUANTITY — see the export site below.
         struct Candidate { let type: HKQuantityType; let key: String; let sample: HKQuantitySample }
         var candidates: [Candidate] = []
-        func add(_ id: HKQuantityTypeIdentifier, _ unit: HKUnit, _ value: Double, _ day: String, _ at: Date) {
+        func add(_ id: HKQuantityTypeIdentifier, _ unit: HKUnit, _ value: Double, _ day: String,
+                 _ at: Date, algorithmVersion: Int? = nil) {
             guard let type = HKQuantityType.quantityType(forIdentifier: id),
                   store.authorizationStatus(for: type) == .sharingAuthorized else { return }
             // #1503: the key carries NO device-id segment. The previous scheme embedded the active
             // strap id, which is not durable — a re-pair changed it and stranded every prior record
-            // in Apple Health as unreachable duplicates. The natural key (`noop:<metric>:<day>`)
-            // matches the Android twin and is stable across strap lifecycle changes.
+            // in Apple Health as unreachable duplicates. The natural key (`noop:<metric>:<day>`) is
+            // stable across strap lifecycle changes.
             let key = HealthWriteback.appleHealthVitalKey(metricId: id.rawValue, day: day)
+            // The origin marker stays beside the key: `isNoopAuthored` reads it to keep our own
+            // write-backs out of the workouts/vitals we later READ from Apple Health, and the key
+            // change must not quietly reopen that loop.
+            var metadata: [String: Any] = [HKMetadataKeyExternalUUID: key,
+                                           Self.originMetadataKey: Self.originMetadataValue]
+            if let algorithmVersion {
+                metadata[HKMetadataKeyAlgorithmVersion] = NSNumber(value: algorithmVersion)
+            }
             let sample = HKQuantitySample(
                 type: type,
                 quantity: .init(unit: unit, doubleValue: value),
                 start: at, end: at,
-                metadata: [HKMetadataKeyExternalUUID: key]
+                metadata: metadata
             )
             candidates.append(Candidate(type: type, key: key, sample: sample))
         }
-        // Keys of OUR earlier samples to delete with no replacement: a value this build no longer writes
-        // must not survive from a build that did.
-        var retracted: [HKQuantityType: [String]] = [:]
-        func retract(_ id: HKQuantityTypeIdentifier, _ day: String) {
-            guard let type = HKQuantityType.quantityType(forIdentifier: id),
-                  store.authorizationStatus(for: type) == .sharingAuthorized else { return }
-            retracted[type, default: []].append(HealthWriteback.appleHealthVitalKey(metricId: id.rawValue, day: day))
-        }
-
         for row in rows {
             guard let date = HealthKitBridge.date(from: row.day) else { continue }
             let noon = cal.date(bySettingHour: 12, minute: 0, second: 0, of: date) ?? date
-            let at = wakeByDay[row.day] ?? noon
+            let at = instantByDay[row.day].map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? noon
             if let rhr = row.restingHr {
                 add(.restingHeartRate, HKUnit.count().unitDivided(by: .minute()), Double(rhr), row.day, at)
             }
-            // Export only the GENUINE SDNN (v31). `avgSdnn` is the 5-min SDNN index, deliberately
-            // window-matched to Apple's own short-window SDNN samples so the written values sit consistently
-            // in the user's Health SDNN history (a whole-night SD would land 2-3× high).
-            //
-            // No `avgHrv` fallback (#2264). Every row here is a strap-computed or WHOOP-imported daily (rows
-            // imported FROM Apple Health live under `appleDeviceId` and are never read back out), so `avgHrv` is always
-            // RMSSD — a different magnitude that HealthKit has no type for. Writing it under
-            // `.heartRateVariabilitySDNN` put a step into the series that no physiology produced, and a
-            // Health reader that scores off SDNN took it at face value. A night without an SDNN (not yet
-            // re-scored from raw R-R, or a summary-only source such as Oura) exports no HRV instead, and any
-            // mislabelled sample an earlier build wrote for that day is retracted.
+            // Export the persisted 5-min SDNN INDEX (`avgSdnn`), never `avgHrv`: HealthKit's single HRV
+            // field IS SDNN, and NOOP's `avgHrv` is RMSSD, so writing that here mislabels it. The index
+            // rather than a whole-night SD because Apple's own SDNN samples are short-window — see the
+            // derivation in `AnalyticsEngine`, where a whole-night SD is shown to read 2-3× high. A row
+            // without one exports no HRV at all; a wrong number in the user's Health history is worse
+            // than a gap. (This replaces an export-time whole-night recomputation that had the same
+            // mislabelling problem upstream ryanbr/noop fixed in #1334.) A night without an SDNN also
+            // retracts any sample an earlier build wrote for that day (#2264).
             if let sdnn = row.avgSdnn {
-                add(.heartRateVariabilitySDNN, .secondUnit(with: .milli), sdnn, row.day, at)
-            } else {
-                retract(.heartRateVariabilitySDNN, row.day)
+                add(.heartRateVariabilitySDNN, .secondUnit(with: .milli), sdnn, row.day, at,
+                    algorithmVersion: 1)
             }
             // DELIBERATELY NOT EXPORTED while `exportsSpo2ToHealthKit` is false — see the constant.
             if HealthKitBridge.exportsSpo2ToHealthKit, let spo2 = row.spo2Pct {
@@ -1078,45 +1817,175 @@ final class HealthKitBridge: ObservableObject {
                 add(.respiratoryRate, HKUnit.count().unitDivided(by: .minute()), rr, row.day, at)
             }
         }
-        guard !candidates.isEmpty || !retracted.isEmpty else { return }
+        // The one-time RMSSD→SDNN semantic migration used to live HERE, and deleted every NOOP-authored
+        // sample of this type across ALL dates before writing this pass's candidates. That is a
+        // data-loss shape: the delete was unbounded while `rows` above spans only the recent window (14 days by
+        // default, and every caller uses the default), so a multi-year Apple Health HRV series
+        // collapsed to the last two weeks on the first launch after the upgrade. It also blocked the
+        // launch path, because this `await` runs inside the scenePhase == .active task.
+        //
+        // It now lives in `replaceOwnHrvWindow` below, which deletes exactly the days it rewrites in
+        // that chunk, and is driven by an explicit user action rather than a launch side effect.
+        // Regular write-back remains scoped to the recent days, using persistent sync versions.
+        // The explicit repair saves computable replacements before retiring observed legacy samples.
 
-        // Delete any of OUR prior samples that carry the same metadata keys, then write the fresh
-        // batch. Scoped to HKSource.default() so we never touch a sample written by another app
-        // that happens to use the same external UUID. Delete failures are non-fatal (e.g., nothing
-        // to delete on first run) — only the save throws.
-        let bySource = HKQuery.predicateForObjects(from: HKSource.default())
-        var keysByType = Dictionary(grouping: candidates, by: { $0.type }).mapValues { $0.map { $0.key } }
-        for (type, keys) in retracted { keysByType[type, default: []] += keys }
-        for (type, allKeys) in keysByType {
-            let keys = Array(Set(allKeys))
-            let byKey = HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
-                                                    allowedValues: keys)
-            let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [bySource, byKey])
-            _ = try? await self.store.deleteObjects(of: type, predicate: pred)
+        let count = try await HealthSampleWriter.save(candidates.map { $0.sample }, store: store, db: whoopStore)
+        guard let first = Self.date(from: from), let last = Self.date(from: to),
+              let end = cal.date(byAdding: .day, value: 1, to: last) else { throw CocoaError(.fileReadUnknown) }
+        for id in Self.quantityWriteIds {
+            guard let type = HKQuantityType.quantityType(forIdentifier: id),
+                  store.authorizationStatus(for: type) == .sharingAuthorized else { continue }
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                HKQuery.predicateForObjects(from: HKSource.default()),
+                HKQuery.predicateForSamples(withStart: first, end: end, options: [.strictStartDate])])
+            let existing = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store)
+            let keyed = existing.compactMap { sample -> (HKSample, String)? in
+                guard let raw = sample.metadata?[HKMetadataKeyExternalUUID] as? String else { return nil }
+                return (sample, HealthSampleWriter.canonicalExternalKey(raw))
+            }
+            let keys = HealthWriteback.retiredVitalKeys(existing: keyed.map { $0.1 },
+                keeping: Set(candidates.filter { $0.type == type }.map { $0.key }), metricId: id.rawValue,
+                fromDay: from, toDay: to, holdingDays: holdingDays)
+            let stale = keyed.filter { keys.contains($0.1) }.map { $0.0 }
+            if !stale.isEmpty { try await store.delete(stale); HealthSyncStats.recordDeleted(stale.count) }
+            try await whoopStore.invalidateHealthExports(ids: keys.map { type.identifier + "|" + $0 })
         }
-        guard !candidates.isEmpty else { return }
-        try await self.store.save(candidates.map { $0.sample })
+        return count
     }
 
-    /// Write each BRIDGED NIGHT (#364) as one `.inBed` sample plus one category sample per stage
-    /// segment (`deep → .asleepDeep`, `rem → .asleepREM`, `light → .asleepCore`, `wake → .awake`) —
-    /// the same shape Oura and Apple Watch write, so Health renders the full hypnogram. A night the
-    /// detector split on a brief mid-night wake exports as ONE entry whose gap is an explicit
-    /// `.awake` segment (grouped by `SleepStageTotals.bridgedNightGroups`, the SAME bridge the daily
-    /// totals score with, #561); naps never bridge and stay their own entries. Fragments whose
-    /// `stagesJSON` carries no timing (the legacy aggregate-minutes shapes) get one honest
-    /// `.asleepUnspecified` block instead of fabricated stage placement.
+    /// Writes the user's current PROFILE weight into Apple Health — the one write-back whose source is a
+    /// user edit, not strap-derived `WhoopStore` data, so it is deliberately NOT called from the periodic
+    /// `writeBack(whoopStore:days:)` sync loop like `writeVitals`/`writeSleep`/`writeHeartRate`/
+    /// `writeWorkouts` above. Triggered from `ProfileStore.weightKg` changing, wired in `StrandiOSApp.swift`.
+    /// Same dedup model as `writeVitals`: one sample per day, keyed `noop:<noopDeviceId>:bodyMass:<day>`,
+    /// persistent sync versions so repeated edits the same day replace rather than duplicate.
     ///
-    /// Dedup: every sample of a night carries `HKMetadataKeyExternalUUID =
-    /// noop:sleep:<startTs>` keyed by the group's EARLIEST fragment's immutable detected
-    /// onset (a user edit moves the span, never the key). The delete predicate carries EVERY
-    /// fragment's key, so a night previously written as two entries fully clears when it becomes
-    /// one; delete-then-write scoped to our own `HKSource`, like the vitals. The key carries NO
-    /// device-id segment (#1503): the active strap id is not durable, and embedding it stranded
-    /// every prior record as unreachable duplicates after a re-pair.
-    private func writeSleep(sessions: [CachedSleepSession]) async throws {
-        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
-              store.authorizationStatus(for: type) == .sharingAuthorized else { return }
+    /// The value of the last sample THIS app wrote is stamped in `lastSelfWrittenWeightKg` before the
+    /// save, so the `profile.$weightKg` publisher in `StrandiOSApp` can tell its own echo from a fresh
+    /// user edit. Without it, a weigh-in logged in NOOP for a PAST day (v42) would write correctly for
+    /// that day and then, via the profile update, write a second sample dated today.
+    private static let pendingProfileWeightsKey = "health.pendingProfileWeights.v1"
+
+    private func flushPendingProfileWeights() async throws -> Int {
+        guard !HealthConnectionPolicy.isDisconnected(), HealthWriteKind.weight.isOn(), let type = HKQuantityType.quantityType(forIdentifier: .bodyMass),
+              store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
+        let pending = UserDefaults.standard.dictionary(forKey: Self.pendingProfileWeightsKey) as? [String: Double] ?? [:]
+        for (day, kg) in pending.sorted(by: { $0.key < $1.key }) {
+            try await writeWeight(kg: kg, day: day)
+            var current = UserDefaults.standard.dictionary(forKey: Self.pendingProfileWeightsKey) as? [String: Double] ?? [:]
+            if current[day] == kg {
+                current.removeValue(forKey: day)
+                UserDefaults.standard.set(current, forKey: Self.pendingProfileWeightsKey)
+            }
+        }
+        return pending.count
+    }
+
+    func writeWeightReportingFailure(kg: Double, day: String = HealthKitBridge.dayString(Date())) async {
+        guard kg.isFinite, kg > 10, Self.date(from: day) != nil else { return }
+        var pending = UserDefaults.standard.dictionary(forKey: Self.pendingProfileWeightsKey) as? [String: Double] ?? [:]
+        pending[day] = kg
+        UserDefaults.standard.set(pending, forKey: Self.pendingProfileWeightsKey)
+        do { _ = try await flushPendingProfileWeights() }
+        catch { lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)") }
+    }
+
+    func writeWeight(kg: Double, day: String = HealthKitBridge.dayString(Date())) async throws {
+        guard kg > 10,
+              let type = HKQuantityType.quantityType(forIdentifier: .bodyMass),
+              store.authorizationStatus(for: type) == .sharingAuthorized,
+              let date = HealthKitBridge.date(from: day) else { return }
+        lastSelfWrittenWeightKg = kg
+        let cal = Calendar.current
+        let at = cal.date(bySettingHour: 12, minute: 0, second: 0, of: date) ?? date
+        let key = "noop:bodyMass:\(day)"
+        let sample = HKQuantitySample(
+            type: type,
+            quantity: .init(unit: .gramUnit(with: .kilo), doubleValue: kg),
+            start: at, end: at,
+            metadata: [HKMetadataKeyExternalUUID: key,
+                       Self.originMetadataKey: Self.originMetadataValue]
+        )
+        guard let db = await repo.storeHandle() else { throw CocoaError(.fileReadUnknown) }
+        _ = try await HealthSampleWriter.save([sample], store: store, db: db)
+    }
+
+    private func writeBodyMeasurements(kind: String, change: HealthSyncState.Change?, whoopStore: WhoopStore,
+                                       fromTs: Int, toTs: Int) async throws -> Int {
+        guard (kind != "weight" || change != nil),
+              kind != "waist" || UserDefaults.standard.bool(forKey: Self.waistWriteEnabledKey),
+              let type = HKQuantityType.quantityType(forIdentifier: kind == "weight" ? .bodyMass : .waistCircumference),
+              store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
+        let from = Self.dayString(Date(timeIntervalSince1970: Double(change?.fromTs ?? fromTs)))
+        let to = Self.dayString(Date(timeIntervalSince1970: Double(change?.toTs ?? toTs)))
+        let points = try await whoopStore.healthBodyMeasurements(kind: kind, from: from, to: to)
+        let prefix = kind == "weight" ? "noop:bodyMass:" : "noop:waist:"
+        let samples = points.compactMap { point -> HKQuantitySample? in
+            guard point.value.isFinite, point.value > (kind == "weight" ? 10 : 20),
+                  let date = Self.date(from: point.day) else { return nil }
+            let at = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: date) ?? date
+            return HKQuantitySample(type: type,
+                quantity: .init(unit: kind == "weight" ? .gramUnit(with: .kilo) : .meterUnit(with: .centi), doubleValue: point.value),
+                start: at, end: at, metadata: [HKMetadataKeyExternalUUID: prefix + point.day,
+                                             Self.originMetadataKey: Self.originMetadataValue])
+        }
+        let count = try await HealthSampleWriter.save(samples, store: store, db: whoopStore)
+        if let change {
+            let lo = Self.dayString(Date(timeIntervalSince1970: Double(change.fromTs)))
+            let hi = Self.dayString(Date(timeIntervalSince1970: Double(change.toTs)))
+            let expected = Set(samples.compactMap { $0.metadata?[HKMetadataKeyExternalUUID] as? String })
+            let prior = try await HealthSampleWriter.query(type: type, predicate: HKQuery.predicateForObjects(from: HKSource.default()), store: store)
+            let removed = prior.filter {
+                guard let raw = $0.metadata?[HKMetadataKeyExternalUUID] as? String else { return false }
+                let key = HealthSampleWriter.canonicalExternalKey(raw)
+                guard key.hasPrefix(prefix) else { return false }
+                let day = String(key.dropFirst(prefix.count))
+                return day >= lo && day <= hi && !expected.contains(key)
+            }
+            if !removed.isEmpty {
+                try await store.delete(removed)
+                HealthSyncStats.recordDeleted(removed.count)
+                try await whoopStore.invalidateHealthExports(ids: removed.compactMap { $0.metadata?[HKMetadataKeySyncIdentifier] as? String })
+            }
+        }
+        return count
+    }
+
+    /// Builds the same sleep samples sent to the versioned writer, without Health-store access.
+    static func sleepSamples(for entry: HealthWriteback.MergedSleepEntry) -> [HKCategorySample] {
+        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return [] }
+        let key = HealthWriteback.appleHealthSleepKey(startTs: entry.keyStartTs)
+        // HealthKit validates during construction, before save() can install the durable revision.
+        // This initial version is excluded from fingerprints and replaced by HealthSampleWriter.
+        let meta: [String: Any] = [HKMetadataKeyExternalUUID: key,
+                                  Self.originMetadataKey: Self.originMetadataValue,
+                                  HKMetadataKeySyncVersion: NSNumber(value: 1)]
+        var samples: [HKCategorySample] = []
+        samples.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
+                                       start: Date(timeIntervalSince1970: TimeInterval(entry.spanStart)),
+                                       end: Date(timeIntervalSince1970: TimeInterval(entry.spanEnd)),
+                                       metadata: meta.merging([HKMetadataKeySyncIdentifier: key + ":inBed"]) { _, new in new }))
+        for seg in entry.intervals {
+            let value: HKCategoryValueSleepAnalysis
+            switch seg.kind {
+            case .awake:       value = .awake
+            case .light:       value = .asleepCore
+            case .deep:        value = .asleepDeep
+            case .rem:         value = .asleepREM
+            case .unspecified: value = .asleepUnspecified
+            }
+            samples.append(HKCategorySample(
+                type: type, value: value.rawValue,
+                start: Date(timeIntervalSince1970: TimeInterval(seg.start)),
+                end: Date(timeIntervalSince1970: TimeInterval(seg.end)),
+                metadata: meta.merging([HKMetadataKeySyncIdentifier: key + ":stage:\(seg.start)"]) { _, new in new }))
+        }
+        return samples
+    }
+
+    /// The bridged nights (#364) the write-back exports, shared by the sleep write and the vitals stamps so
+    /// both describe the same night.
+    private static func sleepPlan(sessions: [CachedSleepSession]) -> [HealthWriteback.MergedSleepEntry] {
         let blocks = sessions.map { SleepStageTotals.NightBlock(start: $0.effectiveStartTs, end: $0.endTs) }
         let groups = SleepStageTotals.bridgedNightGroups(blocks, offsetSec: TimeZone.current.secondsFromGMT())
             .map { g in
@@ -1126,39 +1995,346 @@ final class HealthKitBridge: ObservableObject {
                                  endTs: s.endTs, stagesJSON: s.stagesJSON)
                 }
             }
+        return HealthWriteback.mergedSleepPlan(groups: groups)
+    }
+
+    /// Write each BRIDGED NIGHT (#364) as one `.inBed` sample plus one category sample per stage
+    /// segment (`deep → .asleepDeep`, `rem → .asleepREM`, `light → .asleepCore`, `wake → .awake`) —
+    /// the same shape Oura and Apple Watch write, so Health renders the full hypnogram. A night the
+    /// detector split on a brief mid-night wake exports as ONE entry whose gap is an explicit
+    /// `.awake` segment (grouped by `SleepStageTotals.bridgedNightGroups`, the SAME bridge the daily
+    /// totals score with, #561); naps never bridge and stay their own entries. Fragments whose
+    /// `stagesJSON` carries no timing (the legacy aggregate-minutes shapes, a WHOOP export's nights)
+    /// write no stage, and a night with no timed fragment is not written at all (#88): one asleep block
+    /// over its window counted every minute in bed as sleep.
+    ///
+    /// Each night has a stable detected-onset key; its in-bed span and stages have distinct sync ids.
+    /// Saved replacements precede removal of observed obsolete segments and merged-night fragments.
+    private func writeSleep(sessions: [CachedSleepSession], whoopStore: WhoopStore, fromTs: Int, toTs: Int, holdingStarts: Set<Int> = []) async throws -> Int {
+        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+              store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
+        // Only the nights this window OWNS are written (#54); every night's keys are claimed either way,
+        // so the sweep below cannot orphan a legacy per-fragment sample. The sessions were read a day
+        // wider (`sleepReadLeadSeconds`) so a bridged night is never planned from half of itself.
+        let plan = Self.sleepPlan(sessions: sessions)
+        let owned = HealthWriteback.sleepEntriesOwned(plan, fromTs: fromTs, toTs: toTs)
+        // A night with no timed stage is written as nothing (#88), so it claims no key either: its old
+        // samples, flattened into one asleep block, are swept below like any other night that left.
+        let untimedKeys = Set(plan.filter { !$0.timed }.flatMap { $0.allKeyStartTs.map { HealthWriteback.appleHealthSleepKey(startTs: $0) } })
+        let keys = owned.claimedKeys.filter { !untimedKeys.contains($0) }
         var samples: [HKCategorySample] = []
-        var keys: [String] = []
-        for entry in HealthWriteback.mergedSleepPlan(groups: groups) {
-            let key = HealthWriteback.appleHealthSleepKey(startTs: entry.keyStartTs)
-            let meta = [HKMetadataKeyExternalUUID: key]
-            keys.append(contentsOf: entry.allKeyStartTs.map { HealthWriteback.appleHealthSleepKey(startTs: $0) })
-            samples.append(HKCategorySample(type: type, value: HKCategoryValueSleepAnalysis.inBed.rawValue,
-                                            start: Date(timeIntervalSince1970: TimeInterval(entry.spanStart)),
-                                            end: Date(timeIntervalSince1970: TimeInterval(entry.spanEnd)),
-                                            metadata: meta))
-            for seg in entry.intervals {
-                let value: HKCategoryValueSleepAnalysis
-                switch seg.kind {
-                case .awake:       value = .awake
-                case .light:       value = .asleepCore
-                case .deep:        value = .asleepDeep
-                case .rem:         value = .asleepREM
-                case .unspecified: value = .asleepUnspecified
+        for entry in owned.write where entry.timed {
+            samples.append(contentsOf: Self.sleepSamples(for: entry))
+        }
+        let count = try await HealthSampleWriter.save(samples, store: store, db: whoopStore)
+        let expected = Set(samples.compactMap { ($0.metadata?[HKMetadataKeySyncIdentifier] as? String).map { type.identifier + "|" + $0 } })
+        let predicate = HKQuery.predicateForObjects(from: HKSource.default())
+        let written = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store)
+        // Every stage sample NOOP ever wrote, walked off the main thread.
+        let stale = await Task.detached(priority: .utility) {
+            written.filter { sample in
+                guard let rawKey = sample.metadata?[HKMetadataKeyExternalUUID] as? String else { return false }
+                let key = HealthSampleWriter.canonicalExternalKey(rawKey)
+                guard key.hasPrefix("noop:sleep:"), let start = Int(key.dropFirst("noop:sleep:".count)),
+                      start >= fromTs, start <= toTs, !holdingStarts.contains(start) else { return false }
+                if let syncId = sample.metadata?[HKMetadataKeySyncIdentifier] as? String { return !expected.contains(syncId) }
+                return !keys.contains(key)
+            }
+        }.value
+        if !stale.isEmpty {
+            try await store.delete(stale)
+            HealthSyncStats.recordDeleted(stale.count)
+            try await whoopStore.invalidateHealthExports(ids: stale.compactMap { $0.metadata?[HKMetadataKeySyncIdentifier] as? String })
+        }
+        return count
+    }
+
+    /// Set once the nights written before #88 as one asleep block have been looked for over the whole history.
+    private static let untimedSleepRetiredKey = "hkSleepUntimedRetired.v1"
+
+    /// Once per install: plans every night before this pass's window again, so the sweep in `writeSleep`
+    /// removes the nights an earlier version wrote as one asleep block over their whole time in bed
+    /// (#88, WHOOP-export nights carry stage minutes but no times). An unchanged night is not saved
+    /// again (`HealthSampleWriter` skips a committed identical payload). Marked done only after it ran
+    /// with sleep sharing allowed, so a pass that could not write retries next time.
+    private func retireUntimedSleepOnce(whoopStore: WhoopStore, before sleepFrom: Int, openStarts: Set<Int>) async throws -> Int {
+        guard !UserDefaults.standard.bool(forKey: Self.untimedSleepRetiredKey),
+              let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+              store.authorizationStatus(for: type) == .sharingAuthorized,
+              sleepFrom > 0 else { return 0 }
+        let history = try await repo.healthExportSleeps(from: 0, to: sleepFrom + HealthWriteback.sleepReadLeadSeconds)
+        let written = try await writeSleep(sessions: history.filter { !openStarts.contains($0.startTs) },
+                                           whoopStore: whoopStore, fromTs: 0, toTs: sleepFrom - 1,
+                                           holdingStarts: openStarts)
+        UserDefaults.standard.set(true, forKey: Self.untimedSleepRetiredKey)
+        return written
+    }
+
+    /// UserDefaults key for the fingerprint of each night's heartbeat series as last written, keyed by
+    /// `HealthWriteback.appleHealthHeartbeatKey`.
+    private static let heartbeatWrittenKey = "hkHeartbeatWritten.v1"
+
+    /// Write each finished night's R-R intervals as heartbeat series (`HKHeartbeatSeriesSample`), the
+    /// beat-to-beat data a reader computes its own HRV from. A single nightly SDNN sample gives such a
+    /// reader nothing to compute from: Bevel's Recovery, for one, reads HRV from beat-to-beat measurements
+    /// inside the sleep window.
+    ///
+    /// The beats are the ones every R-R consumer reads (`WhoopStore.rrIntervals`, the per-segment path
+    /// choice), cut into five-minute segments, and only the segments that clear
+    /// `HRVAnalyzer.exportableBeatSegments` are written, so no reader is handed intervals NOOP would refuse
+    /// to compute the same statistic from. A night is rewritten only when its fingerprint moves and cleared
+    /// when nothing of it is exportable any more. Series are immutable, so a rewrite saves the night's
+    /// new ones first and removes the old once they are all in; the fingerprint is recorded only after
+    /// that, so a failure mid-night retries. A night that fails does not stop the others. Then a few of the
+    /// older nights of the one-time backfill follow. Returns the number of series written.
+    ///
+    /// Adopted from Iskrata/noop (cfd61587), with the trust gate moved from the whole night to each segment.
+    private func writeHeartbeats(whoopStore: WhoopStore, sessions: [CachedSleepSession],
+                                 fromTs: Int, toTs: Int) async throws -> Int {
+        let type = HKSeriesType.heartbeat()
+        guard store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
+        var nights: [(key: String, fingerprint: String?)] = []
+        var beatsByKey: [String: (ts: [Int], rr: [Int])] = [:]
+        // Only whole nights of this window (`sleepEntriesOwned`), as the sleep write does.
+        let owned = HealthWriteback.sleepEntriesOwned(Self.sleepPlan(sessions: sessions), fromTs: fromTs, toTs: toTs)
+        for entry in owned.write where entry.spanEnd > entry.spanStart {
+            let key = HealthWriteback.appleHealthHeartbeatKey(startTs: entry.keyStartTs)
+            guard let beats = try await exportableBeats(entry, whoopStore: whoopStore) else {
+                nights.append((key, nil))
+                continue
+            }
+            nights.append((key, HealthWriteback.heartbeatFingerprint(tsSec: beats.ts, rrMs: beats.rr)))
+            beatsByKey[key] = beats
+        }
+        let written = UserDefaults.standard.dictionary(forKey: Self.heartbeatWrittenKey) as? [String: String] ?? [:]
+        let plan = HealthWriteback.heartbeatSyncPlan(nights: nights, written: written)
+        // A night still owed a clear or a rewrite keeps its old entry until that work succeeds, so a failed
+        // delete is retried on the next pass instead of being forgotten with the series left in Health.
+        var record = plan.kept
+        for key in plan.clear + plan.rewrite.map(\.key) { record[key] = written[key] }
+        UserDefaults.standard.set(record, forKey: Self.heartbeatWrittenKey)
+
+        var count = 0
+        var failures = HeartbeatNightsFailed()
+        for key in plan.clear {
+            do {
+                try await deleteHeartbeats(heartbeatSeries(key: key))
+                record[key] = nil
+                UserDefaults.standard.set(record, forKey: Self.heartbeatWrittenKey)
+            } catch { try failures.add(error, locked: !protectedDataAvailable) }
+        }
+        for night in plan.rewrite {
+            guard let beats = beatsByKey[night.key] else { continue }
+            do {
+                count += try await replaceHeartbeats(key: night.key, beats: beats)
+                record[night.key] = night.fingerprint
+                UserDefaults.standard.set(record, forKey: Self.heartbeatWrittenKey)
+            } catch { try failures.add(error, locked: !protectedDataAvailable) }
+        }
+        count += try await backfillHeartbeats(whoopStore: whoopStore, windowFromTs: fromTs, failures: &failures)
+        failures.written = count
+        if failures.nights > 0 { throw failures }
+        return count
+    }
+
+    /// Nights whose beat-to-beat data could not be written. Every other night was, so the pass as a whole
+    /// succeeded: the diagnostics name it and the sync carries on.
+    struct HeartbeatNightsFailed: LocalizedError {
+        var nights = 0
+        var written = 0
+        var firstMessage = ""
+
+        /// A locked store or a cancelled task is not about one night, so it ends the whole write.
+        mutating func add(_ error: Error, locked: Bool) throws {
+            if error is CancellationError || HealthKitBridge.isLockedStoreFailure(error, protectedDataAvailable: !locked) {
+                throw error
+            }
+            nights += 1
+            if firstMessage.isEmpty { firstMessage = error.localizedDescription }
+        }
+
+        var errorDescription: String? {
+            String(localized: "Nights not written: \(nights)") + " · " + firstMessage
+        }
+    }
+
+    /// The beats of a night that may leave NOOP, nil when there are none.
+    private func exportableBeats(_ entry: HealthWriteback.MergedSleepEntry,
+                                 whoopStore: WhoopStore) async throws -> (ts: [Int], rr: [Int])? {
+        let rows = try await whoopStore.rrIntervals(deviceId: noopDeviceId, from: entry.spanStart,
+                                                    to: entry.spanEnd, limit: StreamReadCap.rr)
+        // The beat filter runs over a whole night of R-R, off the main thread.
+        let beats = await Task.detached(priority: .utility) { () -> (ts: [Int], rr: [Int])? in
+            let kept = HRVAnalyzer.exportableBeatSegments(rows).flatMap { $0 }
+            return kept.isEmpty ? nil : (kept.map(\.ts), kept.map(\.rrMs))
+        }.value
+        return beats
+    }
+
+    private func heartbeatSeries(key: String) async throws -> [HKSample] {
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: HKSource.default()),
+            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID, allowedValues: [key])])
+        return try await HealthSampleWriter.query(type: HKSeriesType.heartbeat(), predicate: predicate, store: store)
+    }
+
+    private func deleteHeartbeats(_ samples: [HKSample]) async throws {
+        guard !samples.isEmpty else { return }
+        try await store.delete(samples)
+        HealthSyncStats.recordDeleted(samples.count)
+    }
+
+    /// Write one night and then remove what stood there before. A failure takes the new series out again,
+    /// so the old ones stay; anything a killed app left behind is part of `old` on the next attempt.
+    private func replaceHeartbeats(key: String, beats: (ts: [Int], rr: [Int])) async throws -> Int {
+        let old = try await heartbeatSeries(key: key)
+        var saved: [HKSample] = []
+        do {
+            for chunk in HealthWriteback.heartbeatSeriesPlan(tsSec: beats.ts, rrMs: beats.rr) {
+                try Task.checkCancellation()
+                saved.append(try await saveHeartbeats(chunk, key: key))
+            }
+        } catch {
+            try? await deleteHeartbeats(saved)
+            throw error
+        }
+        try await deleteHeartbeats(old)
+        return saved.count
+    }
+
+    /// `nonisolated`: every beat is one await on the series builder, and on the main actor each of those
+    /// thousands of answers per night came back to the main thread.
+    nonisolated private func saveHeartbeats(_ chunk: HealthWriteback.HeartbeatSeriesChunk,
+                                            key: String) async throws -> HKSample {
+        let store = self.store
+        let builder = HKHeartbeatSeriesBuilder(healthStore: store, device: nil,
+                                               start: Date(timeIntervalSince1970: chunk.start))
+        do {
+            for beat in chunk.beats {
+                try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                    builder.addHeartbeatWithTimeInterval(sinceSeriesStartDate: beat.offset,
+                                                         precededByGap: beat.precededByGap) { added, error in
+                        if let error { done.resume(throwing: error) }
+                        else if !added { done.resume(throwing: HKError(.errorInvalidArgument)) }
+                        else { done.resume() }
+                    }
                 }
-                samples.append(HKCategorySample(
-                    type: type, value: value.rawValue,
-                    start: Date(timeIntervalSince1970: TimeInterval(seg.start)),
-                    end: Date(timeIntervalSince1970: TimeInterval(seg.end)),
-                    metadata: meta))
+            }
+            try await builder.addMetadata([HKMetadataKeyExternalUUID: key,
+                                           Self.originMetadataKey: Self.originMetadataValue])
+            return try await builder.finishSeries()
+        } catch {
+            builder.discard()
+            throw error
+        }
+    }
+
+    private static let heartbeatBackfillKey = "hkHeartbeatBackfill.v1"
+
+    private static var heartbeatBackfill: HealthWriteback.HeartbeatBackfill? {
+        get { UserDefaults.standard.data(forKey: heartbeatBackfillKey)
+            .flatMap { try? JSONDecoder().decode(HealthWriteback.HeartbeatBackfill.self, from: $0) } }
+        set { UserDefaults.standard.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: heartbeatBackfillKey) }
+    }
+
+    /// A few of the older nights (`HeartbeatBackfill`). A night whose series already hold every beat it
+    /// should is left alone, and so is one with nothing to export.
+    private func backfillHeartbeats(whoopStore: WhoopStore, windowFromTs: Int,
+                                    failures: inout HeartbeatNightsFailed) async throws -> Int {
+        typealias Backfill = HealthWriteback.HeartbeatBackfill
+        var state = Self.heartbeatBackfill ?? Backfill(endTs: windowFromTs)
+        guard !state.done else {
+            if Self.heartbeatBackfill == nil { Self.heartbeatBackfill = state }
+            return 0
+        }
+        let lead = HealthWriteback.sleepReadLeadSeconds
+        let sessions = try await repo.healthExportSleeps(from: max(Backfill.firstNightTs, state.cursorTs) - lead,
+                                                         to: state.endTs + lead)
+        let entries = Self.sleepPlan(sessions: sessions).filter { $0.spanEnd > $0.spanStart }
+        let byStart = Dictionary(entries.map { ($0.keyStartTs, $0) }, uniquingKeysWith: { first, _ in first })
+        var count = 0
+        let due = state.next(nights: Array(byStart.keys))
+        Self.heartbeatBackfill = state
+        for start in due {
+            guard let entry = byStart[start] else { continue }
+            let key = HealthWriteback.appleHealthHeartbeatKey(startTs: start)
+            do {
+                if let beats = try await exportableBeats(entry, whoopStore: whoopStore) {
+                    let planned = HealthWriteback.heartbeatSeriesPlan(tsSec: beats.ts, rrMs: beats.rr)
+                        .reduce(0) { $0 + $1.beats.count }
+                    let present = try await heartbeatSeries(key: key)
+                        .reduce(0) { $0 + (($1 as? HKHeartbeatSeriesSample)?.count ?? 0) }
+                    if present != planned { count += try await replaceHeartbeats(key: key, beats: beats) }
+                }
+                state.settled(start)
+                Self.heartbeatBackfill = state
+            } catch {
+                try failures.add(error, locked: !protectedDataAvailable)
+                state.failed(start)
+                Self.heartbeatBackfill = state
+                // The next night waits behind this one until it is written or given up on.
+                if state.cursorTs < start { break }
             }
         }
-        guard !samples.isEmpty else { return }
-        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
+        return count
+    }
+
+    /// Local day → the witness its strap steps were last written under (`StrapStepExport.Day.witness`).
+    private static let stepsWrittenKey = "health.stepsWritten.v1"
+
+    /// Write the strap's counted steps as five-minute samples (`StrapStepExport`). Only a day whose strap data
+    /// changed is read again. Every step read in this file skips NOOP's own samples, so they never come back
+    /// as phone steps. A slot that lost its steps, for instance after another strap took over the day, is
+    /// removed from Health once the day's new slots are saved.
+    private func writeSteps(whoopStore: WhoopStore, fromTs: Int, nowTs: Int) async throws -> Int {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount),
+              store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
+        let written = UserDefaults.standard.dictionary(forKey: Self.stepsWrittenKey) as? [String: String] ?? [:]
+        let days = try await StrapStepExport.changedDays(
+            store: whoopStore, activeDeviceId: repo.deviceId,
+            ticksPerStep: ProfileStore.persistedStepTicksPerStep,
+            fromTs: fromTs, nowTs: nowTs, written: written)
+        let oldest = Self.dayString(Date(timeIntervalSince1970: TimeInterval(fromTs)))
+        var record = written.filter { $0.key >= oldest }
+        var count = 0
+        for day in days {
+            let samples = day.slots.map { slot in
+                HKQuantitySample(
+                    type: type, quantity: .init(unit: .count(), doubleValue: Double(slot.steps)),
+                    start: Date(timeIntervalSince1970: TimeInterval(slot.startTs)),
+                    end: Date(timeIntervalSince1970: TimeInterval(slot.startTs + StrapStepExport.slotSeconds)),
+                    metadata: [HKMetadataKeyExternalUUID: HealthWriteback.appleHealthStepsKey(startTs: slot.startTs),
+                               Self.originMetadataKey: Self.originMetadataValue,
+                               HKMetadataKeyAlgorithmVersion: NSNumber(value: 1)])
+            }
+            _ = try await HealthSampleWriter.save(samples, store: store, db: whoopStore)
+            try await retireSteps(type: type, day: day, whoopStore: whoopStore)
+            count += samples.count
+            record[day.day] = day.witness
+            UserDefaults.standard.set(record, forKey: Self.stepsWrittenKey)
+        }
+        return count
+    }
+
+    /// Delete NOOP's own step samples of one day that its current slots no longer hold.
+    private func retireSteps(type: HKQuantityType, day: StrapStepExport.Day, whoopStore: WhoopStore) async throws {
+        let keep = Set(day.slots.map { HealthWriteback.appleHealthStepsKey(startTs: $0.startTs) })
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             HKQuery.predicateForObjects(from: HKSource.default()),
-            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID, allowedValues: keys),
-        ])
-        _ = try? await store.deleteObjects(of: type, predicate: pred)
-        try await store.save(samples)
+            HKQuery.predicateForSamples(withStart: Date(timeIntervalSince1970: TimeInterval(day.startTs)),
+                                        end: Date(timeIntervalSince1970: TimeInterval(day.endTs)),
+                                        options: [.strictStartDate])])
+        let stale = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store).filter {
+            guard let key = $0.metadata?[HKMetadataKeyExternalUUID] as? String,
+                  key.hasPrefix("noop:steps:") else { return false }
+            return !keep.contains(key)
+        }
+        guard !stale.isEmpty else { return }
+        try await store.delete(stale)
+        HealthSyncStats.recordDeleted(stale.count)
+        try await whoopStore.invalidateHealthExports(ids: stale.compactMap {
+            $0.metadata?[HKMetadataKeySyncIdentifier] as? String
+        })
     }
 
     /// UserDefaults key for the HR write cursor (the newest bucket ts we've written). Per-strap so a
@@ -1170,101 +2346,497 @@ final class HealthKitBridge: ObservableObject {
     /// ~1 Hz is deliberately downsampled: a fully-worn day is ~86k samples, which bloats the Health
     /// store; 1/min matches Apple Watch's background cadence.
     ///
-    /// Dedup: forward-only cursor plus a 48 h rewrite window. Each run deletes OUR OWN prior HR
-    /// samples in `[windowStart, now]` (source-scoped, date-range predicate — far cheaper than per-
-    /// sample external-UUID keys at this volume) and rewrites the window, so a strap offload that
-    /// backfills a recent night reconciles. Offloads older than 48 h behind the cursor are missed
-    /// until the cursor is cleared — accepted trade-off for not re-walking 14 days every sync.
-    private func writeHeartRate(fromTs: Int, nowTs: Int) async throws {
+    /// Stable bucket ids and persisted versions replace only changed samples. The recent rewrite window
+    /// handles ordinary updates; durable offload intervals also reach buckets older than its 48 hours.
+    private func writeHeartRate(whoopStore: WhoopStore, fromTs: Int,
+                                nowTs: Int, forceFromTs: Int? = nil) async throws -> Int {
         guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate),
-              store.authorizationStatus(for: type) == .sharingAuthorized else { return }
+              store.authorizationStatus(for: type) == .sharingAuthorized else { return 0 }
         let cursor = UserDefaults.standard.integer(forKey: hrWriteCursorKey)
-        let windowStart = cursor > 0 ? max(fromTs, cursor - 48 * 3600) : fromTs
-        // Use the same active/registered/canonical union as the charts (#2644). Re-pairing
-        // banks HR under a registry id, so reading only `noopDeviceId` silently misses it.
-        let buckets = await repo.hrBuckets(from: windowStart, to: nowTs, bucketSeconds: 60)
-        guard !buckets.isEmpty else { return }
-
-        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            HKQuery.predicateForObjects(from: HKSource.default()),
-            HKQuery.predicateForSamples(withStart: Date(timeIntervalSince1970: TimeInterval(windowStart)),
-                                        end: Date(timeIntervalSince1970: TimeInterval(nowTs) + 60),
-                                        options: []),
-        ])
-        _ = try? await store.deleteObjects(of: type, predicate: pred)
+        let windowStart = forceFromTs.map { $0 / 60 * 60 } ?? (cursor > 0 ? max(fromTs, cursor - 48 * 3600) : fromTs)
+        // The same active/registered/canonical union as the charts (#2644): re-pairing banks HR under a
+        // registry id, so reading only `noopDeviceId` silently stopped the Health copy after a new strap.
+        let buckets = try await repo.healthExportHeartRate(from: windowStart, to: nowTs)
+        guard !buckets.isEmpty else { return 0 }
 
         let unit = HKUnit.count().unitDivided(by: .minute())
-        var samples: [HKQuantitySample] = []
-        samples.reserveCapacity(buckets.count)
-        for b in buckets {
-            let start = Date(timeIntervalSince1970: TimeInterval(b.ts))
-            // Span the bucket, clamped so a bucket at the window edge can't end in the future
-            // (HealthKit rejects future-dated samples).
-            let end = Date(timeIntervalSince1970: TimeInterval(min(b.ts + 60, nowTs)))
-            samples.append(HKQuantitySample(type: type,
-                                            quantity: .init(unit: unit, doubleValue: b.bpm),
-                                            start: start, end: max(start, end)))
-        }
+        let descriptors = HealthWriteback.heartRateSamples(
+            buckets: buckets.map { .init(startTs: $0.ts, bpm: $0.bpm) },
+            encoding: heartRateEncoding,
+            nowTs: nowTs)
+        // Up to two weeks of minutes on a first run: built off the main thread.
+        let originKey = Self.originMetadataKey, originValue = Self.originMetadataValue
+        let samples = await Task.detached(priority: .utility) {
+            descriptors.map { descriptor in
+                let key = "noop:hr:\(descriptor.bucketTs)"
+                return HKQuantitySample(type: type,
+                                        quantity: .init(unit: unit, doubleValue: descriptor.bpm),
+                                        start: Date(timeIntervalSince1970: TimeInterval(descriptor.startTs)),
+                                        end: Date(timeIntervalSince1970: TimeInterval(descriptor.endTs)),
+                                        metadata: [HKMetadataKeyExternalUUID: key,
+                                                   originKey: originValue,
+                                                   HKMetadataKeyAlgorithmVersion: NSNumber(value: 1)])
+            }
+        }.value
         // First run backfills ~20k samples (14 d × 1440/day); chunk the saves so no single HealthKit
         // transaction is oversized. Cursor only advances past what actually saved.
         var lastSaved = cursor
         var pending = samples[...]
-        var pendingTs = buckets.map(\.ts)[...]
+        var pendingTs = descriptors.map(\.bucketTs)[...]
         while !pending.isEmpty {
             let chunk = Array(pending.prefix(5000))
             let chunkTs = Array(pendingTs.prefix(5000))
             pending = pending.dropFirst(chunk.count)
             pendingTs = pendingTs.dropFirst(chunk.count)
-            try await store.save(chunk)
+            _ = try await HealthSampleWriter.save(chunk, store: store, db: whoopStore)
             lastSaved = max(lastSaved, chunkTs.last ?? lastSaved)
             UserDefaults.standard.set(lastSaved, forKey: hrWriteCursorKey)
         }
+        if forceFromTs != nil {
+            try await retireHeartRateRepresentations(samples: samples, fromTs: windowStart, toTs: nowTs + 60,
+                                                     replacingAll: false, whoopStore: whoopStore)
+        }
+        return samples.count
     }
 
-    /// Write strap-detected and manual workouts into Health via `HKWorkoutBuilder`, with an
-    /// `activeEnergyBurned` sample when the row has energy and a distance sample for distance
-    /// sports. Workouts whose source is `apple-health` are EXCLUDED — those were imported FROM
-    /// Health, and writing them back would duplicate the user's own Apple Watch/gym-app workouts.
-    ///
-    /// Dedup: `HKMetadataKeyExternalUUID = noop:workout:<startTs>` in the workout
-    /// metadata; delete-then-write scoped to our own source, like sleep and the vitals. The key
-    /// carries NO device-id segment (#1503): the active strap id is not durable, and embedding it
-    /// stranded every prior workout as unreachable duplicates after a re-pair. Matches the Android
-    /// twin's `noop-workout-<startTs>` `clientRecordId`.
-    /// How many workout rows each write-back read asks the store for, per source.
-    ///
-    /// Named rather than inline because [deleteOrphanedWorkouts] has to compare against it: a read that
-    /// comes back holding exactly this many rows may have been truncated, and a truncated read cannot be
-    /// used to decide that a Health workout has no counterpart. (#2210)
-    private static let workoutReadLimit = 500
+    /// Install the reversible A/B pair outside the normal 48-hour rewrite window. The user can leave
+    /// NOOP, inspect Apple's merged day graph, return, and record which representation appeared.
+    func startHeartRateGraphExperiment() async {
+        guard auth == .authorized, heartRateExperiment == nil, !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        do {
+            guard let whoopStore = await repo.storeHandle(),
+                  let type = HKQuantityType.quantityType(forIdentifier: .heartRate),
+                  store.authorizationStatus(for: type) == .sharingAuthorized else {
+                throw NSError(domain: "NOOP.HealthKit", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: "Heart-rate write access is not enabled."])
+            }
+            guard UserDefaults.standard.integer(forKey: hrWriteCursorKey) > 0 else {
+                throw NSError(domain: "NOOP.HealthKit", code: 3,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                "Run one normal Apple Health sync before starting the graph experiment."])
+            }
+            let nowTs = Int(Date().timeIntervalSince1970)
+            let fromTs = nowTs - 7 * 86_400
+            let toTs = nowTs - 72 * 3_600
+            let buckets = try await whoopStore.hrBuckets(deviceId: noopDeviceId, from: fromTs,
+                                                          to: toTs, bucketSeconds: 60)
+            let candidateWindows = HealthWriteback.heartRateExperimentWindows(
+                buckets: buckets.map { .init(startTs: $0.ts, bpm: $0.bpm) },
+                maximumWindows: 12)
+            guard candidateWindows.count >= 2 else {
+                throw NSError(domain: "NOOP.HealthKit", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                "Two dense two-hour heart-rate windows were not available between three and seven days ago."])
+            }
+            var overlapByWindow: [(window: HealthWriteback.HeartRateExperimentWindow, count: Int)] = []
+            for window in candidateWindows {
+                overlapByWindow.append((window, await externalHeartRateSampleCount(in: window)))
+            }
+            overlapByWindow.sort {
+                if $0.count != $1.count { return $0.count < $1.count }
+                return $0.window.startTs < $1.window.startTs
+            }
+            let intervalWindow = overlapByWindow[0]
+            let pointWindow = overlapByWindow[1]
+            let experiment = HealthHeartRateExperiment(
+                id: UUID().uuidString,
+                startedAt: Date(),
+                intervalWindow: intervalWindow.window,
+                pointWindow: pointWindow.window,
+                intervalExternalOverlap: intervalWindow.count,
+                pointExternalOverlap: pointWindow.count)
+            let persisted = try JSONEncoder().encode(experiment)
+            UserDefaults.standard.set(persisted, forKey: Self.heartRateExperimentKey)
+            heartRateExperiment = experiment
 
-    /// Delete the workouts we wrote into [fromTs, toTs] whose key is no longer among [keeping].
+            _ = try await replaceOwnHeartRateWindow(whoopStore: whoopStore,
+                                                    window: intervalWindow.window,
+                                                    encoding: .interval60Seconds,
+                                                    experimentId: experiment.id + ":interval")
+            _ = try await replaceOwnHeartRateWindow(whoopStore: whoopStore,
+                                                    window: pointWindow.window,
+                                                    encoding: .pointAtBucketMidpoint,
+                                                    experimentId: experiment.id + ":point")
+            lastError = nil
+        } catch {
+            lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Record the observed graph result and restore a single production encoding. A points-only result
+    /// selects points; interval-only or ambiguous/Apple-suppressed results retain the safer interval form.
+    func finishHeartRateGraphExperiment(result: HealthHeartRateExperiment.Result) async {
+        guard heartRateExperiment != nil, !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        do {
+            guard let whoopStore = await repo.storeHandle() else { return }
+            let chosen: HealthWriteback.HeartRateSampleEncoding =
+                result == .pointVisible ? .pointAtBucketMidpoint : .interval60Seconds
+            UserDefaults.standard.set(chosen.rawValue, forKey: Self.heartRateEncodingKey)
+
+            // Re-encode the complete normal lookback now, including both experiment windows. Older
+            // history migrates in bounded 14-day chunks on this and later syncs; the persisted bounds
+            // make the operation resumable after termination and work in either direction.
+            let nowTs = Int(Date().timeIntervalSince1970)
+            let lookbackStart = nowTs - 14 * 86_400
+            _ = try await writeHeartRate(whoopStore: whoopStore,
+                                         fromTs: lookbackStart,
+                                         nowTs: nowTs,
+                                         forceFromTs: lookbackStart)
+            try await prepareHeartRateEncodingMigration(whoopStore: whoopStore,
+                                                        beforeTs: lookbackStart)
+            _ = try await continueHeartRateEncodingMigration(whoopStore: whoopStore)
+            UserDefaults.standard.removeObject(forKey: Self.heartRateExperimentKey)
+            heartRateExperiment = nil
+            lastError = nil
+        } catch {
+            lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func prepareHeartRateEncodingMigration(whoopStore: WhoopStore,
+                                                    beforeTs: Int) async throws {
+        let earliest = try await whoopStore.hrSamples(deviceId: noopDeviceId,
+                                                       from: 0, to: beforeTs - 1, limit: 1).first?.ts
+        guard let earliest else {
+            UserDefaults.standard.removeObject(forKey: Self.heartRateMigrationEndKey)
+            UserDefaults.standard.removeObject(forKey: Self.heartRateMigrationFloorKey)
+            return
+        }
+        UserDefaults.standard.set(beforeTs, forKey: Self.heartRateMigrationEndKey)
+        UserDefaults.standard.set(earliest, forKey: Self.heartRateMigrationFloorKey)
+    }
+
+    /// Migrate one bounded historical chunk per sync. This keeps HealthKit transactions predictable
+    /// even for multi-year archives, while every completed chunk is durable and idempotent.
+    private func continueHeartRateEncodingMigration(whoopStore: WhoopStore) async throws -> Int {
+        let end = UserDefaults.standard.integer(forKey: Self.heartRateMigrationEndKey)
+        let floor = UserDefaults.standard.integer(forKey: Self.heartRateMigrationFloorKey)
+        guard let chunk = HealthWriteback.heartRateMigrationChunk(endTs: end, floorTs: floor) else {
+            return 0
+        }
+        let count = try await replaceOwnHeartRateWindow(whoopStore: whoopStore,
+                                                        window: chunk.window,
+                                                        encoding: heartRateEncoding,
+                                                        experimentId: nil)
+        if chunk.completesMigration {
+            UserDefaults.standard.removeObject(forKey: Self.heartRateMigrationEndKey)
+            UserDefaults.standard.removeObject(forKey: Self.heartRateMigrationFloorKey)
+        } else {
+            UserDefaults.standard.set(chunk.window.startTs, forKey: Self.heartRateMigrationEndKey)
+        }
+        return count
+    }
+
+    private func replaceOwnHeartRateWindow(whoopStore: WhoopStore,
+                                           window: HealthWriteback.HeartRateExperimentWindow,
+                                           encoding: HealthWriteback.HeartRateSampleEncoding,
+                                           experimentId: String?) async throws -> Int {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return 0 }
+        let buckets = try await whoopStore.hrBuckets(deviceId: noopDeviceId,
+                                                      from: window.startTs,
+                                                      to: window.endTs - 1,
+                                                      bucketSeconds: 60)
+        let descriptors = HealthWriteback.heartRateSamples(
+            buckets: buckets.map { .init(startTs: $0.ts, bpm: $0.bpm) },
+            encoding: encoding,
+            nowTs: window.endTs)
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        let samples = descriptors.map { descriptor in
+            let key = experimentId.map { "noop:diag:\($0):\(descriptor.bucketTs)" }
+                ?? "noop:hr:\(descriptor.bucketTs)"
+            return HKQuantitySample(
+                type: type,
+                quantity: .init(unit: unit, doubleValue: descriptor.bpm),
+                start: Date(timeIntervalSince1970: TimeInterval(descriptor.startTs)),
+                end: Date(timeIntervalSince1970: TimeInterval(descriptor.endTs)),
+                metadata: [HKMetadataKeyExternalUUID: key,
+                           Self.originMetadataKey: Self.originMetadataValue,
+                           HKMetadataKeyAlgorithmVersion: NSNumber(value: 1)])
+        }
+        var pending = samples[...]
+        while !pending.isEmpty {
+            let chunk = Array(pending.prefix(5_000))
+            _ = try await HealthSampleWriter.save(chunk, store: store, db: whoopStore)
+            pending = pending.dropFirst(chunk.count)
+        }
+        try await retireHeartRateRepresentations(samples: samples, fromTs: window.startTs, toTs: window.endTs,
+                                                 replacingAll: true, whoopStore: whoopStore)
+        return samples.count
+    }
+
+    /// Preserve the diagnostic's one-representation-per-window contract without delete-before-save.
+    private func retireHeartRateRepresentations(samples: [HKQuantitySample], fromTs: Int, toTs: Int,
+                                                 replacingAll: Bool, whoopStore: WhoopStore) async throws {
+        guard !samples.isEmpty, let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return }
+        let ids = Set(samples.compactMap { sample in
+            (sample.metadata?[HKMetadataKeyExternalUUID] as? String).map { type.identifier + "|" + $0 }
+        })
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: HKSource.default()),
+            HKQuery.predicateForSamples(withStart: Date(timeIntervalSince1970: Double(fromTs)),
+                end: Date(timeIntervalSince1970: Double(toTs)), options: [.strictStartDate, .strictEndDate])])
+        let stale = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store).filter { sample in
+            if let id = sample.metadata?[HKMetadataKeySyncIdentifier] as? String, ids.contains(id) { return false }
+            let diagnostic = (sample.metadata?[HKMetadataKeyExternalUUID] as? String)?.hasPrefix("noop:diag:") == true
+            return replacingAll || diagnostic
+        }
+        if !stale.isEmpty {
+            try await store.delete(stale)
+            HealthSyncStats.recordDeleted(stale.count)
+            try await whoopStore.invalidateHealthExports(ids: stale.compactMap { $0.metadata?[HKMetadataKeySyncIdentifier] as? String })
+        }
+    }
+
+    // MARK: - HRV/SDNN repair (#hrv-sdnn-truncation)
+
+    /// Rebuild NOOP's Apple Health HRV series as true SDNN, walking history backwards in bounded chunks.
     ///
-    /// Reads the window back from Health and deletes only objects that are ours by source AND carry a
-    /// `noop:workout:` external UUID, so a workout written by another app, or by us under some future
-    /// scheme, is never touched. Everything removed was observed first; nothing is deleted by range.
+    /// Why this exists: 10.0.0 shipped a one-shot migration that deleted every NOOP-authored sample of
+    /// this type across ALL dates (correct in intent — the old values were RMSSD under the SDNN
+    /// identifier) but only rewrote the regular 14-day write-back window. Installs that ran it lost
+    /// their accumulated HRV series beyond two weeks; installs that never ran it still hold the
+    /// mislabelled values. This repair covers both, and is idempotent, so re-running it is harmless.
     ///
-    /// A workout of ours with no external UUID at all is LEFT ALONE. It cannot be matched against the
-    /// store, so deleting it would be guessing, and the #1503 sweep already exists for that class.
+    /// Explicit action, never automatic: it writes years of samples into a store the user shares with
+    /// every other health app. Same rationale as `startFullHistoryImport`.
+    func startHrvSdnnRepair() {
+        guard auth == .authorized, !syncing, !fullHistoryImporting, !hrvRepairRunning else { return }
+        // Publish synchronously so the view cannot mistake the scheduling gap for a finished run.
+        hrvRepairRunning = true
+        hrvRepairProgress = 0
+        hrvRepairTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runHrvSdnnRepair()
+            self.hrvRepairTask = nil
+        }
+    }
+
+    /// Cooperative, like `cancelFullHistoryImport`: the chunk in flight finishes its own
+    /// delete-and-rewrite (so it cannot be left half-replaced) and no later chunk is started. The
+    /// persisted cursor means a later tap continues instead of starting over.
+    func cancelHrvSdnnRepair() {
+        hrvRepairTask?.cancel()
+        hrvRepairTask = nil
+    }
+
+    private func runHrvSdnnRepair() async {
+        defer {
+            hrvRepairRunning = false
+            hrvRepairProgress = nil
+        }
+        guard let whoopStore = await repo.storeHandle() else { return }
+        guard let hrvType = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilitySDNN),
+              store.authorizationStatus(for: hrvType) == .sharingAuthorized else {
+            lastError = String(localized: "Apple Health has not granted HRV write access.")
+            return
+        }
+        do {
+            try await prepareHrvSdnnRepair(whoopStore: whoopStore)
+            let floor = UserDefaults.standard.integer(forKey: Self.hrvRepairFloorKey)
+            let top = UserDefaults.standard.integer(forKey: Self.hrvRepairEndKey)
+            guard floor > 0, top > floor else {
+                // No R-R beats on device ⇒ no true SDNN is computable for ANY day. Deliberately does
+                // NOT delete the legacy values and does NOT mark the repair done: removing wrong
+                // numbers with nothing to replace them is the very loss this change exists to undo,
+                // and a later sync may make the repair possible.
+                lastWritebackReport = HealthWritebackReport(completedAt: Date(), entries: [
+                    .init(id: "HRV repair", count: 0, authorizedTypes: 1, totalTypes: 1,
+                          detail: String(localized: "No R-R data on device — nothing to rebuild")),
+                ])
+                return
+            }
+            let span = Double(top - floor)
+            var written = 0
+            var skipped = 0
+            var completed = false
+            while !passStopped {
+                let end = UserDefaults.standard.integer(forKey: Self.hrvRepairEndKey)
+                guard let chunk = HealthWriteback.backwardMigrationChunk(
+                    endTs: end, floorTs: floor, chunkDays: Self.hrvRepairChunkDays) else { break }
+                let result = try await replaceOwnHrvWindow(whoopStore: whoopStore, window: chunk.window)
+                written += result.written
+                skipped += result.skipped
+                if chunk.completesMigration {
+                    // Marker set ONLY here — after the oldest chunk committed. An interrupted walk
+                    // leaves the cursor in place and stays "not done", which is what makes a resume
+                    // possible instead of a silent half-repair.
+                    UserDefaults.standard.set(true, forKey: Self.hrvRepairDoneKey)
+                    UserDefaults.standard.removeObject(forKey: Self.hrvRepairEndKey)
+                    UserDefaults.standard.removeObject(forKey: Self.hrvRepairFloorKey)
+                    hrvRepairProgress = 1
+                    completed = true
+                    break
+                }
+                UserDefaults.standard.set(chunk.window.startTs, forKey: Self.hrvRepairEndKey)
+                hrvRepairProgress = min(1, max(0, Double(top - chunk.window.startTs) / span))
+            }
+            lastWritebackReport = HealthWritebackReport(completedAt: Date(), entries: [
+                .init(id: "HRV repair", count: written, authorizedTypes: 1, totalTypes: 1,
+                      detail: completed
+                        ? String(localized: "Rebuilt · \(skipped) day(s) without R-R skipped")
+                        : String(localized: "Paused · \(skipped) day(s) without R-R skipped — tap to continue")),
+            ])
+            lastError = nil
+        } catch {
+            lastError = String(localized: "Apple Health sync failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Set the backward cursor and the floor, unless a previous run left a cursor to resume from.
     ///
-    /// ONE assumption this rests on, and it is newly load-bearing: that deleting an `HKWorkout` also
-    /// removes the energy and distance samples `writeWorkouts` attached through its `HKWorkoutBuilder`.
-    /// The key-based delete already assumed it, but harmlessly, because every delete there is followed
-    /// immediately by a rewrite of the same key, so a surviving child is replaced rather than stranded.
-    /// An orphan is deleted and NOT rewritten, so if the assumption is wrong its children are left in
-    /// Health attributed to us with no workout above them, and nothing here will ever collect them.
+    /// The floor is the EARLIEST R-R beat NOOP actually holds, because that is the oldest day for which
+    /// a true SDNN can be computed at all. Walking further back would only delete legacy values without
+    /// replacing them, so the repair stops there by design rather than fabricating or blanking days.
+    private func prepareHrvSdnnRepair(whoopStore: WhoopStore) async throws {
+        guard UserDefaults.standard.object(forKey: Self.hrvRepairEndKey) == nil else { return }
+        let nowTs = Int(Date().timeIntervalSince1970)
+        let earliest = try await whoopStore.rrIntervals(deviceId: noopDeviceId,
+                                                        from: 0, to: nowTs, limit: 1).first?.ts
+        guard let earliest, earliest > 0 else {
+            UserDefaults.standard.removeObject(forKey: Self.hrvRepairFloorKey)
+            return
+        }
+        UserDefaults.standard.set(nowTs, forKey: Self.hrvRepairEndKey)
+        UserDefaults.standard.set(earliest, forKey: Self.hrvRepairFloorKey)
+    }
+
+    /// Replace this app's SDNN samples for the rewritable days inside ONE bounded window.
     ///
-    /// There is no fallback handle. `builder.addMetadata` puts the external UUID on the WORKOUT; the
-    /// samples go through `builder.addSamples` carrying no metadata at all, so they cannot be found by
-    /// key. Finding them by type and range instead would sweep `activeEnergyBurned` written by our own
-    /// vitals path and by every other source, which is precisely the blind range delete this function
-    /// exists to avoid. Verifying the assumption needs a device (#2210).
+    /// The invariant that makes the repair safe to interrupt: the delete predicate covers exactly the
+    /// days this call is about to save, so the worst case is a day rewritten twice — never a hole in
+    /// untouched history, which is precisely what the removed unbounded delete produced.
     ///
-    /// Note also that this reads. `authorizationStatus` reports SHARE permission only, and HealthKit
-    /// does not let an app ask whether it may read. With write granted and read withheld the query
-    /// returns nothing rather than failing, so reconciliation quietly does nothing and the duplicates
-    /// stay. That fails safe, but it fails silent.
-    private func deleteOrphanedWorkouts(fromTs: Int, toTs: Int, keeping: Set<String>) async {
+    /// The new values are computed BEFORE anything is deleted, so a read or analysis failure leaves
+    /// Apple Health untouched instead of emptied.
+    private func replaceOwnHrvWindow(whoopStore: WhoopStore,
+                                     window: HealthWriteback.TimeWindow)
+    async throws -> (written: Int, skipped: Int) {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilitySDNN) else {
+            return (0, 0)
+        }
+        // `sleepSessions` selects by startTs, so read a day early: a night that STARTS before this
+        // window but WAKES inside it owns one of its days. The wake filter below decides membership,
+        // so the pad cannot pull a foreign day into the chunk.
+        let sessions = try await hrvRepairSessions(whoopStore: whoopStore,
+                                                   fromTs: window.startTs - 86_400,
+                                                   toTs: window.endTs)
+        // Longest session per civil wake day — the same rule `writeVitals` uses, so a nap can never
+        // replace the main night's recording window and the repair agrees with the regular write-back.
+        var mainSleepByDay: [String: CachedSleepSession] = [:]
+        for session in sessions where session.endTs > session.effectiveStartTs {
+            guard session.endTs >= window.startTs, session.endTs < window.endTs else { continue }
+            let day = HealthKitBridge.dayString(Date(timeIntervalSince1970: TimeInterval(session.endTs)))
+            let previous = mainSleepByDay[day].map { $0.endTs - $0.effectiveStartTs } ?? -1
+            if session.endTs - session.effectiveStartTs > previous { mainSleepByDay[day] = session }
+        }
+
+        var samples: [HKQuantitySample] = []
+        var rewrittenDays: [String] = []
+        var skipped = 0
+        for (day, session) in mainSleepByDay {
+            let rr = (try? await whoopStore.rrIntervals(deviceId: noopDeviceId,
+                                                        from: session.effectiveStartTs,
+                                                        to: session.endTs,
+                                                        limit: 100_000)) ?? []
+            // Same analyzer as the regular write-back — no second implementation, so a repaired day and
+            // a freshly written day carry identical values.
+            guard let sdnn = HRVAnalyzer.trustedSdnnForExport(rr).sdnn else {
+                skipped += 1
+                continue
+            }
+            let at = Date(timeIntervalSince1970: TimeInterval(session.endTs))
+            // The SAME key the regular write-back gives this day (`writeVitals`), so both writers
+            // resolve to one sync identifier and HealthKit replaces the sample instead of keeping two.
+            // This used to be the device-scoped `noop:<deviceId>:<metric>:<day>` shape the regular
+            // writer left in #1503; the two then carried different sync identifiers, neither pass's
+            // cleanup matched the other's sample, and every rebuilt night held two SDNN values.
+            let key = HealthWriteback.appleHealthVitalKey(
+                metricId: HKQuantityTypeIdentifier.heartRateVariabilitySDNN.rawValue,
+                day: day)
+            samples.append(HKQuantitySample(
+                type: type,
+                quantity: .init(unit: .secondUnit(with: .milli), doubleValue: sdnn),
+                start: at, end: at,
+                metadata: [HKMetadataKeyExternalUUID: key,
+                           Self.originMetadataKey: Self.originMetadataValue,
+                           HKMetadataKeyAlgorithmVersion: NSNumber(value: 1)]))
+            rewrittenDays.append(day)
+        }
+
+        // Delete EXACTLY the days about to be rewritten — not the whole window.
+        //
+        // The invariant at the finest granularity available: a day with no computable SDNN (no stored
+        // R-R, which is most CSV-imported history) is left ALONE rather than blanked. Blanking it would
+        // reproduce this very bug one chunk at a time, and it is the irreversible direction — a later
+        // pass can always delete more, but nothing can restore a deleted series.
+        //
+        // Scoped by DAY RANGE rather than by external-UUID key on purpose: builds older than the
+        // metadata dedup scheme (see `writeBack`'s note on duplicate flooding) wrote samples with NO
+        // external key at all, so a key-scoped delete would leave those behind as duplicates on exactly
+        // the days being rewritten.
+        var dayPredicates: [NSPredicate] = []
+        for day in rewrittenDays {
+            guard let dayStart = HealthKitBridge.date(from: day),
+                  let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)
+            else { continue }
+            dayPredicates.append(HKQuery.predicateForSamples(
+                withStart: dayStart, end: dayEnd, options: [.strictStartDate]))
+        }
+        guard !dayPredicates.isEmpty else { return (0, skipped) }
+        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: HKSource.default()),
+            NSCompoundPredicate(orPredicateWithSubpredicates: dayPredicates),
+        ])
+        _ = try await HealthSampleWriter.save(samples, store: store, db: whoopStore)
+        let old = try await HealthSampleWriter.query(type: type, predicate: pred, store: store).filter { $0.metadata?[HKMetadataKeySyncIdentifier] == nil }
+        if !old.isEmpty { try await store.delete(old); HealthSyncStats.recordDeleted(old.count) }
+        return (samples.count, skipped)
+    }
+
+    /// Computed sessions first, imported overriding on a startTs collision — the same source precedence
+    /// as `writeBack` and `IntelligenceEngine`'s sleep reads, so the repair scores the same nights the
+    /// dashboard shows.
+    private func hrvRepairSessions(whoopStore: WhoopStore,
+                                   fromTs: Int, toTs: Int) async throws -> [CachedSleepSession] {
+        try await repo.healthExportSleeps(from: fromTs, to: toTs)
+    }
+
+    private func externalHeartRateSampleCount(
+        in window: HealthWriteback.HeartRateExperimentWindow) async -> Int {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return 0 }
+        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            Self.notNoopAuthored,
+            HKQuery.predicateForSamples(
+                withStart: Date(timeIntervalSince1970: TimeInterval(window.startTs)),
+                end: Date(timeIntervalSince1970: TimeInterval(window.endTs)), options: []),
+        ])
+        return await HealthQueryWait.run(store, ifTimedOut: 0) { continuation in
+            let query = HKSampleQuery(sampleType: type, predicate: pred,
+                                      limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
+                continuation.resume(returning: samples?.count ?? 0)
+            }
+            return query
+        }
+    }
+
+    /// Read only the HR samples authored by this app in a workout window. These objects are already in
+    /// HealthKit; associating them with a workout adds detail without creating a duplicate HR series.
+    private func ownHeartRateSamples(start: Date, end: Date) async throws -> [HKQuantitySample] {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return [] }
+        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: HKSource.default()),
+            HKQuery.predicateForSamples(withStart: start, end: end,
+                                        options: [.strictStartDate, .strictEndDate]),
+        ])
+        return try await HealthSampleWriter.query(type: type, predicate: pred, store: store).compactMap { $0 as? HKQuantitySample }
+    }
+
+    /// Reconcile only observed, source-owned workouts after the complete replacement pass succeeded.
+    private func deleteOrphanedWorkouts(fromTs: Int, toTs: Int, keeping: Set<String>, whoopStore: WhoopStore) async throws {
         let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
             HKQuery.predicateForObjects(from: HKSource.default()),
             // `.strictStartDate`, and it is load-bearing. A workout is an INTERVAL, and the default
@@ -1281,177 +2853,376 @@ final class HealthKitBridge: ObservableObject {
                                         end: Date(timeIntervalSince1970: TimeInterval(toTs)),
                                         options: [.strictStartDate]),
         ])
-        let orphans: [HKWorkout] = await withCheckedContinuation { (cont: CheckedContinuation<[HKWorkout], Never>) in
-            let q = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: pred,
-                                  limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
-                var out: [HKWorkout] = []
-                for case let workout as HKWorkout in samples ?? [] {
-                    guard let uuid = workout.metadata?[HKMetadataKeyExternalUUID] as? String,
-                          uuid.hasPrefix(HealthWriteback.appleHealthWorkoutKeyPrefix) else { continue }
-                    if !keeping.contains(uuid) { out.append(workout) }
-                }
-                cont.resume(returning: out)
-            }
-            store.execute(q)
+        let observed = try await HealthSampleWriter.query(type: .workoutType(), predicate: pred, store: store).compactMap { $0 as? HKWorkout }
+        let replacedKeys = Set(observed.filter { $0.metadata?[HKMetadataKeySyncIdentifier] != nil }.compactMap { $0.metadata?[HKMetadataKeyExternalUUID] as? String })
+        let orphans = observed.filter {
+            guard let raw = $0.metadata?[HKMetadataKeyExternalUUID] as? String else { return false }
+            let key = HealthSampleWriter.canonicalExternalKey(raw)
+            return key.hasPrefix(HealthWriteback.appleHealthWorkoutKeyPrefix) &&
+                (!keeping.contains(key) || ($0.metadata?[HKMetadataKeySyncIdentifier] == nil && replacedKeys.contains(key)))
         }
-        guard !orphans.isEmpty else { return }
-        _ = try? await store.delete(orphans)
+        for workout in orphans { try await removeOwnedWorkout(workout, whoopStore: whoopStore) }
     }
 
-    private func writeWorkouts(whoopStore: WhoopStore, fromTs: Int, toTs: Int) async throws {
-        guard store.authorizationStatus(for: .workoutType()) == .sharingAuthorized else { return }
-        // Read result kept OPTIONAL rather than collapsed with `?? []`, because the reconciliation below
-        // has to tell "the store holds no workouts here" apart from "the read failed". Collapsed, a
-        // transient read error would look like an empty window and delete every workout we had written
-        // into it. (#2210)
-        let mineRead = try? await whoopStore.workouts(deviceId: noopDeviceId, from: fromTs, to: toTs,
-                                                      limit: Self.workoutReadLimit)
-        let computedRead = try? await whoopStore.workouts(deviceId: computedDeviceId, from: fromTs, to: toTs,
-                                                         limit: Self.workoutReadLimit)
-        let mine = mineRead ?? []
-        let computed = computedRead ?? []
-        var byKey: [String: WorkoutRow] = [:]
-        for w in computed + mine where w.source != HealthKitBridge.appleWorkoutSource {
-            byKey["\(w.startTs):\(w.sport)"] = w
+    /// Remove workout-owned children; continuous HR may still serve other sessions.
+    private func removeOwnedWorkout(_ workout: HKWorkout, whoopStore: WhoopStore) async throws {
+        let types: [HKSampleType] = [HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned),
+            HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning),
+            HKQuantityType.quantityType(forIdentifier: .distanceCycling),
+            HKQuantityType.quantityType(forIdentifier: .distanceSwimming), HKSeriesType.workoutRoute()].compactMap { $0 }
+        for type in types where store.authorizationStatus(for: type) == .sharingAuthorized {
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                HKQuery.predicateForObjects(from: HKSource.default()), HKQuery.predicateForObjects(from: workout)])
+            let children = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store)
+            if !children.isEmpty { try await store.delete(children); HealthSyncStats.recordDeleted(children.count) }
         }
-        let rows = byKey.values.sorted { $0.startTs < $1.startTs }
-
-        func key(_ row: WorkoutRow) -> String { HealthWriteback.appleHealthWorkoutKey(startTs: row.startTs) }
-
-        // #2210: remove workouts we wrote that the store no longer holds. The delete below only ever
-        // names the keys it is about to rewrite, so a row that LEFT the store keeps its Health copy for
-        // good: a detected bout dropped for overlapping an Apple workout, a bout whose startTs drifted
-        // and was rewritten under a new key, or a workout deleted, dismissed or merged in the app.
-        //
-        // Deliberately NOT a range delete. This reads the window back, keeps only what carries our own
-        // key, and deletes the ones absent from `rows`, so nothing is removed that was not first
-        // observed and identified as ours. A blind range delete would also have to trust that the store
-        // read returned everything, and the two guards below are exactly the cases where it did not.
-        //
-        // Runs BEFORE the empty-rows return: a window whose last workout was deleted in the app is the
-        // case where every Health copy is an orphan, and returning early would leave all of them.
-        if mineRead != nil, computedRead != nil,
-           mine.count < Self.workoutReadLimit, computed.count < Self.workoutReadLimit {
-            await deleteOrphanedWorkouts(fromTs: fromTs, toTs: toTs, keeping: Set(rows.map(key)))
+        try await store.delete(workout)
+        HealthSyncStats.recordDeleted(1)
+        if let id = workout.metadata?[HKMetadataKeySyncIdentifier] as? String {
+            try await whoopStore.invalidateHealthExports(ids: [id])
         }
+    }
 
-        guard !rows.isEmpty else { return }
-        let pred = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            HKQuery.predicateForObjects(from: HKSource.default()),
-            HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID,
-                                        allowedValues: rows.map(key)),
-        ])
-        _ = try? await store.deleteObjects(of: .workoutType(), predicate: pred)
-
+    /// Write strap-detected and manual workouts into Health via `HKWorkoutBuilder`, with an
+    /// `activeEnergyBurned` sample when the row has energy and a distance sample for distance
+    /// sports. Workouts whose source is `apple-health` are EXCLUDED — those were imported FROM
+    /// Health, and writing them back would duplicate the user's own Apple Watch/gym-app workouts.
+    ///
+    /// Sync identity includes start and sport, so simultaneous different activities cannot overwrite
+    /// each other. The version is committed only after the workout and any authorized route succeed.
+    private func writeWorkouts(whoopStore: WhoopStore, fromTs: Int, toTs: Int) async throws -> Int {
+        guard store.authorizationStatus(for: .workoutType()) == .sharingAuthorized else { return 0 }
+        let rows = try await repo.healthExportWorkouts(from: fromTs, to: toTs)
+        func key(_ row: WorkoutRow) -> String { HealthWriteback.appleHealthWorkoutKey(startTs: row.startTs) + ":" + row.sport }
+        // Resolve recording evidence before any replacement delete. A failed SQLite read must not
+        // strand the previous Health copy without a replacement.
+        var capturedRecordings: [String: CompletedWorkoutRecording] = [:]
         for row in rows {
-            let start = Date(timeIntervalSince1970: TimeInterval(row.startTs))
-            let end = Date(timeIntervalSince1970: TimeInterval(row.endTs))
-            guard end > start else { continue }
+            let originals = try await repo.workoutRecordings(for: row)
+            capturedRecordings["\(row.startTs):\(row.sport)"] = originals.first { original in
+                original.row.startTs == row.startTs && original.row.endTs == row.endTs
+                    && original.row.sport == row.sport && original.row.durationS == row.durationS
+                    && original.row.distanceM == row.distanceM
+            }
+        }
+        // Apple Health's active energy excludes resting metabolism. NOOP's own session figures (strap,
+        // detected, manual, lifting) are GROSS — basal plus the energy above it — so they are written
+        // as their active share; a lane that already records active energy is written as it is.
+        let energyProfile = ProfileStore.persistedAnalyticsProfile
+        func activeKcal(_ row: WorkoutRow) -> Double? {
+            guard let kcal = row.energyKcal, kcal > 0 else { return nil }
+            guard Repository.contributionSource(row.source).includesRestingEnergy else { return kcal }
+            let seconds = row.durationS ?? Double(row.endTs - row.startTs)
+            return WorkoutEnergyEstimate.activeShare(grossKcal: kcal, seconds: seconds,
+                                                     profile: energyProfile).flatMap { $0 > 0 ? $0 : nil }
+        }
+
+        var written = 0
+        for row in rows {
+            let recording = capturedRecordings["\(row.startTs):\(row.sport)"]
+            let start = Date(timeIntervalSince1970: recording?.timeline.startUnixSeconds ?? TimeInterval(row.startTs))
+            let end = Date(timeIntervalSince1970: recording?.timeline.endUnixSeconds ?? TimeInterval(row.endTs))
+            guard end > start else { throw CocoaError(.validationMissingMandatoryProperty) }
+            let route = recording?.route ?? RouteStore.loadWithPoints(startTs: row.startTs, sport: row.sport)
+            let heartRate = try await ownHeartRateSamples(start: start, end: end).filter { sample in
+                !(recording?.timeline.pauses ?? []).contains { pause in
+                    sample.endDate.timeIntervalSince1970 > pause.startUnixSeconds && sample.startDate.timeIntervalSince1970 < (pause.endUnixSeconds ?? end.timeIntervalSince1970)
+                }
+            }
+            // Where the session happened, from the catalogue, for EVERY row rather than only a recorded
+            // one: a hand-logged treadmill run carried no location at all and read as outdoors (#2928).
+            // `either` is resolved by whether a route was actually captured.
+            let location = WorkoutCatalog.healthLocation(sportNamed: recording?.row.sport ?? row.sport,
+                                                         hasRoute: !(route?.points?.isEmpty ?? true))
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+            var payload = try encoder.encode(row)
+            payload.append(try encoder.encode(recording))
+            payload.append(try encoder.encode(route))
+            payload.append(try encoder.encode(activeKcal(row)))
+            // The location travels in the fingerprint: it is part of the object written, so a row whose
+            // flag changes (or one exported before this carried any) is rewritten on the next pass
+            // instead of keeping a stale "outdoors" reading for ever.
+            payload.append(Data("loc:\(location.environment.rawValue)|swim:\(location.swim?.rawValue ?? "-")".utf8))
+            let childTypes: [HKObjectType] = [HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned),
+                Self.distanceTypeId(forSport: row.sport).flatMap(HKQuantityType.quantityType(forIdentifier:)),
+                HKSeriesType.workoutRoute()].compactMap { $0 }
+            payload.append(Data(childTypes.map { "\($0.identifier):\(store.authorizationStatus(for: $0).rawValue)" }.joined(separator: "|").utf8))
+            payload.append(Data(heartRate.map { $0.uuid.uuidString }.sorted().joined(separator: "|").utf8))
+            let fingerprint = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            let version = try await whoopStore.planHealthExports([(id: HKObjectType.workoutType().identifier + "|" + key(row), fingerprint: fingerprint)])[0]
+            guard version.needsSave else { continue }
+            let childMetadata: [String: Any] = [Self.originMetadataKey: Self.originMetadataValue,
+                HKMetadataKeyExternalUUID: key(row), HKMetadataKeySyncVersion: NSNumber(value: version.revision)]
             let config = HKWorkoutConfiguration()
             config.activityType = Self.activityType(forSport: row.sport)
+            config.locationType = switch location.environment {
+            case .indoor: .indoor
+            case .outdoor: .outdoor
+            case .either: .unknown
+            }
+            if let swim = location.swim {
+                config.swimmingLocationType = swim == .pool ? .pool : .openWater
+            }
             let builder = HKWorkoutBuilder(healthStore: store, configuration: config, device: .local())
+            // Only unchanged original capture is eligible: an edited/merged envelope is not the event clock.
             do {
                 try await builder.beginCollection(at: start)
-                try await builder.addMetadata([HKMetadataKeyExternalUUID: key(row)])
+                var workoutMetadata: [String: Any] = [HKMetadataKeyExternalUUID: key(row),
+                                                      HKMetadataKeySyncIdentifier: version.id,
+                                                      HKMetadataKeySyncVersion: NSNumber(value: version.revision),
+                                                      Self.originMetadataKey: Self.originMetadataValue]
+                // The indoor flag and the swimming water, which is what a reader outside Health looks at:
+                // Strava reads `HKMetadataKeyIndoorWorkout`, and without it a treadmill run exported from
+                // here showed as an outdoor run. Written only when the sport actually says so (#2928).
+                if let indoor = location.isIndoor {
+                    workoutMetadata[HKMetadataKeyIndoorWorkout] = NSNumber(value: indoor)
+                }
+                if let swim = location.swim {
+                    let type: HKWorkoutSwimmingLocationType = swim == .pool ? .pool : .openWater
+                    workoutMetadata[HKMetadataKeySwimmingLocationType] = NSNumber(value: type.rawValue)
+                }
+                // The barometer's climb, as Apple's own workouts carry it.
+                if let ascent = recording?.timeline.ascentM {
+                    workoutMetadata[HKMetadataKeyElevationAscended] = HKQuantity(unit: .meter(), doubleValue: ascent)
+                }
+                if let descent = recording?.timeline.descentM {
+                    workoutMetadata[HKMetadataKeyElevationDescended] = HKQuantity(unit: .meter(), doubleValue: descent)
+                }
+                try await builder.addMetadata(workoutMetadata)
+                if let recording {
+                    // This is one real sport, not a synthetic multisport workout. Interval phases
+                    // belong to segment events; the captured activity covers the original session.
+                    let activity = HKWorkoutActivity(workoutConfiguration: config, start: start, end: end,
+                        metadata: [Self.originMetadataKey: Self.originMetadataValue])
+                    try await builder.addWorkoutActivity(activity)
+                    let recordedEvents = WorkoutRecordingEvents.make(timeline: recording.timeline,
+                        fallbackStart: start.timeIntervalSince1970, end: end.timeIntervalSince1970,
+                        activeSeconds: row.durationS ?? end.timeIntervalSince(start))
+                    let events = recordedEvents.map { event in
+                        let type: HKWorkoutEventType = switch event.kind {
+                        case .pause: .pause
+                        case .resume: .resume
+                        case .lap: .lap
+                        case .segment: .segment
+                        }
+                        return HKWorkoutEvent(type: type, dateInterval: DateInterval(
+                            start: Date(timeIntervalSince1970: event.start), end: Date(timeIntervalSince1970: event.end)), metadata: nil)
+                    }
+                    if !events.isEmpty { try await builder.addWorkoutEvents(events) }
+                }
                 var extras: [HKSample] = []
-                if let kcal = row.energyKcal, kcal > 0,
+                if let kcal = activeKcal(row),
                    let t = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned),
                    store.authorizationStatus(for: t) == .sharingAuthorized {
                     extras.append(HKQuantitySample(type: t, quantity: .init(unit: .kilocalorie(), doubleValue: kcal),
-                                                   start: start, end: end))
+                                                   start: start, end: end,
+                                                   metadata: childMetadata.merging([HKMetadataKeySyncIdentifier: version.id + ":energy"]) { _, new in new }))
                 }
                 if let meters = row.distanceM, meters > 0,
                    let id = Self.distanceTypeId(forSport: row.sport),
                    let t = HKQuantityType.quantityType(forIdentifier: id),
                    store.authorizationStatus(for: t) == .sharingAuthorized {
                     extras.append(HKQuantitySample(type: t, quantity: .init(unit: .meter(), doubleValue: meters),
-                                                   start: start, end: end))
+                                                   start: start, end: end,
+                                                   metadata: childMetadata.merging([HKMetadataKeySyncIdentifier: version.id + ":distance"]) { _, new in new }))
                 }
+                extras.append(contentsOf: heartRate.map { $0 as HKSample })
                 if !extras.isEmpty { try await builder.addSamples(extras) }
                 try await builder.endCollection(at: end)
-                let workout = try await builder.finishWorkout()
+                guard let workout = try await builder.finishWorkout() else { throw CocoaError(.fileWriteUnknown) }
+                HealthSyncStats.recordSaved(1 + extras.count)
+                written += 1
 
                 // #2340: workout route write-back. Load the encoded polyline and its original point
                 // measurements from the Apple-only side-store and attach them to the finished workout.
                 // We only do this if the workout type supports a distance (GPS) route.
-                if let workout,
-                   Self.distanceTypeId(forSport: row.sport) != nil,
+                if Self.distanceTypeId(forSport: row.sport) != nil,
                    store.authorizationStatus(for: HKSeriesType.workoutRoute()) == .sharingAuthorized,
-                   let route = RouteStore.loadWithPoints(startTs: row.startTs, sport: row.sport),
+                   let route,
                    !route.polyline.isEmpty,
                    route.hasExportableMeasurements,
                    let points = route.points {
                     let routeBuilder = HKWorkoutRouteBuilder(healthStore: store, device: .local())
                     do {
                         let locs = points.map { point in
+                            // Without a measured height, or without Apple's accuracy for it, the location says
+                            // so (vertical accuracy −1), so Health never reads the route as lying at sea level.
                             CLLocation(coordinate: CLLocationCoordinate2D(latitude: point.lat, longitude: point.lon),
-                                       altitude: 0, horizontalAccuracy: point.accuracyM, verticalAccuracy: -1,
+                                       altitude: point.altitudeM ?? 0, horizontalAccuracy: point.accuracyM,
+                                       verticalAccuracy: point.altitudeM == nil ? -1 : (point.altitudeAccuracyM ?? -1),
                                        timestamp: Date(timeIntervalSince1970: Double(point.tMs) / 1000))
                         }
                         try await routeBuilder.insertRouteData(locs)
-                        try await routeBuilder.finishRoute(with: workout, metadata: nil)
+                        try await routeBuilder.finishRoute(with: workout, metadata: childMetadata.merging([HKMetadataKeySyncIdentifier: version.id + ":route"]) { _, new in new })
                     } catch {
-                        // Route is optional enrichment. Discard its uncommitted series and retain the workout.
                         routeBuilder.discard()
-                        // HealthKit route attachment failures are intentionally silent: writeBack's
-                        // lastError describes workout/sync failures, while this enrichment can safely be retried.
+                        throw error
                     }
                 }
+                try await whoopStore.commitHealthExports([version])
+                let legacyPredicate = NSCompoundPredicate(andPredicateWithSubpredicates: [HKQuery.predicateForObjects(from: HKSource.default()),
+                    HKQuery.predicateForObjects(withMetadataKey: HKMetadataKeyExternalUUID, allowedValues: [key(row)])])
+                let legacy = try await HealthSampleWriter.query(type: .workoutType(), predicate: legacyPredicate, store: store).compactMap { $0 as? HKWorkout }.filter { $0.metadata?[HKMetadataKeySyncIdentifier] == nil }
+                for old in legacy { try await removeOwnedWorkout(old, whoopStore: whoopStore) }
             } catch {
                 builder.discardWorkout()
                 throw error
             }
         }
+        try await deleteOrphanedWorkouts(fromTs: fromTs, toTs: toTs, keeping: Set(rows.map(key)), whoopStore: whoopStore)
+        return written
     }
 
     /// Reverse of `sportName`: NOOP's sport label → the `HKWorkoutActivityType` written to Health.
     /// Labels the forward map collapses (e.g. boxing/kickboxing → "Boxing") reverse to the first
     /// member; unknown labels fall back to `.other`, never dropped.
-    private static func activityType(forSport sport: String) -> HKWorkoutActivityType {
+    nonisolated static func activityType(forSport sport: String) -> HKWorkoutActivityType {
         if sport == LiftingImporter.sport { return .traditionalStrengthTraining }
-        switch sport.lowercased() {
-        case "running":       return .running
-        case "walking":       return .walking
-        case "hiking":        return .hiking
-        case "cycling":       return .cycling
-        case "hiit":          return .highIntensityIntervalTraining
-        case "core training": return .coreTraining
-        case "yoga":          return .yoga
-        case "pilates":       return .pilates
-        case "rowing":        return .rowing
-        case "elliptical":    return .elliptical
-        case "stairs":        return .stairClimbing
-        case "jump rope":     return .jumpRope
-        case "boxing":        return .boxing
-        case "basketball":    return .basketball
-        case "soccer":        return .soccer
-        case "football":      return .americanFootball
-        case "baseball":      return .baseball
-        case "badminton":     return .badminton
-        case "tennis":        return .tennis
-        case "table tennis":  return .tableTennis
-        case "volleyball":    return .volleyball
-        case "squash":        return .squash
-        case "martial arts":  return .martialArts
-        case "dancing":       return .dance
-        case "golf":          return .golf
-        case "climbing":      return .climbing
-        case "skiing":        return .downhillSkiing
-        case "snowboarding":  return .snowboarding
-        case "swimming":      return .swimming
-        case "surfing":       return .surfingSports
-        case "paddling":      return .paddleSports
-        default:              return .other
+        guard let type = KnownWorkoutType.resolving(sport) else {
+            switch sport.lowercased() {
+            case "core training": return .coreTraining
+            case "stairs": return .stairClimbing
+            case "football": return .americanFootball
+            case "swimming": return .swimming
+            case "paddling": return .paddleSports
+            default: return .other
+            }
+        }
+        switch type {
+        case .running, .treadmillRun:
+            return .running
+        case .walking, .treadmillWalk, .nordicWalking, .rucking:
+            return .walking
+        case .hiking:
+            return .hiking
+        case .cycling, .indoorCycle, .mountainBiking, .spinning:
+            return .cycling
+        case .openWaterSwim, .poolSwim:
+            return .swimming
+        case .rowing, .rowMachine:
+            return .rowing
+        case .elliptical:
+            return .elliptical
+        case .strength, .bodybuilding, .weightlifting, .powerlifting:
+            return .traditionalStrengthTraining
+        case .calisthenics:
+            return .functionalStrengthTraining
+        case .crossfit, .bootCamp:
+            return .crossTraining
+        case .hiit:
+            return .highIntensityIntervalTraining
+        case .yoga:
+            return .yoga
+        case .pilates:
+            return .pilates
+        case .stretching:
+            return .flexibility
+        case .boxing:
+            return .boxing
+        case .kickboxing, .muayThai:
+            return .kickboxing
+        case .basketball, .netball:
+            return .basketball
+        case .soccer, .gaelicFootball:
+            return .soccer
+        case .americanFootball:
+            return .americanFootball
+        case .australianFootball:
+            return .australianFootball
+        case .baseball:
+            return .baseball
+        case .softball:
+            return .softball
+        case .badminton:
+            return .badminton
+        case .tennis, .padel, .pickleball:
+            return .tennis
+        case .squash:
+            return .squash
+        case .racquetball:
+            return .racquetball
+        case .tableTennis:
+            return .tableTennis
+        case .volleyball, .sandVolleyball, .spikeball:
+            return .volleyball
+        case .martialArts, .jiuJitsu, .judo:
+            return .martialArts
+        case .dancing, .ballet, .breakdancing:
+            return .dance
+        case .golf, .discGolf:
+            return .golf
+        case .climbing:
+            return .climbing
+        case .skiing:
+            return .downhillSkiing
+        case .snowboarding:
+            return .snowboarding
+        case .snowshoeing:
+            return .snowSports
+        case .bowling:
+            return .bowling
+        case .iceHockey, .fieldHockey, .hurlingCamogie:
+            return .hockey
+        case .rugby:
+            return .rugby
+        case .cricket:
+            return .cricket
+        case .handball:
+            return .handball
+        case .waterPolo:
+            return .waterPolo
+        case .lacrosse:
+            return .lacrosse
+        case .frisbee:
+            return .play
+        case .surfing, .kiteboarding:
+            return .surfingSports
+        case .kayaking, .standUpPaddleboard:
+            return .paddleSports
+        case .sailing:
+            return .sailing
+        case .scubaDiving:
+            return .waterSports
+        case .iceSkating, .inlineSkating, .skateboarding:
+            return .skatingSports
+        case .gymnastics, .cheerleading:
+            return .gymnastics
+        case .fencing:
+            return .fencing
+        case .stairClimber:
+            return .stairClimbing
+        case .jumpRope:
+            return .jumpRope
+        case .archery:
+            return .archery
+        case .fishing:
+            return .fishing
+        case .hunting:
+            return .hunting
+        case .curling:
+            return .curling
+        case .meditation:
+            return .mindAndBody
+        case .horsebackRiding, .polo:
+            return .equestrianSports
+        case .wheelchair:
+            return .wheelchairWalkPace
+        case .billiards, .darts, .paintball, .parkour, .skydiving, .gaming, .motorRacing, .motocross, .other:
+            return .other
         }
     }
 
     /// Which distance quantity a sport's `distanceM` maps to; nil for sports whose Health distance
     /// type NOOP doesn't request share access for (e.g. swimming).
     private static func distanceTypeId(forSport sport: String) -> HKQuantityTypeIdentifier? {
-        switch sport.lowercased() {
-        case "running", "walking", "hiking": return .distanceWalkingRunning
-        case "cycling":                      return .distanceCycling
-        default:                             return nil
+        switch KnownWorkoutType.resolving(sport) {
+        case .running, .treadmillRun, .walking, .treadmillWalk, .nordicWalking, .hiking, .rucking,
+             .wheelchair:
+            return .distanceWalkingRunning
+        case .cycling, .indoorCycle, .mountainBiking, .spinning:
+            return .distanceCycling
+        default:
+            return nil
         }
     }
 
@@ -1468,8 +3239,83 @@ final class HealthKitBridge: ObservableObject {
     /// output back in as "apple-health" data — which would make the strap and "Apple Health" plot the
     /// same line for a strap-only user, and bias the apple-health average for someone who also has a
     /// watch. `HKSource.default()` is this app's own source. (Reimplemented from @vulnix0x4's PR #375.)
-    private static var notNoopAuthored: NSPredicate {
-        NSCompoundPredicate(notPredicateWithSubpredicate: HKQuery.predicateForObjects(from: [HKSource.default()]))
+    nonisolated static var notNoopAuthored: NSPredicate {
+        let currentSource = HKQuery.predicateForObjects(from: [HKSource.default()])
+        let stableOrigin = HKQuery.predicateForObjects(
+            withMetadataKey: originMetadataKey,
+            allowedValues: [originMetadataValue])
+        let notNoop = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            NSCompoundPredicate(notPredicateWithSubpredicate: currentSource),
+            NSCompoundPredicate(notPredicateWithSubpredicate: stableOrigin),
+        ])
+        #if DEBUG
+        // The simulator's seeded Apple Watch (`DebugHealthKitSeed`) is written by this app but stands in
+        // for a real watch, so it is read like one. Release builds do not contain the seed.
+        let seed = HKQuery.predicateForObjects(withMetadataKey: DebugHealthKitSeed.markerKey, allowedValues: [true])
+        return NSCompoundPredicate(orPredicateWithSubpredicates: [notNoop, seed])
+        #else
+        return notNoop
+        #endif
+    }
+
+    /// Client-side superset of `notNoopAuthored`. The prefix fallback must remain here because
+    /// HealthKit rejects `.beginsWith` for `HKMetadataKeyExternalUUID` at query execution time.
+    nonisolated static func isNoopAuthored(_ object: HKObject) -> Bool {
+        #if DEBUG
+        if (object.metadata?[DebugHealthKitSeed.markerKey] as? Bool) == true { return false }
+        #endif
+        return isNoopAuthored(currentSource: object.sourceRevision.source == HKSource.default(),
+                       origin: object.metadata?[originMetadataKey] as? String,
+                       externalUUID: object.metadata?[HKMetadataKeyExternalUUID] as? String)
+    }
+
+    /// Pure seam for the three generations of write-back identity. Kept internal so the iOS test target
+    /// can prove that current-source, stable-origin and legacy UUID samples are rejected independently.
+    nonisolated static func isNoopAuthored(currentSource: Bool, origin: String?, externalUUID: String?) -> Bool {
+        currentSource || origin == originMetadataValue || externalUUID?.hasPrefix("noop:") == true
+    }
+
+    /// Whether a deleted object's sync identifier is one NOOP wrote. A deletion carries no source and only
+    /// the sync identifier and version as metadata, so this is the one way to recognise NOOP's own
+    /// replacements: every versioned save retires the previous revision, and HealthKit reports that as a
+    /// deletion to the observer. Treating those as deletions made in Health started a history repair and
+    /// a 31-day sync, whose write-back replaced samples again and woke the observer once more.
+    /// `HealthSampleWriter` writes `<type identifier>|noop:…`; the bare prefix covers a key saved unwrapped.
+    nonisolated static func isNoopSyncIdentifier(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id.hasPrefix("noop:") || id.contains("|noop:")
+    }
+
+    /// How close two weights have to be before one is treated as an ECHO of the other rather than a
+    /// fresh edit. A real edit almost never lands within 50 g of the value it is replacing by
+    /// coincidence; a round-trip through Health reproduces it exactly.
+    nonisolated static let weightEchoToleranceKg = 0.05
+
+    /// Whether a change to `ProfileStore.weightKg` is a genuine user edit that belongs in Apple Health.
+    ///
+    /// Two echoes have to be rejected, and they arrive from opposite directions:
+    ///
+    ///   • `lastImported` — the "Health always wins" reconcile (`Repository.reconcileProfileWeight`)
+    ///     sets the profile from the freshest reading, which fires the very publisher that would
+    ///     write it back.
+    ///   • `lastSelfWritten` — a weigh-in logged in NOOP writes itself to Health under ITS OWN day and
+    ///     then updates the profile, firing the same publisher. Without this arm that echo would write
+    ///     a SECOND sample dated TODAY, so entering last Tuesday's weigh-in would also plant today's
+    ///     weight in Health.
+    ///
+    /// A nil reference means "nothing recorded yet" (first install, nothing written), which cannot be
+    /// an echo of anything — so it never suppresses the write.
+    ///
+    /// Pure seam, like `isNoopAuthored` above, so the iOS test target can prove each arm independently
+    /// instead of the rule living as two inline `guard`s in `StrandiOSApp`'s view builder.
+    nonisolated static func shouldWriteProfileWeight(_ kg: Double,
+                                                     lastImported: Double?,
+                                                     lastSelfWritten: Double?) -> Bool {
+        func isEcho(of reference: Double?) -> Bool {
+            guard let reference else { return false }
+            return abs(kg - reference) <= weightEchoToleranceKg
+        }
+        return !isEcho(of: lastImported) && !isEcho(of: lastSelfWritten)
     }
 
     /// Returns TRUE when the query completed, FALSE when HealthKit handed back an error.
@@ -1503,7 +3349,7 @@ final class HealthKitBridge: ObservableObject {
             HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
             Self.notNoopAuthored,
         ])
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[(ts: Int, steps: Int)], Error>) in
+        return try await HealthQueryWait.run(store) { (cont: HealthQueryAnswer<[(ts: Int, steps: Int)]>) in
             let q = HKStatisticsCollectionQuery(quantityType: type, quantitySamplePredicate: predicate,
                                                 options: .cumulativeSum, anchorDate: anchor,
                                                 intervalComponents: DateComponents(hour: 1))
@@ -1521,7 +3367,7 @@ final class HealthKitBridge: ObservableObject {
                 }
                 cont.resume(returning: rows)
             }
-            store.execute(q)
+            return q
         }
     }
 
@@ -1544,7 +3390,7 @@ final class HealthKitBridge: ObservableObject {
     }
 
     private func collect(_ id: HKQuantityTypeIdentifier, unit: HKUnit, start: Date, end: Date,
-                         op: HKStatisticsOptions, sink: @escaping (String, Double) -> Void) async -> HealthRead {
+                         op: HKStatisticsOptions, sink: (String, Double) -> Void) async -> HealthRead {
         guard let type = HKQuantityType.quantityType(forIdentifier: id) else { return .unavailable }
         let cal = Calendar.current
         let anchor = cal.startOfDay(for: start)
@@ -1552,7 +3398,7 @@ final class HealthKitBridge: ObservableObject {
             HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
             Self.notNoopAuthored,
         ])
-        return await withCheckedContinuation { (cont: CheckedContinuation<HealthRead, Never>) in
+        let days = await HealthQueryWait.run(store, ifTimedOut: nil) { (cont: HealthQueryAnswer<[(String, Double)]?>) in
             let q = HKStatisticsCollectionQuery(quantityType: type, quantitySamplePredicate: predicate,
                                                 options: op, anchorDate: anchor,
                                                 intervalComponents: DateComponents(day: 1))
@@ -1560,56 +3406,329 @@ final class HealthKitBridge: ObservableObject {
                 // A nil `results` with an error is a FAILED read, not an empty one: it says nothing
                 // about the metric, so a caller that writes must not write it. A query that RAN and
                 // found nothing resumes `.read`, because absence is then a real answer.
-                guard error == nil, let results else { cont.resume(returning: .failed); return }
+                guard error == nil, let results else { cont.resume(returning: nil); return }
+                var days: [(String, Double)] = []
                 results.enumerateStatistics(from: start, to: end) { stats, _ in
                     let q: HKQuantity?
                     switch op {
                     case .cumulativeSum:     q = stats.sumQuantity()
                     case .discreteAverage:   q = stats.averageQuantity()
                     case .discreteMax:       q = stats.maximumQuantity()
-                    case .discreteMostRecent: q = stats.mostRecentQuantity()
+                    case .mostRecent: q = stats.mostRecentQuantity()
                     default:                 q = stats.averageQuantity()
                     }
-                    if let q { sink(HealthKitBridge.dayString(stats.startDate), q.doubleValue(for: unit)) }
+                    if let q { days.append((HealthKitBridge.dayString(stats.startDate), q.doubleValue(for: unit))) }
                 }
-                cont.resume(returning: .read)
+                cont.resume(returning: days)
             }
-            store.execute(q)
+            return q
+        }
+        // `sink` runs here on the pass, never in the handler, which HealthKit may still call after a timeout.
+        guard let days else { return .failed }
+        for (day, value) in days { sink(day, value) }
+        return .read
+    }
+
+    /// Read all four nutrition quantities with HealthKit's source separation intact. Returning nil
+    /// means one query failed, so the caller must retain the prior local snapshot rather than treating
+    /// the failure as four empty series.
+    private func collectNutrition(start: Date, end: Date) async -> [NutritionHealthSourceDay]? {
+        typealias Sample = (day: String, source: NutritionHealthSource, value: Double)
+
+        func metric(_ id: HKQuantityTypeIdentifier, unit: HKUnit) async -> [Sample]? {
+            guard let type = HKQuantityType.quantityType(forIdentifier: id) else { return nil }
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
+                Self.notNoopAuthored,
+            ])
+            return await HealthQueryWait.run(store, ifTimedOut: nil) { continuation in
+                let query = HKStatisticsCollectionQuery(
+                    quantityType: type, quantitySamplePredicate: predicate,
+                    options: [.cumulativeSum, .separateBySource],
+                    anchorDate: Calendar.current.startOfDay(for: start),
+                    intervalComponents: DateComponents(day: 1))
+                query.initialResultsHandler = { _, results, error in
+                    guard error == nil, let results else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    var samples: [Sample] = []
+                    results.enumerateStatistics(from: start, to: end) { statistics, _ in
+                        for source in statistics.sources ?? [] where source != HKSource.default() {
+                            guard let quantity = statistics.sumQuantity(for: source) else { continue }
+                            let value = quantity.doubleValue(for: unit)
+                            guard value.isFinite, value > 0 else { continue }
+                            samples.append((
+                                day: Self.dayString(statistics.startDate),
+                                source: .init(id: source.bundleIdentifier, name: source.name),
+                                value: value))
+                        }
+                    }
+                    continuation.resume(returning: samples)
+                }
+                return query
+            }
+        }
+
+        guard let calories = await metric(.dietaryEnergyConsumed, unit: .kilocalorie()),
+              let protein = await metric(.dietaryProtein, unit: .gramUnit(with: .none)),
+              let carbs = await metric(.dietaryCarbohydrates, unit: .gramUnit(with: .none)),
+              let fat = await metric(.dietaryFatTotal, unit: .gramUnit(with: .none))
+        else { return nil }
+
+        struct Key: Hashable { let day: String; let sourceId: String }
+        var rows: [Key: NutritionHealthSourceDay] = [:]
+        func merge(_ samples: [Sample], keyPath: WritableKeyPath<NutritionHealthSourceDay, Double?>) {
+            for sample in samples {
+                let key = Key(day: sample.day, sourceId: sample.source.id)
+                var row = rows[key] ?? .init(day: sample.day, source: sample.source,
+                                             calories: nil, proteinG: nil, carbsG: nil, fatG: nil)
+                row[keyPath: keyPath] = sample.value
+                rows[key] = row
+            }
+        }
+        merge(calories, keyPath: \.calories)
+        merge(protein, keyPath: \.proteinG)
+        merge(carbs, keyPath: \.carbsG)
+        merge(fat, keyPath: \.fatG)
+        return rows.values.sorted {
+            $0.day == $1.day ? $0.source.id < $1.source.id : $0.day < $1.day
         }
     }
 
-    private func collectSleep(start: Date, end: Date,
-                              sink: @escaping (String, Double?, Double?, Double?, Double?) -> Void) async {
-        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
+    /// Daily cumulative collector that keeps Health sources separate. Apple Watch wins when present;
+    /// otherwise the largest single source wins. This avoids adding an iPhone/app echo to a watch total.
+    @discardableResult
+    private func collectPreferredCumulative(_ id: HKQuantityTypeIdentifier, unit: HKUnit,
+                                            start: Date, end: Date,
+                                            sink: (String, Double) -> Void) async -> HealthRead {
+        guard let type = HKQuantityType.quantityType(forIdentifier: id) else { return .unavailable }
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            HKQuery.predicateForSamples(withStart: start, end: end, options: []),
+            HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
             Self.notNoopAuthored,
         ])
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let q = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
-                var asleep: [String: Double] = [:], deep: [String: Double] = [:]
-                var rem: [String: Double] = [:], core: [String: Double] = [:]
-                for case let s as HKCategorySample in samples ?? [] {
-                    let mins = s.endDate.timeIntervalSince(s.startDate) / 60
-                    let day = HealthKitBridge.dayString(s.endDate)
-                    switch s.value {
-                    case HKCategoryValueSleepAnalysis.asleepDeep.rawValue:
-                        deep[day, default: 0] += mins; asleep[day, default: 0] += mins
-                    case HKCategoryValueSleepAnalysis.asleepREM.rawValue:
-                        rem[day, default: 0] += mins; asleep[day, default: 0] += mins
-                    case HKCategoryValueSleepAnalysis.asleepCore.rawValue, HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue:
-                        core[day, default: 0] += mins; asleep[day, default: 0] += mins
-                    default:
-                        break
+        let days = await HealthQueryWait.run(store, ifTimedOut: nil) { (cont: HealthQueryAnswer<[(String, Double)]?>) in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: type, quantitySamplePredicate: predicate,
+                options: [.cumulativeSum, .separateBySource],
+                anchorDate: Calendar.current.startOfDay(for: start),
+                intervalComponents: DateComponents(day: 1))
+            query.initialResultsHandler = { _, results, error in
+                guard error == nil, let results else { cont.resume(returning: nil); return }
+                var days: [(String, Double)] = []
+                results.enumerateStatistics(from: start, to: end) { stats, _ in
+                    let values = stats.sources?.compactMap { source -> (HealthEnergySourceKind, Double)? in
+                        guard let quantity = stats.sumQuantity(for: source) else { return nil }
+                        let kind = Self.energySourceKind(
+                            sourceName: source.name, bundleIdentifier: source.bundleIdentifier,
+                            productType: nil, isCurrentApp: source == HKSource.default())
+                        guard kind != .noop else { return nil }
+                        return (kind, quantity.doubleValue(for: unit))
+                    } ?? []
+                    let preferred = values.filter { $0.0 == .appleWatch }.map(\.1).max()
+                        ?? values.map(\.1).max()
+                    if let preferred {
+                        days.append((Self.dayString(stats.startDate), preferred))
                     }
                 }
-                for day in Set(asleep.keys) {
-                    sink(day, asleep[day], deep[day], rem[day], core[day])
-                }
-                cont.resume()
+                cont.resume(returning: days)
             }
-            store.execute(q)
+            return query
         }
+        // As in `collect`: `sink` runs on the pass, not in the handler.
+        guard let days else { return .failed }
+        for (day, value) in days { sink(day, value) }
+        return .read
+    }
+
+    /// Pure source classifier used by both daily arbitration and bucket import.
+    nonisolated static func energySourceKind(sourceName: String?, bundleIdentifier: String?,
+                                             productType: String?, isCurrentApp: Bool) -> HealthEnergySourceKind {
+        if isCurrentApp { return .noop }
+        let joined = [sourceName, bundleIdentifier, productType]
+            .compactMap { $0?.lowercased() }.joined(separator: " ")
+        if joined.contains("noop") { return .noop }
+        if joined.contains("watch") { return .appleWatch }
+        if joined.contains("iphone") || joined.contains("phone") { return .iPhone }
+        return joined.isEmpty ? .unknown : .thirdParty
+    }
+
+    nonisolated private static func normalizedEnergySourceId(name: String, bundle: String,
+                                                              product: String?) -> String {
+        let raw = [bundle, product ?? "", name].joined(separator: ":").lowercased()
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character(String($0)) : "-" }
+        return String(cleaned).replacingOccurrences(of: "--", with: "-")
+    }
+
+    /// Reads only the small set of signals useful for calibrating a WHOOP estimate, then collapses
+    /// them to five-minute source-aware aggregates. Raw HealthKit samples are never persisted.
+    /// nil when any of the reads failed, so the caller can keep the stored window instead of replacing it
+    /// with an empty one.
+    ///
+    /// `nonisolated`, so the loop over every sample runs off the main thread: it reads half a year of samples
+    /// and was the largest single cost on the main thread in the iPhone trace of 2026-12-19. Only the store and
+    /// the device id are read from the bridge, both constants. A sample's source is classified once per source,
+    /// not once per sample.
+    nonisolated private func collectEnergyReferenceBuckets(start: Date, end: Date) async -> [HealthEnergyBucketRow]? {
+        let store = self.store, appleDeviceId = self.appleDeviceId
+        struct Key: Hashable { let sourceId: String; let start: Int }
+        struct SourceKey: Hashable { let name: String; let bundle: String; let product: String?; let current: Bool }
+        var sourceMemo: [SourceKey: (kind: HealthEnergySourceKind, id: String)] = [:]
+        let currentApp = HKSource.default()
+        func classify(_ revision: HKSourceRevision) -> (kind: HealthEnergySourceKind, id: String) {
+            let source = revision.source
+            let key = SourceKey(name: source.name, bundle: source.bundleIdentifier, product: revision.productType,
+                                current: source == currentApp)
+            if let known = sourceMemo[key] { return known }
+            let kind = Self.energySourceKind(sourceName: source.name, bundleIdentifier: source.bundleIdentifier,
+                                             productType: revision.productType, isCurrentApp: key.current)
+            let id = Self.normalizedEnergySourceId(name: source.name, bundle: source.bundleIdentifier,
+                                                   product: revision.productType)
+            sourceMemo[key] = (kind, id)
+            return (kind, id)
+        }
+        struct Acc {
+            var kind: HealthEnergySourceKind
+            var active = 0.0; var hasActive = false
+            var basal = 0.0; var hasBasal = false
+            var hrSum = 0.0; var hrCount = 0
+            var steps = 0; var hasSteps = false
+            var distance = 0.0; var hasDistance = false
+            var strideSum = 0.0; var strideCount = 0
+            var workout = false; var coverage = 0; var samples = 0
+        }
+        var buckets: [Key: Acc] = [:]
+
+        func quantitySamples(_ id: HKQuantityTypeIdentifier) async -> [HKQuantitySample]? {
+            guard let type = HKQuantityType.quantityType(forIdentifier: id) else { return [] }
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
+                Self.notNoopAuthored,
+            ])
+            return await HealthQueryWait.run(store, ifTimedOut: nil) { continuation in
+                let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit,
+                                          sortDescriptors: nil) { _, samples, error in
+                    continuation.resume(returning: error == nil ? ((samples as? [HKQuantitySample]) ?? []) : nil)
+                }
+                return query
+            }
+        }
+
+        let specs: [(HKQuantityTypeIdentifier, HKUnit)] = [
+            (.activeEnergyBurned, .kilocalorie()), (.basalEnergyBurned, .kilocalorie()),
+            (.heartRate, HKUnit.count().unitDivided(by: .minute())), (.stepCount, .count()),
+            (.distanceWalkingRunning, .meter()), (.walkingStepLength, .meter()),
+        ]
+        for (identifier, unit) in specs {
+            guard let samples = await quantitySamples(identifier) else { return nil }
+            for sample in samples where !Self.isNoopAuthored(sample) {
+                let (kind, sourceId) = classify(sample.sourceRevision)
+                guard kind != .noop else { continue }
+                let epoch = Int(sample.startDate.timeIntervalSince1970)
+                let key = Key(sourceId: sourceId,
+                              start: (epoch / HealthEnergyBucketRow.durationSeconds)
+                                * HealthEnergyBucketRow.durationSeconds)
+                var acc = buckets[key] ?? Acc(kind: kind)
+                let value = sample.quantity.doubleValue(for: unit)
+                guard value.isFinite, value >= 0 else { continue }
+                switch identifier {
+                case .activeEnergyBurned: acc.active += value; acc.hasActive = true
+                case .basalEnergyBurned: acc.basal += value; acc.hasBasal = true
+                case .heartRate: acc.hrSum += value; acc.hrCount += 1
+                case .stepCount: acc.steps += Int(value.rounded()); acc.hasSteps = true
+                case .distanceWalkingRunning: acc.distance += value; acc.hasDistance = true
+                case .walkingStepLength: acc.strideSum += value; acc.strideCount += 1
+                default: break
+                }
+                let duration = max(1, Int(sample.endDate.timeIntervalSince(sample.startDate).rounded()))
+                acc.coverage = min(HealthEnergyBucketRow.durationSeconds, acc.coverage + duration)
+                acc.samples += 1
+                buckets[key] = acc
+            }
+        }
+
+        let workoutPredicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForSamples(withStart: start, end: end, options: []), Self.notNoopAuthored,
+        ])
+        let workouts: [HKWorkout] = await HealthQueryWait.run(store, ifTimedOut: []) { continuation in
+            let query = HKSampleQuery(sampleType: .workoutType(), predicate: workoutPredicate,
+                                      limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
+                continuation.resume(returning: (samples as? [HKWorkout]) ?? [])
+            }
+            return query
+        }
+        for workout in workouts where !Self.isNoopAuthored(workout) {
+            let (kind, sourceId) = classify(workout.sourceRevision)
+            guard kind != .noop else { continue }
+            var cursor = Int(workout.startDate.timeIntervalSince1970)
+            let finish = Int(workout.endDate.timeIntervalSince1970)
+            while cursor < finish {
+                let bucketStart = (cursor / HealthEnergyBucketRow.durationSeconds)
+                    * HealthEnergyBucketRow.durationSeconds
+                let key = Key(sourceId: sourceId, start: bucketStart)
+                var acc = buckets[key] ?? Acc(kind: kind)
+                acc.workout = true
+                acc.coverage = min(HealthEnergyBucketRow.durationSeconds,
+                                   max(acc.coverage, min(finish, bucketStart + 300) - max(cursor, bucketStart)))
+                buckets[key] = acc
+                cursor = bucketStart + HealthEnergyBucketRow.durationSeconds
+            }
+        }
+
+        return buckets.map { key, a in
+            let evidence = [a.hasActive, a.hrCount > 0, a.hasSteps || a.hasDistance, a.workout]
+                .filter { $0 }.count
+            let quality = min(1, 0.6 * Double(a.coverage) / 300 + 0.1 * Double(evidence))
+            return HealthEnergyBucketRow(
+                deviceId: appleDeviceId, sourceId: key.sourceId, sourceKind: a.kind,
+                bucketStart: key.start, activeKcal: a.hasActive ? a.active : nil,
+                basalKcal: a.hasBasal ? a.basal : nil,
+                averageHr: a.hrCount > 0 ? a.hrSum / Double(a.hrCount) : nil,
+                steps: a.hasSteps ? a.steps : nil, distanceM: a.hasDistance ? a.distance : nil,
+                strideM: a.strideCount > 0 ? a.strideSum / Double(a.strideCount) : nil,
+                workout: a.workout, coverageSeconds: a.coverage, sampleCount: a.samples,
+                quality: quality)
+        }.sorted { $0.bucketStart == $1.bucketStart ? $0.sourceId < $1.sourceId
+                                                    : $0.bucketStart < $1.bucketStart }
+    }
+
+    private func collectSleep(start: Date, end: Date,
+                              sink: @escaping (String, Double?, Double?, Double?, Double?) -> Void) async -> HealthRead {
+        guard let type = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return .unavailable }
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForSamples(withStart: start.addingTimeInterval(-86_400), end: end, options: []),
+            Self.notNoopAuthored,
+        ])
+        do {
+            let samples = try await HealthSampleWriter.query(type: type, predicate: predicate, store: store)
+            let input = samples.compactMap { object -> HealthSleepResolver.Sample? in
+                guard let sample = object as? HKCategorySample, !Self.isNoopAuthored(sample) else { return nil }
+                let stage: HealthSleepResolver.Stage
+                switch sample.value {
+                case HKCategoryValueSleepAnalysis.asleepDeep.rawValue: stage = .deep
+                case HKCategoryValueSleepAnalysis.asleepREM.rawValue: stage = .rem
+                case HKCategoryValueSleepAnalysis.asleepCore.rawValue: stage = .core
+                case HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue: stage = .unspecified
+                case HKCategoryValueSleepAnalysis.awake.rawValue: stage = .awake
+                default: return nil
+                }
+                let source = sample.sourceRevision.source
+                let watch = Self.energySourceKind(sourceName: source.name, bundleIdentifier: source.bundleIdentifier,
+                    productType: sample.sourceRevision.productType, isCurrentApp: false) == .appleWatch
+                return .init(start: sample.startDate, end: sample.endDate, source: source.bundleIdentifier + "|" + source.name,
+                             isWatch: watch, stage: stage)
+            }
+            var byDay: [String: (asleep: Double, deep: Double, rem: Double, core: Double)] = [:]
+            for night in HealthSleepResolver.resolve(input) where night.wake >= start && night.wake < end {
+                let day = Self.dayString(night.wake)
+                let prior = byDay[day] ?? (0, 0, 0, 0)
+                byDay[day] = (prior.asleep + night.asleep, prior.deep + night.deep,
+                              prior.rem + night.rem, prior.core + night.core)
+            }
+            for (day, value) in byDay { sink(day, value.asleep, value.deep, value.rem, value.core) }
+            return .read
+        } catch { return .failed }
     }
 
     // MARK: - Workouts (#835)
@@ -1640,7 +3759,7 @@ final class HealthKitBridge: ObservableObject {
             HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
             Self.notNoopAuthored,
         ])
-        return await withCheckedContinuation { (cont: CheckedContinuation<[CaffeineIntake]?, Never>) in
+        return await HealthQueryWait.run(store, ifTimedOut: nil) { (cont: HealthQueryAnswer<[CaffeineIntake]?>) in
             let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
             let q = HKSampleQuery(sampleType: type, predicate: predicate,
                                   limit: HKObjectQueryNoLimit, sortDescriptors: [sort]) { _, samples, error in
@@ -1652,6 +3771,7 @@ final class HealthKitBridge: ObservableObject {
                     cont.resume(returning: nil); return
                 }
                 let out: [CaffeineIntake] = samples.compactMap { s in
+                    guard !Self.isNoopAuthored(s) else { return nil }
                     let mg = s.quantity.doubleValue(for: .gramUnit(with: .milli))
                     // A zero or non-finite sample carries no dose worth showing; skip it rather than log
                     // a 0 mg intake, which would pad the "intakes still active" count with nothing.
@@ -1666,28 +3786,188 @@ final class HealthKitBridge: ObservableObject {
                 }
                 cont.resume(returning: out)
             }
-            store.execute(q)
+            return q
         }
     }
 
-    private func collectWorkouts(start: Date, end: Date) async -> [WorkoutRow] {
+    /// Caffeine, alcoholic drinks, mindful minutes, daylight and sexual activity for the journal, or nil when any
+    /// read failed, so the caller never mistakes a failed read for an empty cupboard.
+    private func collectJournalSamples(start: Date, end: Date) async -> [JournalSources.HealthSample]? {
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
             Self.notNoopAuthored,
         ])
+        let wanted: [(HKSampleType?, String, HKUnit?)] = [
+            (HKQuantityType.quantityType(forIdentifier: .dietaryCaffeine), "caffeine", .gramUnit(with: .milli)),
+            (HKQuantityType.quantityType(forIdentifier: .numberOfAlcoholicBeverages), "alcohol", .count()),
+            (HKQuantityType.quantityType(forIdentifier: .timeInDaylight), "daylight", nil),
+            (HKCategoryType.categoryType(forIdentifier: .mindfulSession), "mindful", nil),
+            (HKCategoryType.categoryType(forIdentifier: .sexualActivity), "sexual", nil),
+        ]
+        var out: [JournalSources.HealthSample] = []
+        for (type, kind, unit) in wanted {
+            guard let type else { continue }
+            let samples: [HKSample]? = await HealthQueryWait.run(store, ifTimedOut: nil) { cont in
+                let q = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit,
+                                      sortDescriptors: nil) { _, samples, error in
+                    cont.resume(returning: error == nil ? (samples ?? []) : nil)
+                }
+                return q
+            }
+            guard let samples else { return nil }
+            for s in samples where !Self.isNoopAuthored(s) {
+                var value: Double?
+                if let unit, let q = s as? HKQuantitySample { value = q.quantity.doubleValue(for: unit) }
+                let instant = kind == "caffeine" || kind == "alcohol" || kind == "sexual"
+                out.append(JournalSources.HealthSample(
+                    kind: kind, id: s.uuid.uuidString, start: Int(s.startDate.timeIntervalSince1970),
+                    end: instant ? nil : Int(s.endDate.timeIntervalSince1970), value: value))
+            }
+        }
+        return out
+    }
+
+    private struct WorkoutImportBatch {
+        var rows: [WorkoutRow] = []
+        var metadata: [WorkoutSourceMetadataRow] = []
+        var heartRateBuckets: [String: [WorkoutHeartRateBucketRow]] = [:]
+        var sessionLinks: [TrainingSessionLinkRow] = []
+        var elevations: [WorkoutElevationRow] = []
+    }
+
+    private func collectWorkouts(start: Date, end: Date) async -> WorkoutImportBatch? {
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate),
+            Self.notNoopAuthored,
+        ])
+        guard let workoutsAndRows = await queryWorkouts(predicate: predicate, newestFirst: false,
+                                                  limit: HKObjectQueryNoLimit) else { return nil }
+        return await workoutImportBatch(for: workoutsAndRows, includeRoutes: true)
+    }
+
+    // MARK: - Workout history backfill (AI-16)
+
+    /// Workouts older than this timestamp are still to be read by the history backfill.
+    static let workoutBackfillCursorKey = "health.workoutHistoryBackfillBeforeTs"
+    /// Set once the backfill has read the oldest workout Health holds.
+    static let workoutBackfillDoneKey = "health.workoutHistoryBackfillDone"
+    /// Workouts per backfill batch, and batches per sync.
+    static let workoutBackfillBatchSize = 50
+    static let workoutBackfillBatchesPerPass = 4
+    private static var workoutBackfillRunning = false
+
+    /// Reads the workout history the regular window never reaches, newest first, a few batches per sync.
+    ///
+    /// The heart-rate minutes, step counts and source app that the 30-day window stores for every new
+    /// workout were never read for the ones imported before that existed (2026-08-17). Without them an old
+    /// walk has no heart rate to fill, and the calorie model's training-based VO₂max has nothing to be
+    /// checked against. Resumable: the cursor moves only after a batch is written.
+    func scheduleWorkoutHistoryBackfill() {
+        guard !UserDefaults.standard.bool(forKey: Self.workoutBackfillDoneKey),
+              !Self.workoutBackfillRunning else { return }
+        Self.workoutBackfillRunning = true
+        Task { @MainActor [weak self] in
+            await self?.backfillWorkoutHistory(maxBatches: Self.workoutBackfillBatchesPerPass)
+            Self.workoutBackfillRunning = false
+        }
+    }
+
+    private func backfillWorkoutHistory(maxBatches: Int) async {
+        guard auth == .authorized, let db = await repo.storeHandle() else { return }
+        let defaults = UserDefaults.standard
+        // The regular sync covers the last 30 days; the history starts where it ends.
+        var cursor = defaults.object(forKey: Self.workoutBackfillCursorKey) as? Int
+            ?? Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970) - 30 * 86_400
+        var batches = 0
+        var freed = false
+        while batches < maxBatches, !syncing, !passStopped {
+            // By START, like the regular window (`strictStartDate`): a workout belongs to the pass that
+            // holds its start, so one spanning the boundary is read exactly once.
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                NSPredicate(format: "%K < %@", HKPredicateKeyPathStartDate,
+                            Date(timeIntervalSince1970: TimeInterval(cursor)) as NSDate),
+                Self.notNoopAuthored,
+            ])
+            // A failed read ends this pass with the cursor where it is; only an answer with no workouts
+            // at all means the history has been read.
+            guard let pairs = await queryWorkouts(predicate: predicate, newestFirst: true,
+                                                  limit: Self.workoutBackfillBatchSize) else { break }
+            guard let oldest = pairs.map({ $0.1.startTs }).min(),
+                  let newest = pairs.map({ $0.1.startTs }).max() else {
+                defaults.set(true, forKey: Self.workoutBackfillDoneKey)
+                break
+            }
+            // Routes are left to the regular window and the full import: a decade of GPS tracks is the
+            // one part of a workout this pass does not need.
+            let batch = await workoutImportBatch(for: pairs, includeRoutes: false)
+            do {
+                try await db.upsertWorkouts(batch.rows, deviceId: appleDeviceId)
+                try await db.upsertWorkoutSourceMetadata(batch.metadata)
+                try await db.upsertTrainingSessionLinks(batch.sessionLinks)
+                for (componentKey, buckets) in batch.heartRateBuckets {
+                    try await db.replaceWorkoutHeartRateBuckets(componentKey: componentKey, rows: buckets)
+                }
+                try await db.upsertWorkoutElevations(batch.elevations)
+                if try await repo.fillAppleWorkoutHeartRate(from: oldest, to: newest) > 0 { freed = true }
+            } catch {
+                break   // the cursor stays; the next sync tries this batch again
+            }
+            // The next batch starts strictly before the oldest start just read.
+            cursor = oldest
+            defaults.set(cursor, forKey: Self.workoutBackfillCursorKey)
+            batches += 1
+        }
+        // Sessions whose Watch trace just arrived were freed from the cardio ledger; price them now.
+        if freed { await repo.fillCardioLoadLedger() }
+    }
+
+    /// The workouts matching `predicate` beside the rows NOOP stores for them. Nil when the query failed
+    /// (a locked device's protected data, a revoked permission), which is not the same as none.
+    private func queryWorkouts(predicate: NSPredicate, newestFirst: Bool,
+                               limit: Int) async -> [(HKWorkout, WorkoutRow)]? {
         // #1205: collect the HKWorkout objects alongside the rows so we can fetch their GPS routes
         // after the sample query completes. Routes are separate HKWorkoutRoute samples associated
         // with each workout; they cannot be read inside the sample query's completion handler
         // (HealthKit does not allow nested queries on the same store), so we hold the workouts and
         // fetch routes in a second pass below.
-        let workoutsAndRows: [HKWorkout] = await withCheckedContinuation { (cont: CheckedContinuation<[HKWorkout], Never>) in
-            let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
+        await HealthQueryWait.run(store, ifTimedOut: nil) { (cont: HealthQueryAnswer<[(HKWorkout, WorkoutRow)]?>) in
+            let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: !newestFirst)
             let q = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: predicate,
-                                  limit: HKObjectQueryNoLimit, sortDescriptors: [sort]) { _, samples, _ in
-                cont.resume(returning: (samples ?? []).compactMap { $0 as? HKWorkout })
+                                  limit: limit, sortDescriptors: [sort]) { _, samples, error in
+                guard error == nil else { cont.resume(returning: nil); return }
+                // The pairs carry the HKWorkout beside the row so the route query (#1205) can ask
+                // Apple Health for THAT workout's GPS track. The authored filter stays where it was:
+                // a workout NOOP itself wrote back must never be read in again as an import.
+                var pairs: [(HKWorkout, WorkoutRow)] = []
+                for case let workout as HKWorkout in samples ?? [] where !Self.isNoopAuthored(workout) {
+                    let startTs = Int(workout.startDate.timeIntervalSince1970)
+                    let endTs = max(Int(workout.endDate.timeIntervalSince1970), startTs)
+                    let duration = workout.duration > 0 ? workout.duration : Double(endTs - startTs)
+                    let descriptor = HealthWorkoutActivityCatalog.descriptor(for: workout.workoutActivityType)
+                    pairs.append((workout, WorkoutRow(
+                        startTs: startTs,
+                        endTs: endTs,
+                        sport: descriptor.storedName,
+                        source: HealthKitBridge.appleWorkoutSource,
+                        durationS: duration,
+                        energyKcal: workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()),
+                        avgHr: nil,
+                        maxHr: nil,
+                        strain: nil,
+                        distanceM: workout.totalDistance?.doubleValue(for: .meter()),
+                        zonesJSON: nil,
+                        notes: nil, steps: nil)))
+                }
+                cont.resume(returning: pairs)
             }
-            store.execute(q)
+            return q
         }
+    }
+
+    /// Everything stored beside a set of workouts: GPS routes (optional), source metadata with Health's step
+    /// count for the window, the workout's own heart-rate minutes and strength-session links.
+    private func workoutImportBatch(for workoutsAndRows: [(HKWorkout, WorkoutRow)],
+                                    includeRoutes: Bool) async -> WorkoutImportBatch {
         // #1205: fetch and store GPS routes for each workout. Best-effort — a route read failure
         // (permission not granted, no route data, HealthKit error) leaves the workout intact with
         // no map, which is exactly the pre-change behaviour. Stored via RouteStore under the same
@@ -1697,150 +3977,182 @@ final class HealthKitBridge: ObservableObject {
         // 500-workout first import would decode and re-encode a 400-entry map 500 times, on the order of
         // a gigabyte of JSON through UserDefaults. `storeAll` applies the same eviction, once.
         var importedRoutes: [(route: WorkoutRoute, startTs: Int, sport: String)] = []
-        for workout in workoutsAndRows {
+        for (workout, row) in workoutsAndRows where includeRoutes {
             if let route = await Self.fetchWorkoutRoute(for: workout, store: store),
                route.count >= 2 {
                 let latLngs = route.map { RouteMath.LatLng($0.lat, $0.lon) }
                 let polyline = RouteMath.encode(latLngs)
                 let distanceM = RouteMath.totalMeters(latLngs)
+                // Keyed by the stored row's own start and sport label, which is what the detail screen
+                // looks the route up by (`HealthWorkoutActivityCatalog` names differ from `sportName`).
                 importedRoutes.append((WorkoutRoute(polyline: polyline, distanceM: distanceM, points: route),
-                                       Int(workout.startDate.timeIntervalSince1970),
-                                       Self.sportName(workout.workoutActivityType)))
+                                       row.startTs, row.sport))
             }
         }
-        RouteStore.storeAll(importedRoutes)
-        let profile = repo.strainProfile
-        var rows: [WorkoutRow] = []
-        rows.reserveCapacity(workoutsAndRows.count)
-        for workout in workoutsAndRows {
-            let startTs = Int(workout.startDate.timeIntervalSince1970)
-            let endTs = max(Int(workout.endDate.timeIntervalSince1970), startTs)
-            let appleSamples = await Self.fetchWorkoutHeartRate(for: workout, store: store)
-            let steps = await Self.fetchWorkoutSteps(for: workout, store: store)
-            // Prefer the HR stream HealthKit associates with this workout (for example, Apple Watch).
-            // If that stream is absent or too sparse to score, fall back to the locally stored strap
-            // trace for this exact workout window — the same trace that backs the detail chart.
-            //
-            // ONE stream answers the whole row. The streams are never merged, which would double-count
-            // overlapping beats, and they are never split across fields either: a mean from the watch
-            // beside an Effort integrated from the strap are two readings of one session that a wearer
-            // cannot reconcile, and with no watch beats at all it would print an Effort with no heart
-            // rate to account for it. So when the fallback is what scores the session, it reports that
-            // session's mean and peak too.
-            var samples = appleSamples
-            var effort = profile.flatMap { Self.scoredEffort(appleSamples, profile: $0) }
-            if effort == nil, let profile {
-                let hrDeviceIds = Repository.workoutHrDeviceIds(
-                    source: Self.appleWorkoutSource,
-                    activeStrapId: repo.deviceId,
-                    importedIds: repo.importedReadIds)
-                let strapSamples = await repo.hrSamples(deviceIds: hrDeviceIds,
-                                                        from: startTs, to: endTs,
-                                                        limit: 20_000)
-                if let strapEffort = Self.scoredEffort(strapSamples, profile: profile) {
-                    effort = strapEffort
-                    samples = strapSamples
+        // Off the main thread: it writes a points file per route and re-encodes the whole route map.
+        if includeRoutes, !importedRoutes.isEmpty {
+            let routes = importedRoutes
+            await Task.detached(priority: .utility) { RouteStore.storeAll(routes) }.value
+        }
+        var batch = WorkoutImportBatch()
+        batch.rows = workoutsAndRows.map { $0.1 }
+        let nowTs = Int(Date().timeIntervalSince1970)
+        for (workout, row) in workoutsAndRows {
+            let componentKey = "apple-health|\(workout.uuid.uuidString.lowercased())"
+            let sourceBundle = workout.sourceRevision.source.bundleIdentifier
+            let activities: [[String: Any]] = workout.workoutActivities.map {
+                let descriptor = HealthWorkoutActivityCatalog.descriptor(for: $0.workoutConfiguration.activityType)
+                return ["id": descriptor.id, "type": $0.workoutConfiguration.activityType.rawValue,
+                        "startTs": Int($0.startDate.timeIntervalSince1970),
+                        "endTs": Int(($0.endDate ?? $0.startDate).timeIntervalSince1970)]
+            }
+            let activitiesJSON = activities.isEmpty ? nil : (try? JSONSerialization.data(withJSONObject: activities))
+                .flatMap { String(data: $0, encoding: .utf8) }
+            batch.metadata.append(.init(componentKey: componentKey, source: Self.appleWorkoutSource,
+                                        startTs: row.startTs, sport: row.sport,
+                                        externalId: workout.uuid.uuidString.lowercased(),
+                                        sourceBundleId: sourceBundle,
+                                        rawActivityType: Int(workout.workoutActivityType.rawValue),
+                                        activitiesJSON: activitiesJSON, updatedAtTs: nowTs,
+                                        steps: await workoutSteps(for: workout)))
+            if let rawSessionId = workout.metadata?[StrengthWorkoutCompanionState.healthKitSessionMetadataKey] as? String,
+               let sessionId = UUID(uuidString: rawSessionId) {
+                batch.sessionLinks.append(.init(
+                    componentKey: componentKey, sessionId: sessionId.uuidString,
+                    origin: "watch-workout-metadata", updatedAtTs: nowTs))
+            }
+            if let buckets = await workoutHeartRateBuckets(for: workout, componentKey: componentKey) {
+                batch.heartRateBuckets[componentKey] = buckets
+            }
+            if let elevation = Self.elevationRow(for: workout, row: row, deviceId: appleDeviceId, nowTs: nowTs) {
+                batch.elevations.append(elevation)
+            }
+        }
+        return batch
+    }
+
+    /// The climb Apple Health stored with a workout (`HKMetadataKeyElevationAscended`, and the descent
+    /// when present), as NOOP keeps it beside the row. nil when Health has none.
+    nonisolated static func elevationRow(for workout: HKWorkout, row: WorkoutRow, deviceId: String,
+                                         nowTs: Int) -> WorkoutElevationRow? {
+        guard let ascent = (workout.metadata?[HKMetadataKeyElevationAscended] as? HKQuantity)?
+            .doubleValue(for: .meter()) else { return nil }
+        let descent = (workout.metadata?[HKMetadataKeyElevationDescended] as? HKQuantity)?.doubleValue(for: .meter())
+        let elevation = WorkoutElevationRow(
+            key: WorkoutKey(deviceId: deviceId, startTs: row.startTs, sport: row.sport),
+            ascentM: ascent, descentM: descent, source: WorkoutElevationSource.appleHealth, updatedAtTs: nowTs)
+        return elevation.isValid ? elevation : nil
+    }
+
+    // MARK: - Workout elevation backfill
+
+    /// Workouts older than this timestamp still have their Health elevation to be read.
+    static let elevationBackfillCursorKey = "health.workoutElevationBackfillBeforeTs"
+    /// Set once every workout Health holds was read for its elevation.
+    static let elevationBackfillDoneKey = "health.workoutElevationBackfillDone"
+    /// Whether the read stored any climb, so its end must clear the AgeLess weeks built without it.
+    static let elevationBackfillFoundKey = "health.workoutElevationBackfillFound"
+    private static var elevationBackfillRunning = false
+
+    /// Reads the climb of every workout imported before NOOP kept elevation, newest first, a few batches
+    /// per sync. Only the workout's own metadata is read, never its route, so the pass stays cheap.
+    /// Resumable: the cursor moves only after a batch is written.
+    func scheduleWorkoutElevationBackfill() {
+        guard !UserDefaults.standard.bool(forKey: Self.elevationBackfillDoneKey),
+              !Self.elevationBackfillRunning else { return }
+        Self.elevationBackfillRunning = true
+        Task { @MainActor [weak self] in
+            await self?.backfillWorkoutElevation(maxBatches: Self.workoutBackfillBatchesPerPass)
+            Self.elevationBackfillRunning = false
+        }
+    }
+
+    private func backfillWorkoutElevation(maxBatches: Int) async {
+        guard auth == .authorized, let db = await repo.storeHandle() else { return }
+        let defaults = UserDefaults.standard
+        var cursor = defaults.object(forKey: Self.elevationBackfillCursorKey) as? Int
+            ?? Int(Date().timeIntervalSince1970) + 86_400
+        var batches = 0
+        while batches < maxBatches, !syncing, !passStopped {
+            let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+                NSPredicate(format: "%K < %@", HKPredicateKeyPathStartDate,
+                            Date(timeIntervalSince1970: TimeInterval(cursor)) as NSDate),
+                Self.notNoopAuthored,
+            ])
+            guard let pairs = await queryWorkouts(predicate: predicate, newestFirst: true,
+                                                  limit: Self.workoutBackfillBatchSize) else { break }
+            guard let oldest = pairs.map({ $0.1.startTs }).min() else {
+                // The training VO₂max now sees climbs the AgeLess weeks were built without (AI-25): clear
+                // them once, and the next pass rebuilds them. Done is set only after that succeeds.
+                if defaults.bool(forKey: Self.elevationBackfillFoundKey) {
+                    do {
+                        try await IntelligenceEngine.deleteHealthspanWeeks(store: db, deviceId: noopDeviceId)
+                    } catch {
+                        break
+                    }
                 }
+                defaults.set(true, forKey: Self.elevationBackfillDoneKey)
+                break
             }
-            // Two gates, not one. A mean and a peak are readable from any beat the answering stream
-            // carries, so they are reported whenever there are samples, which is what `WorkoutSource`
-            // already does for a merged workout (`hrWeight > 0 ? … : nil`, no sample floor) rather than a
-            // threshold invented here. EFFORT is the number that needs coverage: it integrates time in
-            // zones, and a handful of beats over a few minutes would score a session never measured.
-            //
-            // Sharing one threshold meant a 15-sample, 8-minute workout with perfectly good heart rate
-            // showed blank Avg and Max as well as blank Effort. It also meant a wearer with NO strain
-            // profile got no heart rate at all from an import, because the old guard opened on
-            // `guard let profile`: avg and max never needed one. Both still hold: when neither stream can
-            // score an Effort, the watch's beats still answer the mean and peak.
-            let heartRate: (avg: Int, peak: Int)? = {
-                guard !samples.isEmpty else { return nil }
-                let mean = Int((Double(samples.reduce(0) { $0 + $1.bpm }) / Double(samples.count)).rounded())
-                return (mean, samples.map(\.bpm).max() ?? mean)
-            }()
-            rows.append(WorkoutRow(
-                startTs: startTs, endTs: endTs,
-                sport: Self.sportName(workout.workoutActivityType),
-                source: HealthKitBridge.appleWorkoutSource,
-                durationS: workout.duration > 0 ? workout.duration : Double(endTs - startTs),
-                energyKcal: workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()),
-                avgHr: heartRate?.avg, maxHr: heartRate?.peak, strain: effort,
-                distanceM: workout.totalDistance?.doubleValue(for: .meter()),
-                zonesJSON: nil, notes: nil, steps: steps))
+            let nowTs = Int(Date().timeIntervalSince1970)
+            let rows = pairs.compactMap {
+                Self.elevationRow(for: $0.0, row: $0.1, deviceId: appleDeviceId, nowTs: nowTs)
+            }
+            do {
+                try await db.upsertWorkoutElevations(rows)
+            } catch {
+                break   // the cursor stays; the next sync tries this batch again
+            }
+            if !rows.isEmpty { defaults.set(true, forKey: Self.elevationBackfillFoundKey) }
+            cursor = oldest
+            defaults.set(cursor, forKey: Self.elevationBackfillCursorKey)
+            batches += 1
         }
-        return rows
     }
 
-    /// Beats an imported workout must carry before its EFFORT is scored.
-    ///
-    /// Effort integrates time in heart-rate zones, so it needs a session actually measured rather than a
-    /// few beats sampled from one. Avg and Max deliberately do NOT sit behind this: they are honest at
-    /// any sample count, and gating them here left workouts blank that HealthKit could answer.
-    private static let effortMinimumSamples = 20
-
-    /// Seconds an imported workout's beats must span before its EFFORT is scored. See
-    /// [effortMinimumSamples]; twenty beats crowded into a minute is not ten minutes of measurement.
-    private static let effortMinimumSpanSeconds = 600
-
-    /// Score a workout only when its source stream has enough independent coverage to represent the
-    /// session. Used first for HealthKit-associated HR and then for the WHOOP fallback; source samples
-    /// are intentionally never combined.
-    private static func scoredEffort(_ samples: [HRSample],
-                                     profile: Repository.StrainProfile) -> Double? {
-        guard let first = samples.first, let last = samples.last,
-              samples.count >= effortMinimumSamples,
-              last.ts - first.ts >= effortMinimumSpanSeconds else { return nil }
-        return StrainScorer.strain(samples, maxHR: profile.hrMax,
-                                   method: PuffinExperiment.effortMethod,
-                                   sex: profile.sex)
-    }
-
-    /// HealthKit has no direct step-count property on HKWorkout; query step samples for its time window.
-    /// Return nil on query failure or no usable samples, preserving "unknown" rather than reporting zero.
-    nonisolated private static func fetchWorkoutSteps(for workout: HKWorkout,
-                                                       store: HKHealthStore) async -> Int? {
+    /// Steps Health counted over one workout's window, Watch and phone merged by Health's own priority.
+    /// The strap steps NOOP wrote itself are left out. Nil for none or an error.
+    private func workoutSteps(for workout: HKWorkout) async -> Int? {
         guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
-        let predicate = HKQuery.predicateForSamples(withStart: workout.startDate, end: workout.endDate,
-                                                     options: .strictStartDate)
-        return await withCheckedContinuation { (cont: CheckedContinuation<Int?, Never>) in
-            let query = HKStatisticsQuery(quantityType: type, quantitySamplePredicate: predicate,
-                                          options: .cumulativeSum) { _, statistics, error in
-                guard error == nil,
-                      let total = statistics?.sumQuantity()?.doubleValue(for: .count()),
-                      total.isFinite, total >= 0 else {
-                    cont.resume(returning: nil); return
-                }
-                cont.resume(returning: Int(total.rounded()))
-            }
-            store.execute(query)
-        }
-    }
-
-    /// Read only HR samples associated with this HealthKit workout, excluding samples authored by NOOP.
-    /// The workout association prevents same-window samples from unrelated sessions being counted.
-    private static func fetchWorkoutHeartRate(for workout: HKWorkout,
-                                               store: HKHealthStore) async -> [HRSample] {
-        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return [] }
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-            HKQuery.predicateForObjects(from: workout),
+            HKQuery.predicateForSamples(withStart: workout.startDate, end: workout.endDate,
+                                        options: .strictStartDate),
             Self.notNoopAuthored,
         ])
-        return await withCheckedContinuation { (cont: CheckedContinuation<[HRSample], Never>) in
-            let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
-            let query = HKSampleQuery(sampleType: type, predicate: predicate,
-                                      limit: HKObjectQueryNoLimit, sortDescriptors: [sort]) { _, samples, error in
-                guard error == nil, let samples = samples as? [HKQuantitySample] else {
-                    cont.resume(returning: []); return
-                }
-                let unit = HKUnit.count().unitDivided(by: .minute())
-                let result = samples.compactMap { sample -> HRSample? in
-                    let bpm = sample.quantity.doubleValue(for: unit)
-                    guard bpm.isFinite, bpm >= 25, bpm <= 240 else { return nil }
-                    return HRSample(ts: Int(sample.startDate.timeIntervalSince1970), bpm: Int(bpm.rounded()))
-                }
-                cont.resume(returning: result)
+        return await HealthQueryWait.run(store, ifTimedOut: nil) { (cont: HealthQueryAnswer<Int?>) in
+            let q = HKStatisticsQuery(quantityType: type, quantitySamplePredicate: predicate,
+                                      options: .cumulativeSum) { _, stats, error in
+                guard error == nil, let sum = stats?.sumQuantity()?.doubleValue(for: .count()),
+                      sum.isFinite, sum > 0 else { cont.resume(returning: nil); return }
+                cont.resume(returning: Int(sum.rounded()))
             }
-            store.execute(query)
+            return q
+        }
+    }
+
+    /// External HR explicitly associated with one workout. Own NOOP write-back is excluded so the direct
+    /// strap stream remains the only NOOP source and cannot return through HealthKit as a duplicate.
+    private func workoutHeartRateBuckets(for workout: HKWorkout,
+                                         componentKey: String) async -> [WorkoutHeartRateBucketRow]? {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return [] }
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForObjects(from: workout), Self.notNoopAuthored,
+        ])
+        guard let samples = try? await HealthSampleWriter.query(type: type, predicate: predicate, store: store)
+            .compactMap({ $0 as? HKQuantitySample }) else { return nil }
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        var bins: [Int: (sum: Double, count: Int, source: String?)] = [:]
+        for sample in samples where !Self.isNoopAuthored(sample) {
+            let bpm = sample.quantity.doubleValue(for: unit)
+            guard bpm.isFinite, bpm >= 25, bpm <= 250 else { continue }
+            let bucket = Int(sample.startDate.timeIntervalSince1970) / 60 * 60
+            let old = bins[bucket] ?? (0, 0, sample.sourceRevision.source.bundleIdentifier)
+            bins[bucket] = (old.sum + bpm, old.count + 1, old.source)
+        }
+        return bins.keys.sorted().compactMap { ts in
+            guard let bin = bins[ts], bin.count > 0 else { return nil }
+            return .init(componentKey: componentKey, bucketStart: ts,
+                         bpm: bin.sum / Double(bin.count), sourceBundleId: bin.source)
         }
     }
 
@@ -1853,31 +4165,36 @@ final class HealthKitBridge: ObservableObject {
         let routeType = HKSeriesType.workoutRoute()
         let predicate = HKQuery.predicateForSamples(withStart: workout.startDate, end: workout.endDate, options: .strictStartDate)
         // First: query for HKWorkoutRoute samples associated with this workout.
-        let routes: [HKWorkoutRoute] = await withCheckedContinuation { (cont: CheckedContinuation<[HKWorkoutRoute], Never>) in
+        let routes: [HKWorkoutRoute] = await HealthQueryWait.run(store, ifTimedOut: []) { (cont: HealthQueryAnswer<[HKWorkoutRoute]>) in
             let q = HKSampleQuery(sampleType: routeType, predicate: predicate,
                                   limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, _ in
                 let routeSamples = (samples as? [HKWorkoutRoute]) ?? []
                 cont.resume(returning: routeSamples)
             }
-            store.execute(q)
+            return q
         }
         guard !routes.isEmpty else { return nil }
         // Second: collect CLLocation waypoints from each route. HKWorkoutRouteQuery calls its
         // handler repeatedly with batches of locations; `done: true` marks the end of one route.
         var points: [WorkoutRoutePoint] = []
         for route in routes {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            // A route that does not finish gives no track rather than part of one.
+            guard (try? await HealthQueryWait.run(store, { (cont: HealthQueryAnswer<Void>) in
                 let query = HKWorkoutRouteQuery(route: route) { _, locations, done, _ in
                     for loc in locations ?? [] {
+                        // A negative vertical accuracy is CoreLocation's "no valid altitude".
+                        let altitude = loc.verticalAccuracy >= 0 && loc.altitude.isFinite ? loc.altitude : nil
                         points.append(WorkoutRoutePoint(lat: loc.coordinate.latitude,
                                                         lon: loc.coordinate.longitude,
                                                         accuracyM: loc.horizontalAccuracy,
-                                                        tMs: Int64(loc.timestamp.timeIntervalSince1970 * 1000)))
+                                                        tMs: Int64(loc.timestamp.timeIntervalSince1970 * 1000),
+                                                        altitudeM: altitude,
+                                                        altitudeAccuracyM: altitude == nil ? nil : loc.verticalAccuracy))
                     }
                     if done { cont.resume(returning: ()) }
                 }
-                store.execute(query)
-            }
+                return query
+            })) != nil else { return nil }
         }
         return points.isEmpty ? nil : points
     }
@@ -1885,49 +4202,7 @@ final class HealthKitBridge: ObservableObject {
     /// Source tag stamped on workouts imported from Apple Health. Matches the macOS importer's
     /// `WorkoutSource.appleHealthSource` ("apple-health") and `appleDeviceId`, so the workout list and
     /// source filters treat an iOS-read workout exactly like a macOS-imported one.
-    static let appleWorkoutSource = "apple-health"
-
-    /// Map an `HKWorkoutActivityType` to NOOP's human sport label. Strength training routes to the
-    /// shared lifting sport so a gym session lands in the Lifting lane; anything we don't name explicitly
-    /// falls back to a generic "Workout" rather than an opaque numeric type.
-    private static func sportName(_ type: HKWorkoutActivityType) -> String {
-        switch type {
-        case .running:                    return "Running"
-        case .walking:                    return "Walking"
-        case .hiking:                     return "Hiking"
-        case .cycling:                    return "Cycling"
-        case .traditionalStrengthTraining,
-             .functionalStrengthTraining: return LiftingImporter.sport
-        case .highIntensityIntervalTraining: return "HIIT"
-        case .coreTraining:               return "Core training"
-        case .yoga:                       return "Yoga"
-        case .pilates:                    return "Pilates"
-        case .rowing:                     return "Rowing"
-        case .elliptical:                 return "Elliptical"
-        case .stairClimbing, .stairs:     return "Stairs"
-        case .jumpRope:                   return "Jump rope"
-        case .boxing, .kickboxing:        return "Boxing"
-        case .basketball:                 return "Basketball"
-        case .soccer:                     return "Soccer"
-        case .americanFootball:           return "Football"
-        case .baseball:                   return "Baseball"
-        case .badminton:                  return "Badminton"
-        case .tennis:                     return "Tennis"
-        case .tableTennis:                return "Table tennis"
-        case .volleyball:                 return "Volleyball"
-        case .squash, .racquetball:       return "Squash"
-        case .martialArts, .taiChi:       return "Martial arts"
-        case .dance, .cardioDance, .socialDance: return "Dancing"
-        case .golf:                       return "Golf"
-        case .climbing:                   return "Climbing"
-        case .downhillSkiing, .crossCountrySkiing: return "Skiing"
-        case .snowboarding:               return "Snowboarding"
-        case .swimming:                   return "Swimming"
-        case .surfingSports:              return "Surfing"
-        case .paddleSports:               return "Paddling"
-        default:                          return "Workout"
-        }
-    }
+    nonisolated static let appleWorkoutSource = "apple-health"
 
     // MARK: - Entitlement detection (#348)
 
@@ -1954,14 +4229,9 @@ final class HealthKitBridge: ObservableObject {
             // No embedded profile = App Store build = properly signed. Assume present.
             return true
         }
-        guard let xmlStart = data.range(of: Data("<?xml".utf8)),
-              let xmlEnd = data.range(of: Data("</plist>".utf8)) else {
-            // Profile present but unparseable — don't claim a missing entitlement off a parse failure;
-            // assume present so we never wrongly down-route a real build.
-            return true
-        }
-        let plistData = data.subdata(in: xmlStart.lowerBound..<xmlEnd.upperBound)
-        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+        // Profile present but unparseable — don't claim a missing entitlement off a parse failure;
+        // assume present so we never wrongly down-route a real build.
+        guard let plist = ProvisioningProfile.plist(from: data),
               let entitlements = plist["Entitlements"] as? [String: Any] else {
             return true
         }

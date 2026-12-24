@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Studio resolves these drawables from the shared asset names at runtime. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@drawable/studio_photo_*" />

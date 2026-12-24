@@ -52,7 +52,10 @@ internal data class Metric(
 
         fun shortDayLabel(key: String): String {
             val date = runCatching { dayKeyParser.parse(key) }.getOrNull() ?: return key
-            val f = java.text.SimpleDateFormat("d MMM", java.util.Locale.getDefault())
+            // UTC, the zone the key was read in: midnight UTC is still the day before in every zone west of it.
+            val f = java.text.SimpleDateFormat("d MMM", java.util.Locale.getDefault()).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }
             return f.format(date)
         }
     }
@@ -64,6 +67,8 @@ internal data class ImportedSleepSeries(
     val consistency: Map<String, Double> = emptyMap(), // sleep_consistency, 0–100
     val needMin: Map<String, Double> = emptyMap(),     // sleep_need_min, minutes
     val debtMin: Map<String, Double> = emptyMap(),     // sleep_debt_min, minutes
+    /** The wearer's stored Rest traits (AI-35), for a Rest rebuilt from a daily row. */
+    val traits: com.noop.analytics.RestTraitLookup = com.noop.analytics.RestTraitLookup.EMPTY,
 )
 
 /** Everything the screen renders, derived once per data change. */

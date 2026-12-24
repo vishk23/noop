@@ -119,6 +119,9 @@ struct LiquidSky: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var motion = NoopMotionState.shared
 
+    @Environment(\.dashboardIsActive) private var dashboardIsActive
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         // The sky must dissolve into the SAME canvas colour the body uses (theme-aware surfaceBase),
         // so there is no hard seam where the sky meets the page — light mode made this glaring.
@@ -128,7 +131,10 @@ struct LiquidSky: View {
                            green: dark ? 30.0 / 255.0 : 242.0 / 255.0,
                            blue: dark ? 35.0 / 255.0 : 247.0 / 255.0,
                            opacity: 1)
-        if Self.pausesFrames(hour: hour ?? liveHour(), light: !dark, poseStill: motion.poseStill(reduceMotion)) {
+        // This fork also stands the loop down while the dashboard is hidden or the scene is not active,
+        // through the same still frame rather than a paused timeline.
+        if Self.pausesFrames(hour: hour ?? liveHour(), light: !dark, poseStill: motion.poseStill(reduceMotion))
+            || !dashboardIsActive || scenePhase != .active {
             // One frame, with no timeline behind it: the breath sits at mid-cycle (`now` 0). A timeline built
             // with `paused: true` is not the same thing. Measured on Today with the stars gone, it made the
             // render server busier, not quieter: 46 CPU-seconds a minute against 22 while the loop animated
@@ -175,7 +181,7 @@ struct LiquidSky: View {
                         settle: Color, light: Bool) {
         let S = liquidSkyAt(hour, light: light)
         let w = size.width, h = size.height
-        var ctx = base
+        let ctx = base
         // the gradient IS the scene
         ctx.fill(Path(CGRect(x: 0, y: 0, width: w, height: h)),
                  with: .linearGradient(Gradient(stops: [
@@ -222,16 +228,15 @@ struct LiquidSky: View {
 /// both — the sky stayed a fixed band there while Today filled the viewport):
 /// - "Day-cycle background" OFF renders nothing, leaving the scaffold's plain `surfaceBase` canvas
 ///   (the same visual as passing no topBackground at all).
-/// - "Sky behind cards" ON fills the scaffold's whole backdrop (the ZStack already spans the scroll
-///   view; only this frame capped it) with the held-atmosphere settle, so the Card-transparency
-///   setting reveals the sky under every card — the LiquidTodayView treatment.
+/// - "Sky behind cards" ON fills the scaffold's whole backdrop with Today's illustrated day-cycle scene,
+///   so the Card-transparency setting reveals it under every card, the LiquidTodayView treatment.
 /// A real View (not a one-shot read) so @AppStorage keeps it reactive: toggling either setting
 /// updates every mounted tab in place. Mirrors the Android `LiquidScreenSky(fillHeight:)` +
 /// `fullBleedBackground` pairing.
 struct LiquidScaffoldSky: View {
     var height: CGFloat = 240
-    @AppStorage(SceneBackgroundPrefs.enabledKey) private var showDayCycleBackground = true
-    @AppStorage(SkyBehindCardsPrefs.enabledKey) private var skyBehindCards = true
+    @AppStorage(SceneBackgroundPrefs.enabledKey) private var showDayCycleBackground = SceneBackgroundPrefs.defaultEnabled
+    @AppStorage(SkyBehindCardsPrefs.enabledKey) private var skyBehindCards = false
     // The custom-background store (#custom-background). A custom image OVERRIDES the sky and always fills
     // the viewport, so every scaffold that passes `liquidScaffoldSky()` reads the SAME cached image and
     // draws it identically — seamless across tabs including More.
@@ -239,11 +244,16 @@ struct LiquidScaffoldSky: View {
 
     var body: some View {
         if backgroundStore.isActive {
-            BackgroundImageBackdrop()
-        } else if showDayCycleBackground {
-            LiquidSkyStatic(hour: nil, settleStrength: skyBehindCards ? 0.78 : 1)
-                .frame(maxWidth: .infinity, maxHeight: skyBehindCards ? .infinity : nil)
-                .frame(height: skyBehindCards ? nil : height, alignment: .top)
+            BackgroundImageBackdrop(veil: true)
+        } else if showDayCycleBackground && skyBehindCards {
+            // Behind the cards every screen shows the same illustrated scene as Today: the procedural sky
+            // is a pale blue-gray in Light mode, so Card transparency revealed almost nothing through it.
+            SceneScreenBackground(hour: Calendar.current.component(.hour, from: Date()), height: 1100)
+        } else if showDayCycleBackground && NoopVisualStyle.skin != .forge {
+            // The new design keeps the plain canvas unless the sky is set to show behind the cards.
+            LiquidSkyStatic(hour: nil, settleStrength: 1)
+                .frame(maxWidth: .infinity)
+                .frame(height: height, alignment: .top)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }

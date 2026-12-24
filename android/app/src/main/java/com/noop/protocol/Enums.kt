@@ -287,11 +287,7 @@ enum class CommandNumber(val rawValue: Int) {
     // firmware. Mirrors Swift WhoopCommand.getFeatureFlagValue. (#103)
     GET_FF_VALUE(128),
     STOP_HAPTICS(122),
-    // SELECT_WRIST (123 / 0x7B) is left exactly where it already was. It has been in this enum since the
-    // initial commit, predates any ECG work here, and is referenced by no Kotlin caller. This branch does
-    // not add it and deliberately does not remove it either: dropping a pre-existing entry would change
-    // the curated send surface for a reason that has nothing to do with decoding ECG packets, and that is
-    // a separate decision from the one below.
+    // SELECT_WRIST (123 / 0x7B): the first command of an ECG reading (`EcgReadingSession`), sent nowhere else.
     SELECT_WRIST(123),
 
     // The three WHOOP MG ECG ("Labrador") TOGGLES. These were deliberately ABSENT while Android had no

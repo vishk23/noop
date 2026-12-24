@@ -50,6 +50,8 @@ class StaleBatteryWorker(
                 connected = false,
             )
         }
+        // The same half-hourly wake asks whether last night is missing (messages page plan B1).
+        runCatching { MissingNightNotifier.check(applicationContext) }
         // Never Result.retry(): a missed wake is covered by the next period, and the persisted
         // once-per-reading gate means a late run cannot double-notify.
         return Result.success()

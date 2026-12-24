@@ -315,26 +315,10 @@ final class SchemaOracleTests: XCTestCase {
         }
     }
 
-    /// The Swift and Android copies of the oracle MUST be byte-identical, so neither platform can edit
-    /// its fixture without the other. Skips gracefully if the Android tree isn't present.
-    func testOracleCopiesAreIdentical() throws {
-        let swiftURL = try XCTUnwrap(Bundle.module.url(forResource: "schema_oracle", withExtension: "json"))
-        let swiftData = try Data(contentsOf: swiftURL)
-
-        // .../Packages/WhoopStore/Tests/WhoopStoreTests/SchemaOracleTests.swift -> repo root
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()  // WhoopStoreTests
-            .deletingLastPathComponent()  // Tests
-            .deletingLastPathComponent()  // WhoopStore
-            .deletingLastPathComponent()  // Packages
-            .deletingLastPathComponent()  // repo root
-        let androidURL = repoRoot.appendingPathComponent("android/app/src/test/resources/schema_oracle.json")
-        guard FileManager.default.fileExists(atPath: androidURL.path) else {
-            throw XCTSkip("android oracle copy not present at \(androidURL.path)")
-        }
-        XCTAssertEqual(swiftData, try Data(contentsOf: androidURL),
-                       "schema_oracle.json copies differ — keep the Swift and Android copies in lockstep")
-    }
+    // Fork (DX23876): the byte comparison with the Android copy of the oracle is gone. It always skipped,
+    // because the Room twin it guarded is retired here (docs/fork/AGENT_RULES.md, 2026-07-23; Android
+    // stores only in this GRDB schema since 2026-11-01), and a test that can only skip is dead code
+    // (I18N_CI_PLAN T12). The GRDB side above still pins the schema against the oracle.
 }
 
 /// One column as `PRAGMA table_info` reports it, normalised to SQLite's type **affinity** so the

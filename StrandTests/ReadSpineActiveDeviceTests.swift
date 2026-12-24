@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import WhoopStore
 import WhoopProtocol
+import StrandCore
 @testable import Strand
 
 /// #814 READ SPINE + UNION MODEL: after a remove+re-add the strap gets a FRESH registry id ("whoop-<uuid>"),
@@ -123,26 +124,29 @@ final class ReadSpineActiveDeviceTests: XCTestCase {
     }
 
     /// A historical sleep can stay visible under the CANONICAL source after a strap re-add. The editor
-    /// hands `editSleepTimes` an id-free `CachedSleepSession`, so the write must resolve that canonical
-    /// owner (via `sleepOwnerIds`) instead of trying only the active strap's two namespaces and silently
-    /// no-op'ing — the "I corrected the night but it snapped back" report.
+    /// hands `editSleepGroupTimes` id-free `CachedSleepSession`s, so the write must resolve that canonical
+    /// owner (via `sleepOwnerIds`, through `ownedSleepRowSnapshot`) instead of trying only the active
+    /// strap's two namespaces and silently no-op'ing — the "I corrected the night but it snapped back"
+    /// report. The corrected window here only NARROWS, which is also the path that keeps the planner's
+    /// cheap re-clip rather than re-staging from raw.
     @MainActor
     func testEditingCanonicalSleepAfterReAddPersistsTheVisibleNight() async throws {
         let store = try await WhoopStore.inMemory()
         try await store.upsertDevice(id: canonicalId, mac: nil, name: "WHOOP")
         try await store.upsertDevice(id: newId, mac: nil, name: "WHOOP")
-        _ = try await store.upsertSleepSessions(
-            [CachedSleepSession(startTs: 1_000, endTs: 5_000, efficiency: 0.9,
-                                restingHr: 52, avgHrv: 60, stagesJSON: nil)],
-            deviceId: canonicalId)
+        let night = CachedSleepSession(startTs: 1_000, endTs: 5_000, efficiency: 0.9,
+                                       restingHr: 52, avgHrv: 60, stagesJSON: nil)
+        _ = try await store.upsertSleepSessions([night], deviceId: canonicalId)
 
         // Seed under the canonical id, then re-add a strap so the ACTIVE id is a different namespace.
         let repo = Repository(deviceId: canonicalId)
         repo.setStoreForTesting(store)
         _ = repo.adoptActiveDeviceId(newId)
 
-        await repo.editSleepTimes(detectedStartTs: 1_000, oldEndTs: 5_000,
-                                  storedStagesJSON: nil, newStartTs: 1_200, newEndTs: 4_800)
+        let outcome = await repo.editSleepGroupTimes([night], newStartTs: 1_200, newEndTs: 4_800)
+        guard case .success = outcome else {
+            return XCTFail("the canonical night must resolve an owner and persist, got \(outcome)")
+        }
 
         let rows = try await store.sleepSessions(deviceId: canonicalId, from: 0, to: 10_000, limit: 10)
         XCTAssertEqual(rows.count, 1)
@@ -162,8 +166,9 @@ final class ReadSpineActiveDeviceTests: XCTestCase {
 
         // (1) Import history lands under the CANONICAL id (this is the STABLE import target). Three days,
         // a few days back, so they are clearly NOT today.
+        // Calendar days, not 24-hour steps: across a clock change two 24-hour steps can land on one local day.
         let importedDays = (3...5).map { offset -> DailyMetric in
-            let day = Repository.localDayKey(Date().addingTimeInterval(-Double(offset) * 86_400))
+            let day = Repository.localDayKey(Calendar.current.date(byAdding: .day, value: -offset, to: Date())!)
             return dailyMetric(day: day, recovery: 55 + Double(offset))
         }
         _ = try await store.upsertDailyMetrics(importedDays, deviceId: canonicalId)

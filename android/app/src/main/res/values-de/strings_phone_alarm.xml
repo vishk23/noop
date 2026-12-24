@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Wecker des Handys nutzen</string>
+    <string name="phone_alarm_follow_help">Der Strap vibriert, wenn der nächste Wecker deines Handys klingelt. So stellst du nur einen Wecker. Ist auf dem Handy kein Wecker gestellt, bleibt der Strap still.</string>
+    <string name="phone_alarm_follow_next">Nächstes Vibrieren %1$s, vom Wecker deines Handys.</string>
+    <string name="phone_alarm_follow_none">Auf deinem Handy ist kein Wecker gestellt, also bleibt der Strap still.</string>
+</resources>

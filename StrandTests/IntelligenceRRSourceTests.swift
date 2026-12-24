@@ -1,8 +1,10 @@
 import XCTest
 import Foundation
+import SQLite3
 import WhoopProtocol
 import WhoopStore
 import StrandAnalytics
+import StrandCore
 @testable import Strand
 
 @MainActor
@@ -58,124 +60,84 @@ final class IntelligenceRRSourceTests: XCTestCase {
         _ = try await store.upsertDailyMetrics(history, deviceId: canonical)
     }
 
-    // The same persisted row and store queries the Today explanation consumes.
-    private func showsLegacyGap(_ day: DailyMetric, store: WhoopStore, owner: String) async throws -> Bool {
-        func dayKey(_ ts: Int?) -> String? {
-            ts.map { Repository.localDayKey(Date(timeIntervalSince1970: TimeInterval($0))) }
-        }
-        let strict = try await store.isWhoop5RRSource(deviceId: owner)
-        let firstRecorded = try await store.firstRecordedRRTimestamp(deviceId: owner)
-        let firstScorable = try await store.firstScorableWhoop5RRTimestamp(deviceId: owner)
-        return day.recovery == nil && Whoop5RR.legacyUnscorableNight(
-            strictWhoop5: strict, day: day.day, firstRecordedDay: dayKey(firstRecorded),
-            firstScorableDay: dayKey(firstScorable), avgHrv: day.avgHrv, totalSleepMin: day.totalSleepMin)
-    }
-
-    func testLegacySnapshotSurvivesAndClearsAfterSourcePromotion() async throws {
+    /// The #2117 regression this fork refuses to ship: after a WHOOP 5 re-pair, history banked before R-R
+    /// rows carried a transport label must keep scoring. Upstream's strict policy read such a window back
+    /// EMPTY, which blanked HRV and Charge for nights that had been scored for months.
+    func testUnlabelledWhoop5AliasBeatsKeepScoringAndLabelledReOffloadIsIdentical() async throws {
         try await withPreferences {
             let store = try await WhoopStore.inMemory()
-            try register(DeviceRegistryStore(dbQueue: store.registryWriter), canonicalModel: "WHOOP")
+            let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
+            try register(registry, canonicalModel: "WHOOP")
             let input = night()
             try await seedBaseline(store, before: input.day)
-            _ = try await store.insert(Streams(hr: input.hr), deviceId: active)
-            let repo = Repository(deviceId: active)
+            _ = try await store.insert(Streams(hr: input.hr, rr: input.rr), deviceId: canonical)
+            let repo = Repository(deviceId: canonical)
+            repo.setStoreForTesting(store)
+            _ = repo.adoptActiveDeviceId(active)
+            let engine = IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: canonical)
+
+            await engine.analyzeRecent(maxDays: 2, force: true)
+            let before = try await store.dailyMetrics(deviceId: canonical + "-noop", from: input.day, to: input.day)
+            let legacy = try XCTUnwrap(before.first)
+            XCTAssertGreaterThan(legacy.totalSleepMin ?? 0, 0, "the fixture must actually score a night")
+            let legacyHrv = try XCTUnwrap(legacy.avgHrv, "unlabelled WHOOP 5 history must not be withheld")
+            XCTAssertNotNil(legacy.recovery, "Charge follows the HRV it needs")
+
+            // Re-offloading the same beats as labelled v18 history changes provenance only. The values are
+            // the same milliseconds, so the score must not move.
+            let tagged = input.rr.map { RRInterval(ts: $0.ts, rrMs: $0.rrMs, srcChannel: .whoop5Historical) }
+            let inserted = try await store.insert(Streams(rr: tagged), deviceId: canonical)
+            XCTAssertEqual(inserted.rr, 0, "only provenance changes; the existing interval keys are identical")
+            await engine.analyzeRecent(maxDays: 2, force: true)
+            let after = try await store.dailyMetrics(deviceId: canonical + "-noop", from: input.day, to: input.day)
+            XCTAssertEqual(try XCTUnwrap(after.first?.avgHrv), legacyHrv, accuracy: 0.0001)
+        }
+    }
+
+    /// End to end for a wearer switching from upstream 11.6/11.7: the store carries upstream's migration
+    /// history and no fork recipe cursor, and upstream persisted a night with sleep but no HRV or Charge.
+    /// The launch check must re-score it rather than anchor the blank as current.
+    func testAStoreFromUpstreamRepairsANightItPersistedWithoutHRV() async throws {
+        try await withPreferences {
+            // A real file, because the upstream marker is written below with SQLite directly: this target
+            // does not link GRDB. The marker is one of upstream's migration identifiers.
+            let path = FileManager.default.temporaryDirectory
+                .appendingPathComponent("upstream-origin-\(UUID().uuidString).sqlite").path
+            addTeardownBlock {
+                for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: path + suffix) }
+            }
+            _ = try await WhoopStore(path: path)
+            var handle: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path, &handle), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(handle,
+                "INSERT OR IGNORE INTO grdb_migrations(identifier) VALUES ('v43-coach-messages')", nil, nil, nil),
+                SQLITE_OK)
+            sqlite3_close(handle)
+            let store = try await WhoopStore(path: path)
+            let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
+            try register(registry, canonicalModel: "5.0 MG")
+            let input = night()
+            try await seedBaseline(store, before: input.day)
+            _ = try await store.insert(Streams(hr: input.hr, rr: input.rr), deviceId: canonical)
+            // Upstream's scored shape for that night: sleep staged, HRV and Charge withheld.
+            _ = try await store.upsertDailyMetrics([DailyMetric(day: input.day, totalSleepMin: 480,
+                efficiency: 0.9, deepMin: 90, remMin: 90, lightMin: 300, disturbances: 0, restingHr: 60,
+                avgHrv: nil, recovery: nil, strain: nil, exerciseCount: nil)], deviceId: canonical + "-noop")
+            let noCursor = try await store.cursor(AnalysisRecipe.cursor)
+            XCTAssertNil(noCursor)
+
+            let repo = Repository(deviceId: canonical)
             repo.setStoreForTesting(store)
             let engine = IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: canonical)
-            func score() async throws -> DailyMetric {
-                await engine.analyzeRecent(maxDays: 2, force: true)
-                let rows = try await store.dailyMetrics(deviceId: canonical + "-noop", from: input.day, to: input.day)
-                return try XCTUnwrap(rows.first)
-            }
+            let ok = await engine.prepareAnalysisRecipe()
+            XCTAssertTrue(ok)
 
-            let noBeats = try await score()
-            XCTAssertGreaterThan(noBeats.totalSleepMin ?? 0, 0)
-            XCTAssertNil(noBeats.avgHrv)
-            XCTAssertNil(noBeats.recovery)
-            let noBeatsGap = try await showsLegacyGap(noBeats, store: store, owner: active)
-            XCTAssertFalse(noBeatsGap, "ordinary missing beats must not be blamed on legacy units")
-
-            // Restore the exact 11.5-era computed cells before the 11.6 source-policy re-score. The
-            // fixture deliberately gives every unrelated field stale values: only the RR-derived snapshot
-            // (HRV + Charge + respiration + SDNN) may survive.
-            let legacySnapshot = DailyMetric(day: input.day, totalSleepMin: 1, efficiency: 0.01,
-                deepMin: 1, remMin: 1, lightMin: 1, disturbances: 99, restingHr: 199,
-                avgHrv: 77.25, recovery: 0.42, strain: 99, exerciseCount: 99,
-                respRateBpm: 14.25, avgSdnn: 63.5)
-            try await store.persistComputedScores(
-                dailyMetrics: [legacySnapshot], metricPoints: [],
-                provenance: [ScoreInputProvenanceRow(day: input.day, key: "recovery", sourceId: "legacy-owner")],
-                deviceId: canonical + "-noop", from: input.day, to: input.day)
-            _ = try await store.insert(Streams(rr: input.rr), deviceId: active)
-            let legacy = try await score()
-            XCTAssertEqual(legacy.avgHrv, legacySnapshot.avgHrv, "the restored HRV cell must survive")
-            XCTAssertEqual(legacy.recovery, legacySnapshot.recovery, "HRV and Charge survive as one snapshot")
-            XCTAssertEqual(legacy.respRateBpm, legacySnapshot.respRateBpm,
-                           "RR-derived respiration must survive with the snapshot")
-            XCTAssertEqual(legacy.avgSdnn, legacySnapshot.avgSdnn,
-                           "the other persisted RR-only aggregate must survive with the snapshot")
-            XCTAssertNotEqual(legacy.totalSleepMin, legacySnapshot.totalSleepMin,
-                              "sleep is freshly scored rather than copied from the snapshot")
-            XCTAssertNotEqual(legacy.restingHr, legacySnapshot.restingHr,
-                              "only the R-R-derived snapshot receives legacy protection")
-            let preservedSource = try await store.scoreInputSource(deviceId: canonical + "-noop",
-                day: input.day, key: "recovery")
-            XCTAssertEqual(preservedSource, "legacy-owner", "snapshot provenance must survive")
-            let legacyGap = try await showsLegacyGap(legacy, store: store, owner: active)
-            XCTAssertFalse(legacyGap, "a protected snapshot is no longer an empty-score diagnostic")
-
-            let stable = try await score()
-            XCTAssertEqual(stable.avgHrv, legacySnapshot.avgHrv)
-            XCTAssertEqual(stable.recovery, legacySnapshot.recovery)
-            XCTAssertEqual(stable.respRateBpm, legacySnapshot.respRateBpm)
-            XCTAssertEqual(stable.avgSdnn, legacySnapshot.avgSdnn)
-            let stableSource = try await store.scoreInputSource(deviceId: canonical + "-noop",
-                day: input.day, key: "recovery")
-            XCTAssertEqual(stableSource, "legacy-owner")
-
-            // Keep the unlabelled-era bounds unchanged: valid displayed HRV alone must rule out this cause.
-            let calibrating = DailyMetric(day: legacy.day, totalSleepMin: legacy.totalSleepMin,
-                efficiency: legacy.efficiency, deepMin: legacy.deepMin, remMin: legacy.remMin,
-                lightMin: legacy.lightMin, disturbances: legacy.disturbances, restingHr: legacy.restingHr,
-                avgHrv: 40, recovery: nil, strain: legacy.strain, exerciseCount: legacy.exerciseCount)
-            let calibrationGap = try await showsLegacyGap(calibrating, store: store, owner: active)
-            XCTAssertFalse(calibrationGap, "valid HRV without Charge is ordinary calibration")
-
-            // A marked but too-thin transport is a current measurement verdict, not a legacy gap. It must
-            // clear the old cells rather than letting the protection disguise insufficient new input.
-            let thin = try XCTUnwrap(input.rr.first)
-            _ = try await store.insert(Streams(rr: [RRInterval(ts: thin.ts, rrMs: thin.rrMs,
-                srcChannel: .whoop5Standard)]), deviceId: active)
-            let insufficient = try await score()
-            XCTAssertNil(insufficient.avgHrv)
-            XCTAssertNil(insufficient.recovery)
-            XCTAssertNil(insufficient.respRateBpm)
-            XCTAssertNil(insufficient.avgSdnn)
-
-            // Recreate the pre-upgrade snapshot, then prove a complete canonical transport supersedes it.
-            try await store.persistComputedScores(
-                dailyMetrics: [legacySnapshot], metricPoints: [],
-                provenance: [ScoreInputProvenanceRow(day: input.day, key: "recovery", sourceId: "legacy-owner")],
-                deviceId: canonical + "-noop", from: input.day, to: input.day)
-            let tagged = input.rr.map { RRInterval(ts: $0.ts, rrMs: $0.rrMs, srcChannel: .whoop5Historical) }
-            let inserted = try await store.insert(Streams(rr: tagged), deviceId: active)
-            XCTAssertEqual(inserted.rr, 0, "re-offload changes only source provenance, not row count")
-            let restored = try await score()
-            XCTAssertGreaterThan(try XCTUnwrap(restored.avgHrv), 0)
-            XCTAssertNotEqual(restored.avgHrv, legacySnapshot.avgHrv)
-            XCTAssertNotNil(restored.recovery)
-            XCTAssertNotEqual(restored.respRateBpm, legacySnapshot.respRateBpm)
-            XCTAssertNotEqual(restored.avgSdnn, legacySnapshot.avgSdnn)
-            let promotedSource = try await store.scoreInputSource(deviceId: canonical + "-noop",
-                day: input.day, key: "recovery")
-            XCTAssertEqual(promotedSource, active, "freshly scored provenance replaces the snapshot")
-            let restoredGap = try await showsLegacyGap(restored, store: store, owner: active)
-            XCTAssertFalse(restoredGap)
-            let idle = try await score()
-            XCTAssertEqual(idle.avgHrv, restored.avgHrv)
-            XCTAssertEqual(idle.recovery, restored.recovery)
-            let idleGap = try await showsLegacyGap(idle, store: store, owner: active)
-            XCTAssertFalse(idleGap, "a cache hit must not revive the explanation")
-
+            let rows = try await store.dailyMetrics(deviceId: canonical + "-noop", from: input.day, to: input.day)
+            let repaired = try XCTUnwrap(rows.first)
+            XCTAssertNotNil(repaired.avgHrv, "the blanked night must be re-scored from its unlabelled beats")
+            XCTAssertNotNil(repaired.recovery, "Charge follows the restored HRV")
+            let cursor = try await store.cursor(AnalysisRecipe.cursor)
+            XCTAssertEqual(cursor, AnalysisRecipe.currentVersion)
         }
     }
 
@@ -197,47 +159,6 @@ final class IntelligenceRRSourceTests: XCTestCase {
         return (day, hr, rr)
     }
 
-    func testNightlyScoringRejectsLegacyAliasAndRecomputesAfterZeroInsertPromotion() async throws {
-        try await withPreferences {
-            let store = try await WhoopStore.inMemory()
-            let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
-            try register(registry, canonicalModel: "WHOOP")
-            let input = night()
-            _ = try await store.insert(Streams(hr: input.hr, rr: input.rr), deviceId: canonical)
-            let repo = Repository(deviceId: canonical)
-            repo.setStoreForTesting(store)
-            repo.adoptActiveDeviceId(active)
-            let engine = IntelligenceEngine(repo: repo, profile: ProfileStore(), deviceId: canonical)
-            var log: [String] = []
-            engine.diagnosticSink = { line, _ in log.append(line) }
-
-            await engine.analyzeRecent(maxDays: 2, force: true)
-            let before = try await store.dailyMetrics(deviceId: canonical + "-noop",
-                from: input.day, to: input.day)
-            let first = try XCTUnwrap(before.first)
-            XCTAssertGreaterThan(first.totalSleepMin ?? 0, 0, "the fixture must actually score a night")
-            XCTAssertNil(first.avgHrv, "legacy alias R-R has unproven units after WHOOP 5 re-pairing")
-
-            let tagged = input.rr.map { RRInterval(ts: $0.ts, rrMs: $0.rrMs, srcChannel: .whoop5Historical) }
-            let inserted = try await store.insert(Streams(rr: tagged), deviceId: canonical)
-            XCTAssertEqual(inserted.rr, 0, "only provenance changes; the existing interval keys are identical")
-            log.removeAll()
-            await engine.analyzeRecent(maxDays: 2, force: true)
-            let after = try await store.dailyMetrics(deviceId: canonical + "-noop",
-                from: input.day, to: input.day)
-            let promoted = try XCTUnwrap(after.first?.avgHrv)
-            XCTAssertGreaterThan(promoted, 0, "the same engine must replace its cached R-R-less result")
-
-            log.removeAll()
-            await engine.analyzeRecent(maxDays: 2, force: true)
-            let idle = try await store.dailyMetrics(deviceId: canonical + "-noop",
-                from: input.day, to: input.day)
-            XCTAssertEqual(idle.first?.avgHrv, promoted)
-            XCTAssertTrue(log.contains { $0.contains("dayCache reused=2/2") },
-                          "an unchanged pass should reuse both previously scored windows: \(log)")
-        }
-    }
-
     func testNightlyScoringKeepsConfirmedWhoop4LegacyIntervalsAfterRePairing() async throws {
         try await withPreferences {
             let store = try await WhoopStore.inMemory()
@@ -254,8 +175,6 @@ final class IntelligenceRRSourceTests: XCTestCase {
             let empty = try XCTUnwrap(emptyRows.first)
             XCTAssertNil(empty.avgHrv)
             XCTAssertNil(empty.recovery)
-            let emptyGap = try await showsLegacyGap(empty, store: store, owner: canonical)
-            XCTAssertFalse(emptyGap)
             _ = try await store.insert(Streams(rr: input.rr), deviceId: canonical)
             await engine.analyzeRecent(maxDays: 2, force: true)
             let rows = try await store.dailyMetrics(deviceId: canonical + "-noop",
@@ -263,21 +182,20 @@ final class IntelligenceRRSourceTests: XCTestCase {
             let scored = try XCTUnwrap(rows.first)
             XCTAssertGreaterThan(try XCTUnwrap(scored.avgHrv), 0)
             XCTAssertNotNil(scored.recovery)
-            let gap = try await showsLegacyGap(scored, store: store, owner: canonical)
-            XCTAssertFalse(gap, "WHOOP 4 legacy beats remain supported")
         }
     }
 
-    func testNightlySlidingWindowSelectsOneTransportForTheWholeOlderWindow() async throws {
+    /// Per-beat precedence, not per-window: one labelled history beat far from the sleep must not blank
+    /// the standard beats that cover the night itself.
+    func testOneHistoryBeatDoesNotBlankTheStandardBeatsOfTheNight() async throws {
         try await withPreferences {
             let store = try await WhoopStore.inMemory()
             let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
             try register(registry, canonicalModel: "5.0")
             let input = night()
+            try await seedBaseline(store, before: input.day)
             let standard = input.rr.map { RRInterval(ts: $0.ts, rrMs: $0.rrMs, srcChannel: .whoop5Standard) }
             _ = try await store.insert(Streams(hr: input.hr, rr: standard), deviceId: canonical)
-            // Today's read begins 30h before midnight. Only the older day's extension sees history;
-            // that single history record must select history for its ENTIRE window, including overlap.
             let midnight = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
             _ = try await store.insert(Streams(rr: [RRInterval(ts: midnight - 31 * 3_600,
                 rrMs: 900, srcChannel: .whoop5Historical)]), deviceId: canonical)
@@ -288,12 +206,11 @@ final class IntelligenceRRSourceTests: XCTestCase {
             let rows = try await store.dailyMetrics(deviceId: canonical + "-noop", from: input.day, to: input.day)
             let scored = try XCTUnwrap(rows.first)
             XCTAssertGreaterThan(scored.totalSleepMin ?? 0, 0)
-            XCTAssertNotNil(scored.restingHr)
-            XCTAssertNil(scored.avgHrv, "the history-only window has no beats inside the sleep; cached standard beats must not leak in")
+            XCTAssertNotNil(scored.avgHrv, "standard beats nothing better covers must still be scored")
         }
     }
 
-    func testManualNapAndSelfHealGuardAliasBeforeRepositoryAdoptsActiveDevice() async throws {
+    func testSelfHealStagesFromUnlabelledAliasBeatsBeforeRepositoryAdoptsActiveDevice() async throws {
         try await withPreferences {
             let store = try await WhoopStore.inMemory()
             let registry = DeviceRegistryStore(dbQueue: store.registryWriter)
@@ -314,13 +231,9 @@ final class IntelligenceRRSourceTests: XCTestCase {
                 RRInterval(ts: start + i, rrMs: 1000 + Int(40 * sin(2 * Double.pi * Double(i) / 4)))
             }
             _ = try await store.insert(Streams(rr: rr), deviceId: canonical)
-            let guarded = await repo.selfHealEditedStages(from: start, to: start + duration)
-            XCTAssertEqual(guarded.first?.stagesJSON, baseline,
-                           "self-heal must not use unlabelled alias R-R even before active-ID adoption")
-            try register(registry, canonicalModel: "4.0")
-            let confirmedFour = await repo.selfHealEditedStages(from: start, to: start + duration)
-            XCTAssertNotEqual(confirmedFour.first?.stagesJSON, baseline,
-                              "the fixture must expose R-R-dependent staging, retained for confirmed WHOOP 4")
+            let healed = await repo.selfHealEditedStages(from: start, to: start + duration)
+            XCTAssertNotEqual(healed.first?.stagesJSON, baseline,
+                              "unlabelled alias R-R is what this install always staged from, so self-heal uses it")
         }
     }
 }

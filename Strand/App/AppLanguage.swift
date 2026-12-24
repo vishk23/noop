@@ -1,4 +1,5 @@
 import Foundation
+import StrandCore
 
 /// The language NOOP uses for app-owned copy. Region-specific measurement and clock preferences remain
 /// separate: this changes words, not the user's unit-system choice or time zone.
@@ -16,26 +17,25 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     case italian = "it"
     case portuguese = "pt-PT"
     case polish = "pl"
+    case russian = "ru"
+    /// Generic Chinese is retained for existing installs and resolves to the Simplified catalog.
     case chinese = "zh"
+    case traditionalChinese = "zh-Hant"
 
     static let storageKey = "noop.appLanguage"
 
     var id: String { rawValue }
 
     /// Language names are autonyms on purpose, so the picker remains understandable while changing from
-    /// an unfamiliar language. The system choice is localized at its call site.
+    /// an unfamiliar language. The system choice is localized at its call site, so it has none here.
+    ///
+    /// Read from `AppLanguageCatalog` rather than listed again: the names were a second copy of the
+    /// core's list, kept in step by a test instead of by there being one of them, and the Android
+    /// picker showed a third spelling of Chinese for exactly that reason (2026-11-22). The cases
+    /// themselves stay, because their raw values are what is persisted and what the compiler checks
+    /// every `switch` in the app against.
     var autonym: String {
-        switch self {
-        case .system:     return ""
-        case .english:    return "English"
-        case .german:     return "Deutsch"
-        case .spanish:    return "Español"
-        case .french:     return "Français"
-        case .italian:    return "Italiano"
-        case .portuguese: return "Português"
-        case .polish:     return "Polski"
-        case .chinese:    return "中文"
-        }
+        AppLanguageCatalog.language(tag: rawValue)?.autonym ?? ""
     }
 
     static func resolve(_ raw: String) -> AppLanguage {
@@ -55,7 +55,19 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     /// Locale used by SwiftUI format styles for the language that the currently-running bundles chose.
     /// This deliberately follows `Bundle`, not the pending picker value, so changing the setting cannot
     /// produce a half-new/half-old UI before the requested reopen.
-    static var activeLocale: Locale {
+    ///
+    /// Memoised in `AppClock`, which drops it when the device locale changes. Built afresh it cost a bundle
+    /// lookup and a new `Locale` on every read, and the root views and hundreds of formatters read it on every
+    /// pass while live heart rate redraws them.
+    static var activeLocale: Locale { AppClock.activeLocale }
+
+    /// `activeLocale` built afresh; only `AppClock`'s memo calls it.
+    static func bundleLocale() -> Locale {
+        #if os(Android)
+        // The Android process bundle carries no localizations and Foundation no region: the host names both with the
+        // catalogue it loads (`CoreLocalization`), so words, marks and dates follow the app language.
+        return CoreLocalization.locale
+        #else
         let bundleLanguage = Bundle.main.preferredLocalizations.first ?? "en"
         let language = bundleLanguage.split(separator: "-").first.map(String.init) ?? bundleLanguage
         // Preserve the device's regional conventions (24-hour clock, date order, decimal separator) while
@@ -64,5 +76,6 @@ enum AppLanguage: String, CaseIterable, Identifiable {
             return Locale(identifier: "\(language)_\(region)")
         }
         return Locale(identifier: language)
+        #endif
     }
 }

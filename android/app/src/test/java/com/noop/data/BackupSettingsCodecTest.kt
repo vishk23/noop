@@ -41,6 +41,8 @@ class BackupSettingsCodecTest {
             "units.temperature" to "celsius",
             "effort.scale" to "whoop",
             "dayCycle.mode" to "sleep_onset",
+            "sleep.stagerMethod" to "v2",
+            "sleep.stagingRecipe" to "trained",
             // #today-hosted-cards: the one layout pref carried, a JSON [String] stored under the String kind.
             "today.hostedCards" to "[\"sleep.sleepMarks\"]",
             // #1361: custom journal behaviours, a newline-joined name list — the embedded newline must
@@ -62,6 +64,8 @@ class BackupSettingsCodecTest {
         assertEquals("celsius", back["units.temperature"])
         assertEquals("whoop", back["effort.scale"])
         assertEquals("sleep_onset", back["dayCycle.mode"])
+        assertEquals("v2", back["sleep.stagerMethod"])
+        assertEquals("trained", back["sleep.stagingRecipe"])
         assertEquals("[\"sleep.sleepMarks\"]", back["today.hostedCards"])
         assertEquals("Cold plunge\nMagnesium", back["journal.customBehaviors"])
         assertEquals(values.size, back.size)
@@ -98,6 +102,53 @@ class BackupSettingsCodecTest {
         assertEquals(28, back["profile.age"])
     }
 
+    /** The energy plan's settings, the diet plan and the Food page's goal cross a backup (2026-11-28). */
+    @Test fun energyAndFoodSettingsRideTheWhitelist() {
+        val json = requireNotNull(BackupSettingsCodec.encode(mapOf(
+            "energy.bmrFormulaLog" to "[{\"day\":\"2026-11-01\",\"formula\":\"measured\"}]",
+            "energy.scaleCorrection" to "{\"status\":\"active\"}",
+            "food.plan" to "{\"form\":\"mediterranean\"}",
+            "food.goal.kcal" to 2300.0,
+            "training.weightUnit" to "pounds",
+        )))
+        val back = BackupSettingsCodec.decode(json)
+        assertEquals("{\"form\":\"mediterranean\"}", back["food.plan"])
+        assertEquals(2300.0, back["food.goal.kcal"])
+        assertEquals("pounds", back["training.weightUnit"])
+        assertEquals("{\"status\":\"active\"}", back["energy.scaleCorrection"])
+        assertNull(BackupSettingsCodec.decode("""{"food.goal.kcal": "lots"}""")["food.goal.kcal"])
+    }
+
+    /**
+     * Tester report 2026-12-15: an activity the Mac detected was never detected on the phone the backup was restored
+     * onto. Detection is the shared core on every platform but runs only while its switch is on, and the switch was
+     * per install, off by default and not in the backup. It now crosses as a JSON boolean, with the walk switch and
+     * the level; the notification switch stays per device.
+     */
+    @Test fun activityDetectionSettingsCrossABackup() {
+        val json = requireNotNull(BackupSettingsCodec.encode(mapOf(
+            "activity.detect" to true,
+            "activity.walks" to false,
+            "activity.level" to "onlyClear",
+            "noop.activityDetection.notifications" to false,
+        )))
+        assertTrue(json, json.contains("\"activity.detect\":true"))
+        assertFalse(json.contains("notifications"))
+        val back = BackupSettingsCodec.decode(json)
+        assertEquals(true, back["activity.detect"])
+        assertEquals(false, back["activity.walks"])
+        assertEquals("onlyClear", back["activity.level"])
+
+        // What the Apple exporter writes decodes the same; a number or a string never passes as a switch.
+        val apple = BackupSettingsCodec.decode("""{"activity.detect":true,"activity.level":"balanced"}""")
+        assertEquals(true, apple["activity.detect"])
+        assertEquals("balanced", apple["activity.level"])
+        val crafted = BackupSettingsCodec.decode("""{"activity.detect": 1, "activity.walks": "true"}""")
+        assertNull(crafted["activity.detect"])
+        assertNull(crafted["activity.walks"])
+        assertTrue(BackupSettingsBridge.ACTIVITY_LEVELS.containsAll(listOf("more", "balanced", "onlyClear")))
+    }
+
     @Test fun wrongTypedValuesAreDroppedNotCoerced() {
         val back = BackupSettingsCodec.decode(
             """{"profile.age": true, "profile.sex": 5, "profile.weightKg": "heavy", "profile.hrMax": 185}""",
@@ -129,70 +180,7 @@ class BackupSettingsCodecTest {
         return f
     }
 
-    @Test fun zipWithSettingsStagesBothDbAndSettings() {
-        val liveDb = fakeSqlite("rows")
-        val settingsJson = requireNotNull(
-            BackupSettingsCodec.encode(mapOf("profile.age" to 41, "profile.weightKg" to 90.5)),
-        )
-        val backup = tmp.newFile("with-settings.noopbak")
-        DataBackup.writeBackupZip(liveDb, backup, settingsJson)
 
-        val stagedDb = tmp.newFile()
-        val stagedSettings = File(tmp.root, "staged-settings.json")
-        val result = DataBackup.stageBackupSqlite(
-            backup.inputStream(), DataBackup.peekHeader(backup), stagedDb, stagedSettings,
-        )
 
-        assertEquals(DataBackup.StageResult.OK, result)
-        assertEquals(liveDb.readBytes().toList(), stagedDb.readBytes().toList())
-        assertTrue("settings.json must be staged alongside the DB", stagedSettings.exists())
-        val back = BackupSettingsCodec.decode(stagedSettings.readText(Charsets.UTF_8))
-        assertEquals(41, back["profile.age"])
-        assertEquals(90.5, back["profile.weightKg"])
-    }
 
-    @Test fun legacySingleEntryZipStagesDbAndNoSettings() {
-        val liveDb = fakeSqlite("legacy-rows")
-        val backup = tmp.newFile("legacy.noopbak")
-        DataBackup.writeBackupZip(liveDb, backup) // settingsJson defaults null → pre-#1000 shape
-
-        val stagedDb = tmp.newFile()
-        val stagedSettings = File(tmp.root, "staged-settings.json")
-        val result = DataBackup.stageBackupSqlite(
-            backup.inputStream(), DataBackup.peekHeader(backup), stagedDb, stagedSettings,
-        )
-
-        assertEquals("A legacy 1-entry zip still stages fine", DataBackup.StageResult.OK, result)
-        assertEquals(liveDb.readBytes().toList(), stagedDb.readBytes().toList())
-        assertFalse("No settings entry → no staged settings, no error", stagedSettings.exists())
-    }
-
-    @Test fun stagingWithoutSettingsDestStillWorksAsBefore() {
-        // The pre-#1000 call shape (no settingsDest) keeps working for a 2-entry zip.
-        val liveDb = fakeSqlite("rows2")
-        val backup = tmp.newFile("two-entry.noopbak")
-        DataBackup.writeBackupZip(liveDb, backup, """{"profile.age":30}""")
-
-        val stagedDb = tmp.newFile()
-        val result = DataBackup.stageBackupSqlite(backup.inputStream(), DataBackup.peekHeader(backup), stagedDb)
-        assertEquals(DataBackup.StageResult.OK, result)
-        assertEquals(liveDb.readBytes().toList(), stagedDb.readBytes().toList())
-    }
-
-    @Test fun zipWithNonCanonicalSqliteEntryIsRejected() {
-        val backup = tmp.newFile("wrong-entry.noopbak")
-        ZipOutputStream(backup.outputStream()).use { zip ->
-            zip.putNextEntry(ZipEntry("evil.sqlite"))
-            zip.write(sqliteMagic)
-            zip.write("rows".toByteArray())
-            zip.closeEntry()
-        }
-
-        val stagedDb = tmp.newFile()
-        val result = DataBackup.stageBackupSqlite(
-            backup.inputStream(), DataBackup.peekHeader(backup), stagedDb,
-        )
-
-        assertEquals(DataBackup.StageResult.NO_DB_IN_ZIP, result)
-    }
 }

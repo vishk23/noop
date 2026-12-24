@@ -221,6 +221,7 @@ final class DecoderOracleTests: XCTestCase {
             "sleep_state": s.sleepState.count, "ppg_hr": s.ppgHr.count,
             "ppg_waveform": s.ppgWaveform.count, "ecg_waveform": s.ecgWaveform.count,
             "v18_aux": s.v18Aux.count,
+            "whoop4_aux": s.whoop4Aux.count,
             "events": s.events.count, "battery": s.battery.count,
         ]
     }
@@ -254,6 +255,7 @@ final class DecoderOracleTests: XCTestCase {
             // nil", so an all-nil sample would still make the ARRAY non-empty and pass this check while
             // saying nothing about a row that carries data.
             "v18_aux": Streams(v18Aux: [V18AuxSample(ts: 1, recordIndex: 1)]),
+            "whoop4_aux": Streams(whoop4Aux: [Whoop4AuxSample(ts: 1, beatConfidence: 255)]),
             "events": Streams(events: [WhoopEvent(ts: 1, kind: "BOOT", payload: [:])]),
             "battery": Streams(battery: [BatterySample(ts: 1, soc: 50, mv: 3900)]),
         ]

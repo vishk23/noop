@@ -326,66 +326,46 @@ final class ConnectionReadoutTests: XCTestCase {
     }
 }
 
-/// #2117: the R-R transport line, which separates "banked nothing" from "banked beats the policy refused".
+/// #2117: the R-R transport line, which states when beats were first banked and first labelled, and
+/// nothing about what can be scored (this fork scores unlabelled beats per beat).
 final class UniversalTraceRRTransportTests: XCTestCase {
 
-    /// A device the WHOOP 5 unit policy does not govern says nothing at all, so a WHOOP 4 export is
-    /// byte-unchanged by this line existing.
-    func testANonStrictDeviceEmitsNothing() {
+    /// A device that is not a WHOOP 5 says nothing at all, so a WHOOP 4 export is byte-unchanged.
+    func testANonWhoop5DeviceEmitsNothing() {
         XCTAssertNil(UniversalTrace.rrTransportLine(strictWhoop5: false, firstRecordedUnix: 1_750_000_000,
-                                                    firstScorableUnix: nil))
+                                                    firstLabelledUnix: nil))
     }
 
-    /// The state that blanks every night at once: beats on disk, none the policy will score. This is the
-    /// one worth recognising at a glance, because it looks identical to "no data" from the analyzer's side.
-    func testBeatsOnDiskButNoneScorableIsNamed() {
+    /// Beats on disk, none of them labelled: the whole history predates labelling. Stated as a fact, with
+    /// no claim that those beats are unscorable.
+    func testBeatsOnDiskButNoneLabelledIsStatedWithoutAScoringClaim() {
         let line = UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: 1_750_000_000,
-                                                  firstScorableUnix: nil)
-        XCTAssertNotNil(line)
-        XCTAssertTrue(line!.contains("scorable=none"))
-        XCTAssertTrue(line!.contains("unscorableHistory=yes"))
+                                                  firstLabelledUnix: nil)
+        XCTAssertEqual(line, "rrTransport recorded=2025-06-15 15:06:40 labelled=none")
+        XCTAssertFalse(line!.contains("scorable"))
     }
 
-    /// A strap that has never banked a beat is a DIFFERENT report from one whose beats were refused, and
-    /// the line must not blur them: no "unscorableHistory" claim when there is no history to be unscorable.
-    func testNoHistoryAtAllIsNotReportedAsUnscorable() {
-        let line = UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: nil,
-                                                  firstScorableUnix: nil)
-        XCTAssertEqual(line, "rrTransport recorded=none scorable=none")
-        XCTAssertFalse(line!.contains("unscorableHistory"))
+    /// A strap that has never banked a beat is a different report from one with unlabelled history.
+    func testNoHistoryAtAll() {
+        XCTAssertEqual(UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: nil,
+                                                      firstLabelledUnix: nil),
+                       "rrTransport recorded=none labelled=none")
     }
 
-    /// Partly scorable: the gap is what says how much history was refused, and it is the number that
-    /// distinguishes "upgraded last week" from "lost a year".
-    func testAPartlyScorableHistoryReportsTheGapInDays() {
-        let line = UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: 1_750_000_000,
-                                                  firstScorableUnix: 1_750_000_000 + 30 * 86_400)
-        XCTAssertNotNil(line)
-        XCTAssertTrue(line!.contains("unscorableHistory=yes"))
-        XCTAssertTrue(line!.contains("gapDays=30"))
-    }
-
-    /// The WHOLE line, byte for byte, with the identical literal pinned on the Kotlin side.
-    ///
-    /// The other cases here assert fragments, which would let the two platforms drift on anything a
-    /// `contains` does not look at: field order, spacing, or the shared date format. A report is diffed
-    /// across platforms, so the line has to be the same line, not merely the same facts.
+    /// The WHOLE line, byte for byte: field order, spacing and the shared date format.
     func testTheWholeLineIsPinnedByteForByte() {
         XCTAssertEqual(
             UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: 1_750_000_000,
-                                           firstScorableUnix: 1_752_592_000),
-            "rrTransport recorded=2025-06-15 15:06:40 scorable=2025-07-15 15:06:40 unscorableHistory=yes gapDays=30"
+                                           firstLabelledUnix: 1_752_592_000),
+            "rrTransport recorded=2025-06-15 15:06:40 labelled=2025-07-15 15:06:40 unlabelledDays=30"
         )
     }
 
-    /// Fully scorable from the first beat: nothing was refused, and the line must say so plainly rather
-    /// than leaving a reader to infer it from a missing field.
-    func testAFullyScorableHistorySaysSo() {
+    /// Labelled from the first beat: zero unlabelled days, said plainly.
+    func testAFullyLabelledHistorySaysSo() {
         let line = UniversalTrace.rrTransportLine(strictWhoop5: true, firstRecordedUnix: 1_750_000_000,
-                                                  firstScorableUnix: 1_750_000_000)
-        XCTAssertNotNil(line)
-        XCTAssertTrue(line!.contains("unscorableHistory=no"))
-        XCTAssertTrue(line!.contains("gapDays=0"))
+                                                  firstLabelledUnix: 1_750_000_000)
+        XCTAssertTrue(line!.hasSuffix("unlabelledDays=0"))
     }
 
     /// #2397: the link's signal SHAPE, from readings the periodic read already takes.

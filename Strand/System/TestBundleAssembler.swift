@@ -196,13 +196,20 @@ enum TestBundleAssembler {
     static func assemble(profile: TestDomain, live: LiveState,
                          storage: TestBundleMeta.Storage? = nil,
                          strapModel: String? = nil) -> [FileExport.BundleEntry] {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        #if os(iOS)
-        let platform = "iOS"
-        #else
-        let platform = "macOS"
-        #endif
+        finish(gather(profile: profile, live: live), storage: storage, strapModel: strapModel)
+    }
 
+    /// What only the main actor can read, before the slow part.
+    struct Gathered: Sendable {
+        let profile: TestDomain
+        let reportText: String
+        let shot: FileExport.BundleEntry?
+        let captureURL: URL?
+        let ouraDiagnostics: [FileExport.BundleEntry]
+    }
+
+    @MainActor
+    static func gather(profile: TestDomain, live: LiveState) -> Gathered {
         // 0. The universal clock-drift line (RTC cluster #531/#767/#804/#812): rides EVERY export so a
         //    clock-broken strap self-diagnoses on a Sleep / Battery / any-mode report, not only in Connection
         //    mode. Built from the strap-range snapshot BLEManager banked (LiveState.strapRange). Appended to
@@ -229,7 +236,6 @@ enum TestBundleAssembler {
         // 1. report.txt: the same exportable strap log the strap-log card shares, plus the universal
         //    clock-drift line. Already redacted by the append(log:) sink, but the whole-bundle redactEntries
         //    pass below re-scrubs it anyway (5.3).
-        let reportEntry = FileExport.BundleEntry(name: "report.txt", data: Data(reportText.utf8))
 
         // 1b. Display & Performance: capture a screenshot for the .display profile (or any mode that
         //     declares includesScreenshot) as screenshot.png. The PNG is BINARY image bytes, not text, so it
@@ -244,11 +250,31 @@ enum TestBundleAssembler {
             ? DisplayScreenshot.capturePNG().map { FileExport.BundleEntry(name: DisplayScreenshot.bundleName, data: $0) }
             : nil
 
+        return Gathered(profile: profile, reportText: reportText, shot: shot,
+                        captureURL: live.puffinCaptureURL, ouraDiagnostics: ouraDiagnostics)
+    }
+
+    /// The slow part, off the main actor: read the files, redact, cap, grade and write meta.json.
+    static func finish(_ gathered: Gathered, storage: TestBundleMeta.Storage?,
+                       strapModel: String?) -> [FileExport.BundleEntry] {
+        let profile = gathered.profile
+        let reportText = gathered.reportText
+        let shot = gathered.shot
+        let ouraDiagnostics = gathered.ouraDiagnostics
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        #if os(iOS)
+        let platform = "iOS"
+        #else
+        let platform = "macOS"
+        #endif
+
+        let reportEntry = FileExport.BundleEntry(name: "report.txt", data: Data(reportText.utf8))
+
         // 1c. raw-capture.jsonl: the on-device raw frame capture (when enabled in Settings -> Experimental),
         //     read from disk by URL. It is TEXT (JSON lines) where embedded console strings can carry a
         //     serial, so it IS run through the redactEntries pass below (the #1 reason the whole-bundle scrub
         //     exists, 5.3). Attached only when the file exists; a non-capturing install ships no raw entry.
-        let rawCapture: FileExport.BundleEntry? = live.puffinCaptureURL
+        let rawCapture: FileExport.BundleEntry? = gathered.captureURL
             .flatMap { fileEntry(at: $0, name: "raw-capture.jsonl") }
 
         // 1d. last-crash.txt: the most recent crash report, when one is present on disk. It is TEXT, so it
@@ -407,7 +433,7 @@ enum TestBundleAssembler {
         guard let transport else { return nil }
         return UniversalTrace.rrTransportLine(strictWhoop5: transport.strictWhoop5,
                                               firstRecordedUnix: transport.firstRecordedUnix,
-                                              firstScorableUnix: transport.firstScorableUnix)
+                                              firstLabelledUnix: transport.firstLabelledUnix)
     }
 
     static func universalClockDriftLine(range: LiveState.StrapRange?,

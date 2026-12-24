@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="phone_alarm_follow_label">Usar o alarme do telemóvel</string>
+    <string name="phone_alarm_follow_help">A pulseira vibra quando toca o próximo alarme do teu telemóvel, por isso só defines um alarme. Se não houver nenhum alarme no telemóvel, a pulseira fica parada.</string>
+    <string name="phone_alarm_follow_next">Próxima vibração %1$s, pelo alarme do teu telemóvel.</string>
+    <string name="phone_alarm_follow_none">Não há nenhum alarme no teu telemóvel, por isso a pulseira fica parada.</string>
+</resources>

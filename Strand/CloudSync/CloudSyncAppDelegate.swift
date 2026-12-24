@@ -78,7 +78,24 @@ final class CloudSyncAppDelegate: NSObject, UIApplicationDelegate {
         // duties too (here and in `configurationForConnecting` below), or the Home Screen shortcuts
         // silently vanish from a cloud-sync build.
         HomeScreenQuickAction.install(in: application)
+        // Quick-action stand-in duty #3 (Forge): reconnect the exercise-media download session, so a pack
+        // that finished in the background installs — exactly as `HomeScreenQuickActionAppDelegate` does.
+        _ = ExerciseMediaStore.shared
         return true
+    }
+
+    /// Stand-in duty #4 (Forge): the system relaunched the app because a background transfer finished. The
+    /// handler must be called once the session has delivered its events, or iOS records the app as
+    /// unresponsive. Mirrors `HomeScreenQuickActionAppDelegate`.
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        ExerciseMediaDownloader.backgroundCompletionHandler = { @Sendable in
+            DispatchQueue.main.async { completionHandler() }
+        }
+        _ = ExerciseMediaStore.shared
     }
 
     /// Quick-action stand-in duty #2 (see `didFinishLaunchingWithOptions`): name the scene delegate

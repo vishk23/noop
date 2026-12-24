@@ -13,8 +13,8 @@ import Foundation
 /// Two formats, mirroring the app's two writers (see SleepView.decodeSegments / decodeStages):
 ///   • segment array `[{"start":epoch,"end":epoch,"stage":"wake"|"light"|"deep"|"rem"}]` — computed
 ///     nights. Clip to `[newStart, newEnd]`: drop segments wholly outside it, clip a straddling
-///     segment's start up to `newStart` and end down to `newEnd`, and if the window grew at the tail
-///     append a trailing `wake` segment (extra time in bed reads as awake).
+///     segment's start up to `newStart` and end down to `newEnd`, and if the window grew at either end
+///     add a leading or trailing `wake` segment (extra time in bed reads as awake).
 ///   • minute dict `{"awake","light","deep","rem"}` — imported nights. No timeline, so shift by the
 ///     duration delta `(newEnd - newStart) - (oldEnd - sessionStart)`: trim from the tail-most stages
 ///     (awake → light → rem → deep) when shortened, add to awake when lengthened.
@@ -39,6 +39,7 @@ public enum SleepWindowReclip {
     private static func reclipSegments(_ arr: [[String: Any]], newStart: Int, newEnd: Int) -> String? {
         var out: [[String: Any]] = []
         var maxEnd = newStart
+        var minStart: Int? = nil
         for seg in arr {
             guard let start = (seg["start"] as? NSNumber)?.intValue,
                   let end = (seg["end"] as? NSNumber)?.intValue,
@@ -50,6 +51,10 @@ public enum SleepWindowReclip {
             let clippedEnd = min(end, newEnd)               // clip the segment spanning the new wake
             out.append(["start": clippedStart, "end": clippedEnd, "stage": stage])
             maxEnd = max(maxEnd, clippedEnd)
+            minStart = min(minStart ?? clippedStart, clippedStart)
+        }
+        if let minStart, minStart > newStart {              // bed time moved earlier → leading time in bed = awake
+            out.insert(["start": newStart, "end": minStart, "stage": "wake"], at: 0)
         }
         if newEnd > maxEnd, maxEnd >= newStart {            // window grew → trailing time in bed = awake
             out.append(["start": maxEnd, "end": newEnd, "stage": "wake"])

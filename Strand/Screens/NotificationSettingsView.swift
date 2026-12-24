@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import StrandDesign
+import StrandAnalytics
 
 /// Notifications — choose which Mac apps tap your wrist, and how.
 /// Real app icons via NSWorkspace; per-app on/off + buzz pattern; quiet hours.
@@ -34,6 +35,7 @@ struct NotificationSettingsView: View {
                     .staggeredAppear(index: store.activeCategories.count + 1)
             }
         }
+        .pagePicture("bell.badge.fill", accent: "sparkle", tint: .pink)
     }
 
     // MARK: - Master
@@ -44,11 +46,11 @@ struct NotificationSettingsView: View {
             VStack(alignment: .leading, spacing: NoopMetrics.space4) {
                 Toggle(isOn: $store.masterEnabled) {
                     Text("Enable wrist alerts")
-                        .font(StrandFont.body)
+                        .font(SettingsRowFont.title)
                         .foregroundStyle(StrandPalette.textPrimary)
                 }
                 .toggleStyle(.switch)
-                .tint(StrandPalette.accent)
+                .appleInspiredTint("notifications")
 
                 HStack(spacing: 10) {
                     StatePill("\(strapPillTitle)", tone: strapPillTone, pulsing: live.connected)
@@ -133,7 +135,7 @@ struct NotificationSettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(app.name)
-                    .font(StrandFont.body)
+                    .font(SettingsRowFont.title)
                     .foregroundStyle(StrandPalette.textPrimary)
                 Text(enabled ? "Buzzes your wrist" : "Off")
                     .font(StrandFont.footnote)
@@ -152,7 +154,7 @@ struct NotificationSettingsView: View {
                 set: { store.setEnabled(app.id, $0) }))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(StrandPalette.accent)
+                .appleInspiredTint("notifications")
                 .accessibilityLabel("\(app.name) wrist alerts")
         }
         .frame(minHeight: 42)
@@ -201,7 +203,7 @@ struct NotificationSettingsView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(StrandPalette.surfaceInset, in: Capsule())
-            .overlay(Capsule().strokeBorder(StrandPalette.hairline, lineWidth: 1))
+            .overlay(Capsule().noopRestingRim())
             .foregroundStyle(StrandPalette.textSecondary)
         }
         .menuStyle(.borderlessButton)
@@ -218,7 +220,7 @@ struct NotificationSettingsView: View {
                 .frame(width: 24, height: 24)
         }
         .buttonStyle(.bordered)
-        .tint(StrandPalette.accent)
+        .appleInspiredTint("notifications")
         .disabled(!live.bonded)
         .help(live.bonded ? "Test \(app.name) buzz" : "Connect your strap to test")
         .accessibilityLabel("Test \(app.name) buzz")
@@ -235,14 +237,28 @@ struct NotificationSettingsView: View {
                               help: String(localized: "Skip alerts when the strap is off your wrist."),
                               isOn: $store.onlyWhenWorn)
                 rowDivider
+                // The one carve-out from the project page's no-bell rule, and it is about something
+                // the reader wrote themselves. Never fires for somebody else's report or a release.
+                FormToggleRow(label: String(localized: "Answers to my reports"),
+                              help: String(localized: "A notice when a problem you reported is answered or fixed."),
+                              isOn: Binding(get: { ProjectReportWatcher.isOn() },
+                                            set: { ProjectReportWatcher.setOn($0) }))
+                rowDivider
                 FormToggleRow(label: String(localized: "Quiet hours"),
                               help: String(localized: "Mute wrist alerts overnight."),
                               isOn: $store.quietHoursEnabled)
                 if store.quietHoursEnabled {
                     rowDivider
+                    // Phase 3 (Q65): the quiet hours follow the measured sleep window unless the wearer sets times.
+                    FormToggleRow(label: String(localized: "Follow my sleep window"),
+                                  help: String(localized: "Quiet from your usual bedtime to your usual wake time, as your nights show them."),
+                                  isOn: quietFollowsSleepBinding)
+                }
+                if store.quietHoursEnabled, !quietFollowsSleep {
+                    rowDivider
                     HStack(spacing: 12) {
                         Text("From")
-                            .font(StrandFont.body)
+                            .font(SettingsRowFont.title)
                             .foregroundStyle(StrandPalette.textPrimary)
                         DatePicker("", selection: quietStartBinding, displayedComponents: .hourAndMinute)
                             .labelsHidden()
@@ -265,6 +281,20 @@ struct NotificationSettingsView: View {
     }
 
     // MARK: - Quiet-hours bindings
+
+    @AppStorage(QuietHours.timesKey) private var quietTimesRaw: String = ""
+
+    /// Whether the quiet hours follow the sleep window (`QuietHours.times`, the one resolver).
+    private var quietFollowsSleep: Bool {
+        QuietHours.times(stored: quietTimesRaw.isEmpty ? nil : quietTimesRaw,
+                         customTimesSet: UserDefaults.standard.object(forKey: QuietHours.startKey) != nil
+                             || UserDefaults.standard.object(forKey: QuietHours.endKey) != nil) == .sleep
+    }
+
+    private var quietFollowsSleepBinding: Binding<Bool> {
+        Binding(get: { quietFollowsSleep },
+                set: { quietTimesRaw = $0 ? QuietHours.Times.sleep.rawValue : QuietHours.Times.custom.rawValue })
+    }
 
     private var quietStartBinding: Binding<Date> {
         Binding(get: { Self.date(fromMinutes: store.quietStartMinutes) },
@@ -309,7 +339,7 @@ private struct AlertSection<Content: View>: View {
                     Text("\(overline)").strandOverline()
                     HStack(spacing: NoopMetrics.space2 + 2) {
                         Image(systemName: icon)
-                            .foregroundStyle(StrandPalette.accent)
+                            .appleInspiredMenuIcon("notifications")
                             .accessibilityHidden(true)
                         Text(title)
                             .font(StrandFont.title2)
@@ -339,7 +369,7 @@ private struct FormToggleRow: View {
         HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
-                    .font(StrandFont.body)
+                    .font(SettingsRowFont.title)
                     .foregroundStyle(StrandPalette.textPrimary)
                 Text(help)
                     .font(StrandFont.footnote)
@@ -349,7 +379,7 @@ private struct FormToggleRow: View {
             Toggle("", isOn: $isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(StrandPalette.accent)
+                .appleInspiredTint("notifications")
                 .accessibilityLabel(label)
         }
         .frame(minHeight: 42)
@@ -366,6 +396,7 @@ private struct FormToggleRow: View {
     model.live.connected = true
     return NotificationSettingsView()
         .environmentObject(model)
+        .environmentObject(model.liveHR)
         .environmentObject(model.live)
         .frame(width: 760, height: 940)
         .background(StrandPalette.surfaceBase)

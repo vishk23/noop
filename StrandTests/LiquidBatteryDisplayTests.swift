@@ -65,6 +65,15 @@ final class LiquidBatteryDisplayTests: XCTestCase {
                        .charge(pct: 50, charging: false, isRing: false))
     }
 
+    func testImpossiblePercentagesAreClampedForEveryDashboardHeader() {
+        XCTAssertEqual(Display.resolve(activeIsWhoop: true, connected: true, batteryPct: -8, charging: false,
+                                       ringPct: nil, ringCharging: false),
+                       .charge(pct: 0, charging: false, isRing: false))
+        XCTAssertEqual(Display.resolve(activeIsWhoop: true, connected: true, batteryPct: 140, charging: false,
+                                       ringPct: nil, ringCharging: false),
+                       .charge(pct: 100, charging: false, isRing: false))
+    }
+
     // MARK: - #2208 whose charge is this
 
     /// The reported bug. `connected` goes true the moment ANY source streams, and the strap's percentage

@@ -13,12 +13,15 @@ import Foundation
 
 /// Carries the measured chart-column width up to the view so decimation can target pixels.
 private struct ChartWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+    static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 struct XiaomiBandView: View {
     @EnvironmentObject var repo: Repository
+    /// The empty state's "Open Data Sources" button routes through the shell (`NavRouter`), because
+    /// neither shell exposes a selection this screen could set directly.
+    @EnvironmentObject var router: NavRouter
     @AppStorage(UnitPrefs.systemKey) private var unitSystemRaw = UnitSystem.metric.rawValue
     @AppStorage(UnitPrefs.distanceSystemKey) private var distanceSystemRaw = ""
     private var distanceUnitSystem: UnitSystem {
@@ -55,18 +58,20 @@ struct XiaomiBandView: View {
         "stress", "vitality",
     ]
 
-    private static let dayParser: DateFormatter = {
+    static let dayParser: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
         f.dateFormat = "yyyy-MM-dd"
         return f
     }()
-    private static let spanFormatter: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "d MMM yyyy"; return f
+    // Both write a day `dayParser` read, so both stay in its zone: midnight UTC is still the day before in
+    // every zone west of it. `nightFormatter` below shows a real instant and keeps the device's zone.
+    static let spanFormatter: DateFormatter = {
+        let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.setLocalizedDateFormatFromTemplate("dMMMyyyy"); return f
     }()
-    private static let asOfFormatter: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "d MMM"; return f
+    static let asOfFormatter: DateFormatter = {
+        let f = DateFormatter(); f.timeZone = TimeZone(identifier: "UTC"); f.setLocalizedDateFormatFromTemplate("dMMM"); return f
     }()
     private static let groupedIntFmt: NumberFormatter = {
         let f = NumberFormatter(); f.numberStyle = .decimal; f.maximumFractionDigits = 0; return f
@@ -114,17 +119,23 @@ struct XiaomiBandView: View {
         ScreenScaffold(title: "Mi Band", subtitle: spanSubtitle.map { "\($0)" },
                        onRefresh: { await repo.refresh() }, lazy: loaded && hasAnyData) {
             if loaded && !hasAnyData {
-                ComingSoon(what: "Nothing imported yet. In Data Sources, choose your Mi Fitness export (a .zip of the Mi Fitness app folder from the Files app) to bring in your steps, heart rate, sleep stages, SpO₂ and stress.")
+                ComingSoon(what: "Nothing imported yet. In Data Sources, choose your Mi Fitness export (a .zip of the Mi Fitness app folder from the Files app) to bring in your steps, heart rate, sleep stages, SpO₂ and stress.",
+                           action: ("Open Data Sources", { router.openDataSources() }))
             } else if !loaded {
                 loadingState
             } else {
+                if NoopVisualStyle.skin == .forge { forgeHead }
                 // Flat children (no wrapping VStack) so the scaffold's LazyVStack can defer each
                 // off-screen chart card instead of building all ~15 at once.
                 rangeControl
                     .background(GeometryReader { g in
                         Color.clear.preference(key: ChartWidthKey.self, value: g.size.width)
                     })
-                tileGrid
+                if NoopVisualStyle.skin == .forge {
+                    forgeReadings
+                } else {
+                    tileGrid
+                }
                 ForEach(pageItems) { item in
                     switch item {
                     case .header(let title, let overline):
@@ -137,6 +148,7 @@ struct XiaomiBandView: View {
                 }
             }
         }
+        .pagePicture("figure.walk.motion", accent: "heart.fill", tint: .orange)
         .task(id: repo.refreshSeq) { await load() }
         .onChangeCompat(of: range) { _ in rebuildWindowCache() }
         .onPreferenceChange(ChartWidthKey.self) { w in if w > 1 { chartWidthPts = w } }
@@ -146,7 +158,11 @@ struct XiaomiBandView: View {
     /// data so the scaffold's `LazyVStack` + `ForEach` only build the cards actually on screen.
     private enum PageItem: Identifiable {
         case header(LocalizedStringKey, String)
-        case chart(LocalizedStringKey, String, Gradient, ClosedRange<Double>, (Double) -> String)
+        /// `LocalizedStringResource`, not `LocalizedStringKey`, so the title can do both jobs: the
+        /// compiler still extracts the literal into the string catalog, and `String(localized:)` can
+        /// resolve it for the chart's accessibility label — a `LocalizedStringKey` is opaque and left
+        /// every one of these charts announcing itself to VoiceOver as the generic "Trend".
+        case chart(LocalizedStringResource, String, Gradient, ClosedRange<Double>, (Double) -> String)
         case hypnogram
         var id: String {
             switch self {
@@ -163,7 +179,7 @@ struct XiaomiBandView: View {
             .chart("Resting heart rate", "rhr", roseGradient, 40...90, { "\(Int($0.rounded())) bpm" }),
             .chart("Average heart rate", "avg_hr", roseGradient, 50...110, { "\(Int($0.rounded())) bpm" }),
             .chart("Peak heart rate", "max_hr", roseGradient, 80...170, { "\(Int($0.rounded())) bpm" }),
-            .chart("Blood oxygen", "spo2", cyanGradient, 90...100, { String(format: "%.0f%%", $0) }),
+            .chart("Blood oxygen", "spo2", cyanGradient, 90...100, { UnitFormatter.percent($0) }),
             .hypnogram,
             .header("Sleep", "Rest"),
             .chart("Time asleep", "sleep_total_min", purpleGradient, 240...600, { durationString($0) }),
@@ -330,10 +346,84 @@ struct XiaomiBandView: View {
     }
 
     private static let nightFormatter: DateFormatter = {
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "d MMM"; return f
+        let f = DateFormatter(); f.setLocalizedDateFormatFromTemplate("dMMM"); return f
     }()
 
     // MARK: - Tiles
+
+    /// Where these values came from, and the way to bring in newer ones.
+    private var forgeHead: some View {
+        NoopCard {
+            VStack(alignment: .leading, spacing: NoopMetrics.space3) {
+                HStack(spacing: NoopMetrics.space3) {
+                    Image(systemName: "applewatch")
+                        .font(StrandFont.subhead.weight(.semibold))
+                        .foregroundStyle(StrandPalette.forgeOnAccent)
+                        .frame(width: 40, height: 40)
+                        .background(StrandPalette.metricCyan, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mi Band").font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
+                        Text("imported").font(StrandFont.caption).foregroundStyle(StrandPalette.textSecondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                Button("Import again") { router.openDataSources() }
+                    .buttonStyle(.noopSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var forgeReadings: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
+            forgeGroup("Heart and vitals", [
+                forgeTile("rhr", "Resting HR", unit: "bpm", { "\(Int($0.rounded()))" }),
+                forgeTile("spo2", "Blood oxygen", unit: "%", { String(format: "%.0f", $0) }),
+                forgeTile("avg_hr", "Avg HR", unit: "bpm", { "\(Int($0.rounded()))" }),
+            ])
+            forgeGroup("Sleep", [
+                forgeTile("sleep_total_min", "Sleep avg", { durationString($0) }),
+                forgeTile("sleep_score", "Sleep score", { "\(Int($0.rounded()))" }),
+            ])
+            forgeGroup("Activity and energy", [
+                forgeTile("steps", "Steps", { intString($0) }),
+                forgeTile("energy_kcal", "Calories", unit: "kcal", { "\(Int($0.rounded()))" }),
+            ])
+            forgeGroup("Wellbeing", [
+                forgeTile("stress", "Stress avg", { "\(Int($0.rounded()))" }),
+                forgeTile("vitality", "Vitality", { "\(Int($0.rounded()))" }),
+            ])
+        }
+    }
+
+    private struct ForgeReading: Identifiable {
+        let label: LocalizedStringKey
+        let value: String
+        let unit: String?
+        let note: String?
+        var id: String { "\(label)\(value)" }
+    }
+
+    private func forgeTile(_ key: String, _ label: LocalizedStringKey, unit: String? = nil,
+                           _ format: (Double) -> String) -> ForgeReading {
+        let rows = resolvedWindow(key)
+        guard let last = rows.last else { return ForgeReading(label: label, value: "—", unit: nil, note: nil) }
+        return ForgeReading(label: label, value: format(last.value), unit: unit,
+                            note: date(last.day).map { Self.asOfFormatter.string(from: $0) })
+    }
+
+    private func forgeGroup(_ title: LocalizedStringKey, _ readings: [ForgeReading]) -> some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+            ForgeSectionHeading(title)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: NoopMetrics.space2), GridItem(.flexible())],
+                      alignment: .leading, spacing: NoopMetrics.space2) {
+                ForEach(readings) { reading in
+                    ForgeValueTile(label: reading.label, value: reading.value, unit: reading.unit, note: reading.note)
+                }
+            }
+        }
+    }
 
     private var tileGrid: some View {
         LazyVGrid(
@@ -393,7 +483,7 @@ struct XiaomiBandView: View {
     // MARK: - Chart card
 
     @ViewBuilder
-    private func chartCard(title: LocalizedStringKey, key: String, gradient: Gradient,
+    private func chartCard(title: LocalizedStringResource, key: String, gradient: Gradient,
                            fallback: ClosedRange<Double>,
                            fmt: @escaping (Double) -> String) -> some View {
         let rows = resolvedWindow(key)
@@ -409,14 +499,17 @@ struct XiaomiBandView: View {
             return [("Avg", fmt(avg)), ("Min", fmt(lo)), ("Max", fmt(hi)), ("Points", "\(vals.count)")]
         }()
         ChartCard(
-            title: title,
+            // Already-resolved text wrapped in an interpolation (renders verbatim), since ChartCard
+            // takes a LocalizedStringKey and the title is now a resource.
+            title: "\(String(localized: title))",
             subtitle: rangeNote(forKey: key),
             trailing: trailing,
             chart: {
                 if pts.count >= 2 {
                     TrendChart(points: pts, gradient: gradient,
                                valueRange: valueRange(pts, fallback: fallback),
-                               showsArea: true, height: NoopMetrics.chartHeight, valueFormat: fmt)
+                               showsArea: true, height: NoopMetrics.chartHeight, valueFormat: fmt,
+                               accessibilityLabel: String(localized: "\(String(localized: title)) trend"))
                 } else if let only = vals.last {
                     singlePoint(only, fmt: fmt, accent: StrandPalette.sample(stops: gradient.stops, at: 0.85))
                 } else {

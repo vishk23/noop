@@ -1,5 +1,15 @@
 package com.noop.ui
 
+import androidx.compose.material3.Icon
+
+import androidx.compose.material.icons.rounded.Timer
+
+import androidx.compose.material.icons.rounded.CheckCircle
+
+import androidx.compose.material.icons.rounded.ErrorOutline
+
+import androidx.compose.material.icons.Icons
+
 import com.noop.R
 import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
@@ -32,19 +42,23 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noop.analytics.HrZones
 import com.noop.ble.StandardHrSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Live workout mode (#238) — the in-exercise screen: a big live heart rate, the current HR zone,
@@ -70,9 +84,12 @@ fun LiveWorkoutScreen(vm: AppViewModel, onClose: () -> Unit) {
     // read ALONGSIDE HR by the SourceCoordinator's isolated StandardHrSource. Empty (all-null) when no such
     // sensor is feeding, so the readout below hides entirely — a plain HR-only workout looks unchanged. HR
     // / zone / effort above are untouched.
-    val sensor by remember(context) {
+    val paired by remember(context) {
         (context.applicationContext as com.noop.NoopApplication).sourceCoordinator.sensorMetrics
     }.collectAsStateWithLifecycle()
+    // Fork: the added training sensors, which also hear what the paired one says (core `SensorRecorder`).
+    val added by com.noop.ble.TrainingSensorHub.live.collectAsStateWithLifecycle()
+    val sensor = if (added == com.noop.ble.StandardHrSource.SensorMetrics()) paired else added
 
     // Keep the live HR stream on for the duration of the workout screen (ref-counted with Live/Health).
     DisposableEffect(Unit) {
@@ -156,6 +173,68 @@ fun LiveWorkoutScreen(vm: AppViewModel, onClose: () -> Unit) {
                     )
                 }
             }
+            // The fitness test inside this workout (Q78), as iOS's `FitnessTestBanner`: what is left, then the result.
+            val test by vm.fitnessTest.collectAsStateWithLifecycle()
+            test?.takeIf { it.startMs == w.startMs && it.line.isNotEmpty() }?.let { t ->
+                Row(Modifier.fillMaxWidth().background(Palette.surfaceRaised, RoundedCornerShape(12.dp)).padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(if (t.failed) Icons.Rounded.ErrorOutline else if (t.finished) Icons.Rounded.CheckCircle
+                         else Icons.Rounded.Timer, contentDescription = null,
+                         tint = if (t.failed) Palette.statusWarning else Palette.recovery100,
+                         modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(t.line, style = NoopType.subhead, color = Palette.textPrimary)
+                }
+            }
+
+            // The guided plan (Training Load plan §9.3 Paket 3), as iOS's `LiveWorkoutGuidanceView`: the phase, what is
+            // left of it, its pace range and a skip button; every value comes from the core.
+            w.guide?.takeIf { it.pacerLine != null }?.let { g ->
+                // The pacer, as iOS's `LiveWorkoutPacerView`: the goal, then ahead or behind it from the core.
+                Column(Modifier.fillMaxWidth().background(Palette.surfaceRaised, RoundedCornerShape(12.dp)).padding(12.dp),
+                       verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(g.pacerTitle ?: "", style = NoopType.headline, color = Palette.textPrimary)
+                    g.pacerGoal?.let { Text(it, style = NoopType.caption, color = Palette.textSecondary) }
+                    Text(g.pacerLine ?: "", style = NoopType.subhead,
+                         color = if ((g.pacerAhead ?: -1.0) >= 0) Palette.recovery100 else Palette.textPrimary)
+                }
+            }
+            w.guide?.takeIf { it.hasPlan }?.let { g ->
+                Column(Modifier.fillMaxWidth().background(Palette.surfaceRaised, RoundedCornerShape(12.dp)).padding(12.dp),
+                       verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(if (g.complete) Icons.Rounded.CheckCircle else Icons.Rounded.Timer, contentDescription = null,
+                             tint = Palette.recovery100, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(if (g.complete) uiString(R.string.gp_complete) else (g.title ?: ""),
+                                 style = NoopType.headline, color = Palette.textPrimary)
+                            if (!g.complete) Text(uiString(R.string.gp_phase_of, g.index + 1, g.count),
+                                                  style = NoopType.caption, color = Palette.textSecondary)
+                        }
+                        // Skip or make the phase longer (owner 2026-12-12); pause is the workout's own, as on iOS.
+                        if (!g.complete) {
+                            val longer by produceState("") {
+                                value = withContext(Dispatchers.IO) { IntervalCore.words().optString("longer") }
+                            }
+                            androidx.compose.material3.TextButton(onClick = { vm.extendWorkoutPhase() }) { Text(longer) }
+                            androidx.compose.material3.TextButton(onClick = { vm.skipWorkoutPhase() }) {
+                                Text(uiString(R.string.gp_skip))
+                            }
+                        }
+                    }
+                    g.remaining?.takeIf { !g.complete }?.let { left ->
+                        val text = if (g.remainingIsMeters)
+                            UnitFormatter.distanceFromMeters(left, UnitPrefs.distanceSystem(LocalContext.current))
+                        else elapsedClock(left.toLong())
+                        Text(uiString(R.string.gp_left, text), style = NoopType.subhead, color = Palette.textPrimary)
+                    }
+                    g.paceText?.takeIf { !g.complete }?.let { Text(it, style = NoopType.caption, color = Palette.textSecondary) }
+                    g.untilLine?.takeIf { !g.complete }?.let {
+                        Text(it, style = NoopType.caption, color = Palette.textSecondary)
+                    }
+                }
+            }
 
             // Centered TIME hero — the elapsed clock, promoted out of the header into the glanceable stack.
             Column(
@@ -163,7 +242,7 @@ fun LiveWorkoutScreen(vm: AppViewModel, onClose: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Overline("Time", color = Palette.textSecondary)
+                Overline(androidx.compose.ui.res.stringResource(R.string.lw_time), color = Palette.textSecondary)
                 Text(
                     // elapsedClock, not a local %d:%02d — that one had no hour roll-over, so this hero
                     // read "90:00" for a 90-minute session while every card that opens this screen read
@@ -181,7 +260,7 @@ fun LiveWorkoutScreen(vm: AppViewModel, onClose: () -> Unit) {
             EffortGauge(liveStrain = w.liveStrain, effortScale = effortScale)
 
             // Zone section — the zone label capsule on the header row, the five-segment rail, and the band.
-            ZoneRail(zone = zone, zoneSet = zoneSet)
+            ZoneRail(zone = zone, zoneSet = zoneSet, targetZone = w.targetZone, samples = w.samples)
 
             // Live stats grid — avg / peak / effort, from the captured window.
             Row(horizontalArrangement = Arrangement.spacedBy(Metrics.gap), modifier = Modifier.fillMaxWidth()) {
@@ -307,7 +386,7 @@ private fun SensorRow(sensor: StandardHrSource.SensorMetrics) {
     val power = StandardHrSource.formatPowerWatts(sensor.powerWatts)
     if (speed == null && cadence == null && power == null) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Overline("Sensor")
+        Overline(androidx.compose.ui.res.stringResource(R.string.lw_sensor))
         Row(horizontalArrangement = Arrangement.spacedBy(Metrics.gap), modifier = Modifier.fillMaxWidth()) {
             if (speed != null) {
                 StatTile(modifier = Modifier.weight(1f), label = uiString(R.string.l10n_live_workout_screen_speed_2d2cb022), value = speed, accent = Palette.effortColor)
@@ -336,7 +415,7 @@ private fun EffortGauge(liveStrain: Double, effortScale: EffortScale) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Overline("Effort building", color = Palette.effortColor)
+        Overline(androidx.compose.ui.res.stringResource(R.string.lw_effort_building), color = Palette.effortColor)
         CountUpText(
             value = value,
             format = { v ->
@@ -367,22 +446,30 @@ private fun HeroHeartRate(bpm: Int?, zone: Int) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Overline("Heart rate", color = Palette.textSecondary)
+        Overline(androidx.compose.ui.res.stringResource(R.string.lw_heart_rate), color = Palette.textSecondary)
         Text(bpm?.toString() ?: "—", style = NoopType.number(72f), color = tint)
-        Text("bpm", style = NoopType.subhead, color = Palette.textSecondary)
+        Text(androidx.compose.ui.res.stringResource(R.string.lw_bpm), style = NoopType.subhead, color = Palette.textSecondary)
     }
 }
 
+/**
+ * The five heart-rate zones as iOS's `LiveWorkoutZoneSection` draws them: the current one lit in its colour, a
+ * small marker above the chosen target zone, and under each the time this workout has spent there so far.
+ */
 @Composable
-private fun ZoneRail(zone: Int, zoneSet: com.noop.analytics.HrZoneSet) {
+private fun ZoneRail(zone: Int, zoneSet: com.noop.analytics.HrZoneSet, targetZone: Int?,
+                     samples: List<com.noop.data.HrSample>) {
+    // Recounted when a sample arrives, not every second the screen redraws.
+    val inZone = remember(samples.size, zoneSet) { com.noop.analytics.HrZones.timeInZone(samples, zoneSet).seconds }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Header row: the section label with the current-zone capsule on the right (moved off the HR hero).
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Overline("HR zone")
+            Overline(androidx.compose.ui.res.stringResource(R.string.lw_zones))
             Spacer(Modifier.weight(1f))
             val capsuleTint = if (zone >= 1) Palette.hrZoneColor(zone) else Palette.effortColor
             Text(
-                if (zone >= 1) "Zone $zone · ${zoneName(zone)}" else "Below Zone 1",
+                if (zone >= 1) androidx.compose.ui.res.stringResource(R.string.lw_zone_named, zone, zoneName(zone))
+                else androidx.compose.ui.res.stringResource(R.string.lw_below_z1),
                 style = NoopType.captionNumber,
                 color = capsuleTint,
                 modifier = Modifier
@@ -390,30 +477,42 @@ private fun ZoneRail(zone: Int, zoneSet: com.noop.analytics.HrZoneSet) {
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
         }
+        val targetLabel = androidx.compose.ui.res.stringResource(R.string.lw_target_marker)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             (1..5).forEach { z ->
                 val active = z == zone
                 val color = Palette.hrZoneColor(z)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(if (active) 44.dp else 34.dp)
-                        .background(
-                            if (active) color else color.copy(alpha = 0.18f),
-                            RoundedCornerShape(8.dp),
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+                       verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    // The target's marker, as iOS's small triangle; its room is kept on every bar so they line up.
+                    Box(Modifier.height(14.dp), contentAlignment = Alignment.Center) {
+                        if (z == targetZone) Text("▼", style = NoopType.caption, color = Palette.accent,
+                                                  modifier = Modifier.semantics { contentDescription = targetLabel })
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(if (active) 44.dp else 34.dp)
+                            .background(
+                                if (active) color else color.copy(alpha = 0.18f),
+                                RoundedCornerShape(8.dp),
+                            )
+                            .border(
+                                1.dp,
+                                if (active) color else Palette.hairline,
+                                RoundedCornerShape(8.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            uiString(R.string.l10n_live_workout_screen_z_z_d3991a28, z),
+                            style = NoopType.captionNumber,
+                            color = if (active) Palette.surfaceBase else Palette.textTertiary,
                         )
-                        .border(
-                            1.dp,
-                            if (active) color else Palette.hairline,
-                            RoundedCornerShape(8.dp),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        uiString(R.string.l10n_live_workout_screen_z_z_d3991a28, z),
-                        style = NoopType.captionNumber,
-                        color = if (active) Palette.surfaceBase else Palette.textTertiary,
-                    )
+                    }
+                    val secs = inZone.getOrElse(z - 1) { 0.0 }.toLong()
+                    Text(elapsedClock(secs), style = NoopType.captionNumber,
+                         color = if (secs > 0) Palette.textSecondary else Palette.textTertiary)
                 }
             }
         }
@@ -421,19 +520,20 @@ private fun ZoneRail(zone: Int, zoneSet: com.noop.analytics.HrZoneSet) {
         val band = zoneSet.zones.firstOrNull { it.number == zone }
         Text(
             if (band != null)
-                "Zone $zone: ${band.lower.toInt()} - ${band.upper.toInt()} bpm (${(band.lowerPct * 100).toInt()} - ${(band.upperPct * 100).toInt()}% max HR)"
-            else "Warming up - keep moving to climb into Zone 1.",
+                androidx.compose.ui.res.stringResource(R.string.lw_band, zone, band.lower.toInt(), band.upper.toInt(),
+                                                       (band.lowerPct * 100).toInt(), (band.upperPct * 100).toInt())
+            else androidx.compose.ui.res.stringResource(R.string.lw_warming_up),
             style = NoopType.footnote,
             color = Palette.textTertiary,
         )
     }
 }
 
-private fun zoneName(zone: Int): String = when (zone) {
-    1 -> "Recovery"
-    2 -> "Fat burn"
-    3 -> "Aerobic"
-    4 -> "Threshold"
-    5 -> "Maximum"
-    else -> ""
-}
+@Composable
+private fun zoneName(zone: Int): String = androidx.compose.ui.res.stringResource(when (zone) {
+    1 -> R.string.lw_zn_recovery
+    2 -> R.string.lw_zn_fatburn
+    3 -> R.string.lw_zn_aerobic
+    4 -> R.string.lw_zn_threshold
+    else -> R.string.lw_zn_max
+})

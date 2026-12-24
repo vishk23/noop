@@ -16,9 +16,11 @@ public extension View {
     func frostedCardSurface(
         tint: Color? = nil,
         cornerRadius: CGFloat = 22,
-        washStrength: Double = 1.0
+        washStrength: Double = 1.0,
+        kind: NoopCardKind? = nil
     ) -> some View {
-        background(FrostedCardSurface(tint: tint, cornerRadius: cornerRadius, washStrength: washStrength))
+        background(FrostedCardSurface(tint: tint, cornerRadius: cornerRadius, washStrength: washStrength,
+                                      kind: kind))
     }
 }
 
@@ -29,24 +31,112 @@ public struct FrostedCardSurface: View {
     public var tint: Color?
     public var cornerRadius: CGFloat
     public var washStrength: Double
+    /// nil follows the subtree default (`noopCardKind(_:)`), which is `.data` unless a screen sets it.
+    public var kind: NoopCardKind?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.noopCardKind) private var environmentKind
+    @Environment(\.noopQuietCardRims) private var quietRims
     // "Card transparency" setting (reactive): fades the whole glass surface toward the background. 100 =
     // solid (default). Reading it here makes every card update live when the Settings slider moves.
     @AppStorage(CardAppearancePrefs.opacityKey) private var cardOpacityPercent = CardAppearancePrefs.defaultPercent
 
-    public init(tint: Color? = nil, cornerRadius: CGFloat = 22, washStrength: Double = 1.0) {
+    public init(tint: Color? = nil, cornerRadius: CGFloat = 22, washStrength: Double = 1.0,
+                kind: NoopCardKind? = nil) {
         self.tint = tint
         self.cornerRadius = cornerRadius
         self.washStrength = washStrength
+        self.kind = kind
+    }
+
+    #if os(iOS)
+    private static let quietEdges = true
+    #else
+    private static let quietEdges = false
+    #endif
+
+    private func rimColor(_ rim: NoopCardChrome.Rim) -> Color? {
+        switch rim {
+        case .none: return nil
+        case .hairline: return StrandPalette.hairline
+        // `hairlineStrong` is the top-lit highlight, pure white in light appearance and so invisible there;
+        // "Increase Contrast" needs the real border colour on light and the lighter line on dark.
+        case .strong: return scheme == .light ? StrandPalette.hairline : StrandPalette.hairlineStrong
+        case .tinted: return tint?.opacity(0.45) ?? StrandPalette.hairlineStrong
+        case .tintedStrong: return tint?.opacity(0.85) ?? StrandPalette.hairlineStrong
+        }
     }
 
     public var body: some View {
-        let op = max(0.0, min(1.0, Double(cardOpacityPercent) / 100.0))
-        NoopPanelSurface(
-            tint: tint?.opacity(washStrength),
-            cornerRadius: cornerRadius,
-            elevated: false,
-            surfaceOpacity: op
-        )
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let percent = CardAppearancePrefs.effectivePercent(stored: cardOpacityPercent, forge: NoopVisualStyle.skin == .forge)
+        let op = reduceTransparency ? 1.0 : max(0.0, min(1.0, Double(percent) / 100.0))
+        // Base fill: tinted cards deepen into the 150° navy bevel (#15243C → #0B1424,
+        // = surfaceOverlay → cardFillBottom); neutral cards sit on the flat raised
+        // surface. The 150° axis ≈ top-trailing → bottom-leading.
+        // Design Reset: a flat raised fill reads cleaner than the navy bevel gradient. Tinted and
+        // neutral cards now share the same flat surface; tint identity is carried by the softened
+        // hue wash + the tinted hairline below, not a gradient, so cards stay familiar but flatten.
+        let forge = NoopVisualStyle.skin == .forge
+        let baseFill = forge ? AnyShapeStyle(NoopVisualStyle.surface) : AnyShapeStyle(StrandPalette.surfaceRaised)
+        let chrome = NoopCardChrome.resolve(
+            kind: kind ?? environmentKind,
+            isLight: scheme == .light,
+            isTransparent: !reduceTransparency && percent < 100,
+            increasedContrast: contrast == .increased,
+            quietEdges: Self.quietEdges,
+            quietRims: quietRims,
+            forgeSkin: NoopVisualStyle.skin == .forge)
+        shape
+            .fill(baseFill)
+            .overlay(
+                // A faint per-domain hue wash — only on tinted cards; neutral stays flat.
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            (tint ?? .clear).opacity(0.05 * washStrength),
+                            (tint ?? .clear).opacity(0.015 * washStrength),
+                            .clear
+                        ],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                )
+            )
+            // Liquid redesign (2026-07-02): a 1px resting hairline in BOTH themes so every card
+            // matches the liquid home card's edge (LiquidTodayView.card), not just fill contrast.
+            .overlay {
+                if let rim = rimColor(chrome.rim) {
+                    shape.strokeBorder(rim, lineWidth: chrome.rim == .strong ? 1.5 : 1)
+                }
+            }
+            // LIGHT raises white cards off the warm-paper canvas with a soft resting drop shadow; DARK
+            // stays flat — the Titanium look reads off the hairline + fill contrast alone, not a shadow,
+            // so it doesn't need one to read as "raised" the way a shadow-carrying surface would. (Liquid
+            // Today's own card, LiquidTodayView.card, DOES carry a small always-on shadow of its own now —
+            // the two surfaces no longer need to match: each screen keeps its own chrome.)
+            .shadow(
+                color: chrome.shadow ? Color(hex: "#1A2230").opacity(NoopCardChrome.lightShadowOpacity * 1.2) : .clear,
+                radius: chrome.shadow ? NoopCardChrome.lightShadowRadius : 0,
+                x: 0, y: chrome.shadow ? NoopCardChrome.lightShadowOffsetY : 0
+            )
+            // The Forge look: the card catches light from above and rests on two soft shadows, the same
+            // depth every Forge page's own card has, so a shared card and a page card are one material.
+            .overlay {
+                if forge {
+                    shape.strokeBorder(
+                        LinearGradient(colors: [.white.opacity(scheme == .light ? 0.9 : 0.10), .white.opacity(0)],
+                                       startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)),
+                        lineWidth: 1)
+                }
+            }
+            .shadow(color: forge ? NoopVisualStyle.shadowTint.opacity(scheme == .light ? 0.10 : 0) : .clear,
+                    radius: 3, x: 0, y: 1)
+            .shadow(color: forge ? NoopVisualStyle.shadowTint.opacity(scheme == .light ? 0.12 : 0) : .clear,
+                    radius: 18, x: 0, y: 8)
+            // "Card transparency": fade the whole glass surface. The card's content sits above this
+            // background, so it stays fully readable regardless.
+            .opacity(op)
     }
 }
 
@@ -62,17 +152,20 @@ public struct StrandCard<Content: View>: View {
     public var padding: CGFloat
     public var cornerRadius: CGFloat
     public var tint: Color?
+    public var kind: NoopCardKind?
     @ViewBuilder public var content: () -> Content
 
     public init(
         padding: CGFloat = 16,
         cornerRadius: CGFloat = 22,
         tint: Color? = nil,
+        kind: NoopCardKind? = nil,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.padding = padding
         self.cornerRadius = cornerRadius
         self.tint = tint
+        self.kind = kind
         self.content = content
     }
 
@@ -80,7 +173,7 @@ public struct StrandCard<Content: View>: View {
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frostedCardSurface(tint: tint, cornerRadius: cornerRadius)
+            .frostedCardSurface(tint: tint, cornerRadius: cornerRadius, kind: kind)
             .strandCardHover(cornerRadius: cornerRadius)
     }
 }

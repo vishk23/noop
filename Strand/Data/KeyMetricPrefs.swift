@@ -34,6 +34,45 @@ enum KeyMetric: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// The measure tile this Key Metric becomes when an existing layout is carried into the new design's
+    /// tiles (2026-11-18), as the measure catalogue keys it; nil where there is nothing to carry.
+    ///
+    /// Charge, Effort and Rest answer nil deliberately. They DO exist as tiles, but only across the whole
+    /// row with their thirty-day curve, because the three rings directly above already say today's number.
+    /// Turning someone's small Key-Metrics tile into a full row unasked is exactly the rearrangement this
+    /// migration promises not to do; whoever wants them picks them from the gallery.
+    ///
+    /// Android's twin answers the rawValue instead: its measure tiles are keyed by `KeyMetric.raw`, iOS's by
+    /// the catalogue. The two spellings never meet — `forge.today.widgets` is per device and is not in the
+    /// `.noopbak` whitelist — but the lists they produce must stay the same metrics in the same order.
+    var measureKey: String? {
+        switch self {
+        case .charge, .effort, .rest: return nil
+        case .hrv:         return "hrv"
+        case .restingHr:   return "rhr"
+        case .bloodOxygen: return "spo2"
+        case .respiratory: return "resp_rate"
+        case .steps:       return "steps"
+        case .weight:      return "weight"
+        case .calories:    return "active_kcal"
+        case .skinTemp:    return "skin_temp"
+        }
+    }
+
+    /// For Charge, Effort and Rest: the catalogue key of their whole-row tile, nil for every other metric.
+    ///
+    /// These three are the exact complement of `measureKey`: a metric either becomes an ordinary tile that
+    /// can be carried over, or it is one of the three the rings above already say, which exist only across
+    /// the whole row where they can show something the rings do not. Never both, never neither.
+    var wholeRowMeasureKey: String? {
+        switch self {
+        case .charge: return "recovery"
+        case .effort: return "strain"
+        case .rest:   return "sleep_performance"
+        default:      return nil
+        }
+    }
+
     /// The tile's display label — matches the `StatTile(label:)` text rendered on the grid.
     var title: String {
         switch self {
@@ -65,6 +104,21 @@ enum KeyMetric: String, CaseIterable, Identifiable {
 enum KeyMetricPrefs {
     /// UserDefaults key — a comma-joined list of `KeyMetric` rawValues in display order.
     static let layoutKey = "today.keyMetrics"
+
+    /// How many tiles per row the liquid grid draws. 3 (the long-standing hard-coded value) stays the
+    /// default; 2 is the calmer option — fewer, wider tiles with a bigger number and a taller sparkline,
+    /// for users who find ten tiles three abreast overwhelming. Display-only and iOS-side only, so it is
+    /// deliberately NOT in the `.noopbak` whitelist (which carries no `today.*` key at all).
+    static let columnsKey = "today.keyMetricsColumns"
+
+    /// The supported column counts, narrowest first — also the picker's contents.
+    static let columnChoices = [2, 3]
+
+    /// Clamp a stored/possible column count to something the grid can actually draw. An unset key reads
+    /// as 0, which lands on the 3-column default.
+    static func columns(_ raw: Int) -> Int {
+        columnChoices.contains(raw) ? raw : 3
+    }
 
     /// Encode an ordered list of enabled tiles into the stored comma-joined string.
     static func encode(_ metrics: [KeyMetric]) -> String {

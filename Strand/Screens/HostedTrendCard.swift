@@ -4,10 +4,8 @@ import WhoopStore
 
 /// Resolving a metric's trend points from banked days.
 ///
-/// Extracted from `TrendsView` so the Today host cards resolve EXACTLY as the Trends tab does. It is
-/// shared rather than copied on purpose: the widening fallback is the part a wearer with two weeks of
-/// history actually depends on, and a second implementation of it would drift the moment either side
-/// was tuned. `TrendsView.resolve` calls this too.
+/// Used by the Today host cards, whose widening fallback is the part a wearer with two weeks of history actually
+/// depends on. The Trends page itself reads `TrendsPageModel` since 2026-12-23.
 enum HostedTrendData {
 
     /// Day strings are banked as `yyyy-MM-dd` in UTC; parsing them any other way shifts every point.
@@ -27,19 +25,20 @@ enum HostedTrendData {
     /// rather than leaving a new wearer with an empty card.
     static func resolve(days: [DailyMetric],
                         selected: TrendsView.Range,
+                        now: Date = Date(),
                         value: (DailyMetric) -> Double?) -> (points: [TrendPoint], effective: TrendsView.Range) {
         for r in selected.widening {
-            let pts = points(window(days, r), value)
+            let pts = points(window(days, r, now: now), value)
             if !pts.isEmpty { return (pts, r) }
         }
-        return (points(window(days, .all), value), .all)
+        return (points(window(days, .all, now: now), value), .all)
     }
 
     /// The trailing window of `days`, anchored on today's local day exactly as the tab anchors it.
-    private static func window(_ days: [DailyMetric], _ r: TrendsView.Range) -> [DailyMetric] {
+    private static func window(_ days: [DailyMetric], _ r: TrendsView.Range, now: Date) -> [DailyMetric] {
         guard let n = r.days, n > 0 else { return days }
         let cutoff = Repository.localDayKey(
-            Calendar.current.date(byAdding: .day, value: -(n - 1), to: Date()) ?? Date())
+            Calendar.current.date(byAdding: .day, value: -(n - 1), to: now) ?? now)
         return days.filter { $0.day >= cutoff }
     }
 

@@ -79,17 +79,21 @@ class FeatureToRowsTests(unittest.TestCase):
     def test_historical_scalars(self):
         rec = _rec(47, {"heart_rate": 95, "rr_intervals": [600, 610],
                         "gravity_x": 0.1, "gravity_y": 0.2, "gravity_z": 0.9,
-                        "spo2_red": 1234, "spo2_ir": 5678, "skin_temp_raw": 700,
+                        "spo2_red": 1234, "spo2_ir": 5678, "skin_temp_raw": 335,
                         "resp_rate_raw": 42})
         out = df.feature_to_rows(rec)
         s = out["second"]
         self.assertEqual((s["hr"], s["gx"], s["rr_count"], s["record_version"]), (95, 0.1, 2, 24))
         self.assertEqual(s["spo2_red"], 1234)
-        # Skin temp: raw AS6221 register passes through; °C is its native raw/128 (700/128 = 5.46875).
-        self.assertEqual(s["skin_temp_raw"], 700)
-        self.assertAlmostEqual(s["skin_temp_c"], 5.46875)
+        # Skin temp: a WHOOP 4 v24 record carries the @76 decidegree register; °C = raw/10.
+        self.assertEqual(s["skin_temp_raw"], 335)
+        self.assertAlmostEqual(s["skin_temp_c"], 33.5)
         self.assertEqual(len(out["rr"]), 2)
         self.assertEqual(out["rr"][1], {"unix": 1000, "idx": 1, "rr_ms": 610})
+
+    def test_skin_temp_other_layouts_keep_raw_over_128(self):
+        s = df.feature_to_rows(_rec(47, {"heart_rate": 95, "skin_temp_raw": 700}, version=26))["second"]
+        self.assertAlmostEqual(s["skin_temp_c"], 5.46875)
 
     def test_skin_temp_absent_is_null(self):
         s = df.feature_to_rows(_rec(47, {"heart_rate": 95})).get("second")

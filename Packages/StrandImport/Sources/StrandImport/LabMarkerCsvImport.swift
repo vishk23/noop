@@ -455,6 +455,8 @@ public enum LabMarkerCsvImport {
     /// Canonicalise a date cell to `yyyy-MM-dd`. Accepted (a trailing time after a
     /// space or `T` is tolerated and ignored):
     ///   • ISO-first: "2026-06-15", "2026/6/1", "2026-06-15 08:30".
+    ///   • Dotted with a 4-digit year: "03.04.2026" is always day-first (3 April), the
+    ///     form German and most European lab reports write.
     ///   • Day/month-first with a 4-digit year: "15/01/2026" (day-first when the first
     ///     number can only be a day), otherwise month-first ("01/15/2026" — the US
     ///     spreadsheet default, same rule as the Android nutrition importer).
@@ -465,6 +467,9 @@ public enum LabMarkerCsvImport {
 
         if let m = firstMatch(t, pattern: "^([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?![0-9])") {
             return validDay(year: m[0], month: m[1], day: m[2])
+        }
+        if let m = firstMatch(t, pattern: "^([0-9]{1,2})\\.([0-9]{1,2})\\.([0-9]{4})(?![0-9])") {
+            return validDay(year: m[2], month: m[1], day: m[0])
         }
         if let m = firstMatch(t, pattern: "^([0-9]{1,2})[./-]([0-9]{1,2})[./-]([0-9]{4})(?![0-9])") {
             let a = m[0], b = m[1], y = m[2]

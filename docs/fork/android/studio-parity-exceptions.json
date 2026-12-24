@@ -1,0 +1,23 @@
+{
+  "views": {
+    "StudioPhotoPageChrome": "Drawn by StudioPhotoPage(title, photoGone, onClose, content) in ForgeStudioKit.kt: Compose has no navigation bar to modify, so the page wraps its content and draws the same bar (clear over the photo, surface and title once photoGone)."
+  },
+  "keys": {
+    "%@ h": "StudioAuditView's Text(\"\\(hours) h\") interpolates an Int, so the catalogue key it shows is '%lld h' (read on Android through StudioText.t(\"%lld h\", hours)); the gate's pattern matches the same literal to '%@ h' as well.",
+    "%@ of %@ steps": "StudioCompletionView's String(localized: \"\\(done) of \\(total) steps\") interpolates two Ints, so its key is '%lld of %lld steps' (read on Android through StudioText.t(\"%lld of %lld steps\", done, total)); the gate's pattern also matches the same literal to this key.",
+    "%@ steps": "StudioCompletionView's String(localized: \"\\(done) of \\(total) steps\") interpolates two Ints, so its key is '%lld of %lld steps' (read on Android through StudioText.t(\"%lld of %lld steps\", done, total)); the gate's pattern also matches the same literal to this key.",
+    "%lld steps": "StudioCompletionView's String(localized: \"\\(done) of \\(total) steps\") interpolates two Ints, so its key is '%lld of %lld steps' (read on Android through StudioText.t(\"%lld of %lld steps\", done, total)); the gate's pattern also matches the same literal to this key.",
+    "%@ of %@": "StudioWeekRing's String(localized: \"\\(done) of \\(planned)\") interpolates two Ints, so its key is '%lld of %lld' (StudioText.t(\"%lld of %lld\", done, planned) on Android); the gate's pattern also matches it to '%@ of %@'.",
+    "Rough": "StudioCompletionView shows the key 'studio.feeling.rough'; 'Rough' is only its defaultValue literal, which the gate matches as a key. Android reads StudioText.t(\"studio.feeling.rough\").",
+    "Okay": "StudioCompletionView shows the key 'studio.feeling.okay'; 'Okay' is only its defaultValue literal, which the gate matches as a key. Android reads StudioText.t(\"studio.feeling.okay\").",
+    "Good": "StudioCompletionView shows the key 'studio.feeling.good'; 'Good' is only its defaultValue literal, which the gate matches as a key. Android reads StudioText.t(\"studio.feeling.good\").",
+    "Great": "StudioCompletionView shows the key 'studio.feeling.great'; 'Great' is only its defaultValue literal, which the gate matches as a key. Android reads StudioText.t(\"studio.feeling.great\").",
+    "Notifications are off for NOOP. Turn them on in the iPhone settings to get these reminders.": "Android shows its own wording, \"Notifications are off for NOOP. Turn them on in the Android settings to get these reminders.\": there are no iPhone settings on Android.",
+    "Photos and PDFs are read on your iPhone. Only the text goes to your coach.": "Android shows its own wording, \"Photos and PDFs are read on your phone. Only the text goes to your coach.\": the text is read on an Android phone.",
+    "Form": "StudioForecastChart's Swift Charts plottable-value labels (.value(\"Form\", ...)): Charts uses them as axis and series names, they are not shown on the chart. Android draws the chart on a Canvas (StudioForecastChart in ForgeStudioBuilderParts.kt) and describes it with 'Form curve' and the model's summary, as VoiceOver does.",
+    "Part": "StudioForecastChart's Swift Charts plottable-value labels (.value(\"Part\", ...)): Charts uses them as axis and series names, they are not shown on the chart. Android draws the chart on a Canvas (StudioForecastChart in ForgeStudioBuilderParts.kt) and describes it with 'Form curve' and the model's summary, as VoiceOver does.",
+    "Usual": "StudioForecastChart's Swift Charts plottable-value labels (.value(\"Usual\", ...)): Charts uses them as axis and series names, they are not shown on the chart. Android draws the chart on a Canvas (StudioForecastChart in ForgeStudioBuilderParts.kt) and describes it with 'Form curve' and the model's summary, as VoiceOver does.",
+    "Week": "StudioAuditView's Swift Charts plottable-value labels (.value(\"Week\", ...), .value(\"Load\", ...)): Charts uses them as axis names, they are not shown. Android draws the bars on a Canvas (LoadRamp in ForgeStudioPlanAudit.kt) and describes them as 'Planned load per week'.",
+    "Load": "StudioAuditView's Swift Charts plottable-value labels (.value(\"Week\", ...), .value(\"Load\", ...)): Charts uses them as axis names, they are not shown. Android draws the bars on a Canvas (LoadRamp in ForgeStudioPlanAudit.kt) and describes them as 'Planned load per week'."
+  }
+}

@@ -2,6 +2,31 @@ import SwiftUI
 
 // MARK: - Hex Color Helper
 
+/// The dynamic colours already built, by their hex pair. The pairs come from the palette's own tables, so
+/// the memo holds a fixed handful and never needs evicting. Locked: a token can be read off the main thread.
+private final class DynamicColorMemo: @unchecked Sendable {
+    struct Pair: Hashable {
+        let light: String
+        let dark: String
+    }
+
+    static let shared = DynamicColorMemo()
+    private let lock = NSLock()
+    private var colors: [Pair: Color] = [:]
+
+    func color(_ pair: Pair) -> Color? {
+        lock.lock()
+        defer { lock.unlock() }
+        return colors[pair]
+    }
+
+    func store(_ color: Color, _ pair: Pair) {
+        lock.lock()
+        defer { lock.unlock() }
+        colors[pair] = color
+    }
+}
+
 public extension Color {
     /// Parse a hex string ("#0B0D12" / "0B0D12" RGB, or "#AARRGGBB"/"RRGGBBAA" RGBA) to sRGB
     /// components in 0...1. Shared by `Color(hex:)` and the dynamic `Color(light:dark:)` provider.
@@ -40,10 +65,15 @@ public extension Color {
         // profiling NOOP at a third to half a CPU core on macOS found `Color.sRGBComponents(hex:)` and
         // `closure #1 in Color.init(light:dark:)` among the hot leaves (#2393).
         //
-        // A cache would also have removed the cost, and a cache is the wrong shape for it: it needs a
-        // key, a lock (a dynamic provider can resolve off the main thread) and an eviction story, to
-        // re-derive per frame a value that cannot change after this line. The tokens are `static let`
-        // (`NoopVisualStyle`, `StrandPalette`), so this runs once per token for the life of the process.
+        // Resolving is one half. Building is the other: many tokens are computed, not `static let`
+        // (`StrandPalette.chargeColor` switches on the chart style), so a screen reading one per frame
+        // lands here per frame. Each pair is built once; a new provider would parse again and compare
+        // unequal to the last one, so SwiftUI would redraw whatever uses it.
+        let pair = DynamicColorMemo.Pair(light: light, dark: dark)
+        if let built = DynamicColorMemo.shared.color(pair) {
+            self = built
+            return
+        }
         // One declaration rather than two `let`s: watchOS resolves straight to the dark hex, so a separate
         // `lightComponents` would be unused on that platform and warn. A pair that is always read as a
         // whole has no such half.
@@ -68,6 +98,7 @@ public extension Color {
         self.init(.sRGB, red: components.dark.r, green: components.dark.g,
                   blue: components.dark.b, opacity: components.dark.a)
         #endif
+        DynamicColorMemo.shared.store(self, pair)
     }
 }
 
@@ -84,6 +115,13 @@ public extension Color {
 // of the type; nothing existing was removed or renamed.
 
 public enum StrandPalette {
+
+    // MARK: Third-party sign-in
+    // OpenAI's own colours for the "Continue with ChatGPT" button (Sign in with ChatGPT UI guidelines): black with
+    // the white mark, or white with the black mark. They are OpenAI's, not the theme's, so the control stays
+    // recognisable as their sign-in in every colour profile.
+    public static let chatGPTButtonInk = Color.black
+    public static let chatGPTButtonPaper = Color.white
 
     // MARK: Surfaces — deep navy canvas, tinted frosted cards
     // Background is a near-black navy (NOT pure black); cards float just above it.
@@ -119,35 +157,84 @@ public enum StrandPalette {
     public static let heroFill   = Color(light: "FFFFFFD9", dark: "0D0E14CC")
     public static let heroBorder = Color(light: "0000001A", dark: "FFFFFF1C")
 
-    // MARK: Glow — ambient bloom behind heroes / charts (additive on dark; faint warm on light)
-    public static let glowAmbient    = NoopVisualStyle.mintGlow.opacity(0.28)
+    // MARK: Organic score hero
+    // The luminous waveform rings need one controlled dark optical chamber in BOTH appearances. This
+    // is intentionally not a second app theme: Light keeps its paper canvas everywhere around the hero.
+    public static let organicHeroChamber = Color(light: "#090B12", dark: "#07080D")
+    public static let organicHeroChamberLift = Color(light: "#171B25", dark: "#11141C")
+    public static let organicHeroBorder = Color(light: "#FFFFFF29", dark: "#FFFFFF24")
+    public static let organicEffort = Color(light: "#FF8A1F", dark: "#FF9F36")
+    public static let organicRest = Color(light: "#7265FF", dark: "#8B80FF")
+    public static let organicMissing = Color(light: "#AAB2C0", dark: "#8A94A4")
 
-    // MARK: Accent — chrome anchor (links, selection, focus, generic accent). USER-SELECTABLE (mint /
-    // WHOOP blue / custom) via `accentChoice` below, default mint (#1068). Only the chrome accent is
+    // MARK: Coloured score rings (Settings, Style, Rings: Colored) — flat rings in fixed, clear colours on a
+    // neutral track, whatever chart colours or colour profile are chosen. Android reads the same tokens.
+    public static let coloredRingTrack = Color(light: "#0000001A", dark: "#FFFFFF24")
+    public static let coloredRingEffort = Color(light: "#0A6FD6", dark: "#2B95FF")
+    public static let coloredRingRest = Color(light: "#6B9BD6", dark: "#A3C4EC")
+
+    // MARK: Forge brand ember — the orange face of the NOOP Forge "F" (app icon, Today mark). Brand only,
+    // never a data colour, so it does not follow the chart style.
+    public static let forgeEmber = Color(light: "#D94A0A", dark: "#FF6A16")
+    /// Text and symbols on a `forgeEmber` fill: white on the deep light ember, ink on the bright dark one, where
+    /// white would fall under 3:1 (onboarding button, owner 2026-11-28).
+    public static let forgeOnEmber = Color(light: "#FFFFFF", dark: "#16181D")
+    /// A symbol or number on a bright system colour (mint, yellow, cyan), where white does not reach 3:1.
+    public static let inkOnBright = Color(light: "#16181D", dark: "#16181D")
+
+    // MARK: Training's data graphite (was teal until 2026-12-05) — the colour the redesign lights worked muscles, a plan's training days
+    // and a session's figure in. It lives here because Android draws the same figure from the generated
+    // token (`Tools/design_tokens.py`): a copy of the hex on either side is two colours that can drift.
+    public static let trainingData = Color(light: "#3A3A3F", dark: "#C7C7CC")
+    /// The Training tab's content colour (its main buttons, its tab mark), here so a screen shared with macOS can
+    /// use it too; `ForgeColor.trainingAccent` on iOS is the same pair. With its text colour.
+    public static let forgeTrainingAccent = Color(light: "#F05A00", dark: "#FF7A00")
+    public static let forgeOnTrainingAccent = Color(light: "#FFFFFF", dark: "#000000")
+
+    // MARK: Glow — neutral Apple-blue bloom behind heroes / charts. Mint remains an optional user accent,
+    // never a default cast over otherwise neutral surfaces.
+    public static let glowAmbient    = Color.systemBlue.opacity(0.20)
+
+    // MARK: Accent — chrome anchor (links, selection, focus, generic accent). USER-SELECTABLE (system /
+    // mint / WHOOP blue / custom) via `accentChoice` below, default system blue. Only the chrome accent is
     // user-themed — the recovery/strain/sleep DATA worlds follow `chartStyle`, never this.
     /// The user's chrome-accent choice. Set from `@AppStorage(AccentColor.storageKey)` at the app root
-    /// via `.noopAccent(...)`; the four accessors below branch on it. Default mint.
-    public static var accentChoice: AccentColor = .mint
+    /// via `.noopAccent(...)`; the four accessors below branch on it. Default system blue.
+    public static var accentChoice: AccentColor = .systemBlue
     /// The custom accent's hex, used only when `accentChoice == .custom`. Set alongside `accentChoice`.
     public static var customAccentHex: String = AccentColor.defaultCustomHex
-    public static var accent: Color { accentChoice.accent }
-    public static var accentHover: Color { accentChoice.accentHover }
-    public static var accentMuted: Color { accentChoice.accentMuted }
+    /// The redesign's accent. Colorful follows the wearer's accent choice (system blue unless changed);
+    /// each calm profile has its own, replacing the choice everywhere.
+    public static var forgeAccent: Color {
+        guard let hex = NoopVisualStyle.forgeProfile.hex.accent else { return accentChoice.accent }
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    /// Text and icons on a `forgeAccent` fill.
+    public static var forgeOnAccent: Color {
+        if let hex = NoopVisualStyle.forgeProfile.hex.onAccent { return Color(light: hex.light, dark: hex.dark) }
+        // Mint turns light in Dark, where white would not read on it.
+        return accentChoice == .mint ? Color(light: "#FFFFFF", dark: "#06281E") : .white
+    }
+    private static var forgeChrome: Bool { NoopVisualStyle.skin == .forge }
+    public static var accent: Color { forgeChrome ? forgeAccent : accentChoice.accent }
+    public static var accentHover: Color { forgeChrome ? forgeAccent.opacity(0.85) : accentChoice.accentHover }
+    public static var accentMuted: Color { forgeChrome ? forgeAccent.opacity(0.16) : accentChoice.accentMuted }
     /// Focus ring color — the same accent, on both schemes.
-    public static var focusRing: Color { accentChoice.focusRing }
+    public static var focusRing: Color { forgeChrome ? forgeAccent : accentChoice.focusRing }
     /// Opacity for dimmed/disabled sections (shared so screens don't invent their own value).
     public static let disabledOpacity: Double = 0.45
     /// Liquid-scene activity tint shared by heart-rate feedback and transient sync chrome.
     public static let liquidHeart = Color(light: "#D94C64", dark: "#FF6B81")
 
-    // MARK: - Chart style (data-viz colour mode) — Titanium (brand) or Classic (throwback)
+    // MARK: - Chart style (data-viz colour mode) — Titanium (brand), Classic (throwback), or Apple Health
     //
     // Set from `@AppStorage(ChartStyle.storageKey)` at the app root. The DATA-RAMP accessors below
     // (recoveryStops, strainStops, hrZones, sleepStageColor, stress gradient, status, metric, and the
-    // DomainTheme worlds) branch on this — so flipping it re-colours every gauge/chart/scale to the
-    // classic red→green readiness scale, in BOTH light and dark, with NO call-site changes. Chrome
-    // (surfaces, text, accent) is never touched.
-    public static var chartStyle: ChartStyle = .titanium
+    // DomainTheme worlds) branch on this — so flipping it re-colours every gauge/chart/scale, in BOTH
+    // light and dark, with NO call-site changes. Chrome (surfaces, text, accent) is never touched.
+    public static var chartStyle: ChartStyle = .health
+    /// Convenience for any spot that only ever cared about the titanium/classic split. Everything that
+    /// also needs to know about `.health` branches on `chartStyle` directly (a 3-way switch).
     @inline(__always) static var isClassic: Bool { chartStyle == .classic }
 
     // MARK: Classic (throwback) data ramps — the recognizable health-app scale. Light/dark tuned.
@@ -189,6 +276,132 @@ public enum StrandPalette {
         .init(color: Color(light: "#CB3A2F", dark: "#E5483B"), location: 1.0),
     ]
 
+    // MARK: Apple Health data ramps — built from Apple's own public iOS system semantic colours
+    // (the same reds/greens/indigo/pink Apple's own Health app uses for its category icons), not
+    // invented. Recovery: systemRed → systemOrange → systemYellow → (yellow-green) → systemGreen.
+    static let hRecovery000 = Color(light: "#FF3B30", dark: "#FF453A") // systemRed
+    static let hRecovery030 = Color(light: "#FF9500", dark: "#FF9F0A") // systemOrange
+    static let hRecovery055 = Color(light: "#FFCC00", dark: "#FFD60A") // systemYellow
+    static let hRecovery078 = Color(light: "#99C92C", dark: "#97D331") // yellow → green midpoint
+    static let hRecovery100 = Color(light: "#34C759", dark: "#30D158") // systemGreen
+    static let hRecoveryStops: [Gradient.Stop] = [
+        .init(color: hRecovery000, location: 0.00), .init(color: hRecovery030, location: 0.30),
+        .init(color: hRecovery055, location: 0.55), .init(color: hRecovery078, location: 0.78),
+        .init(color: hRecovery100, location: 1.00),
+    ]
+    // Strain: systemBlue → systemIndigo.
+    static let hStrain000 = Color(light: "#007AFF", dark: "#0A84FF") // systemBlue
+    static let hStrain033 = Color(light: "#2D74E0", dark: "#3E82F0")
+    static let hStrain066 = Color(light: "#4864DB", dark: "#5270E8")
+    static let hStrain100 = Color(light: "#5856D6", dark: "#5E5CE6") // systemIndigo
+    static let hStrainStops: [Gradient.Stop] = [
+        .init(color: hStrain000, location: 0.00), .init(color: hStrain033, location: 0.33),
+        .init(color: hStrain066, location: 0.66), .init(color: hStrain100, location: 1.00),
+    ]
+    // Sleep: systemGray awake, systemTeal light, systemIndigo deep, systemPurple REM.
+    static let hSleepAwake = Color(light: "#8E8E93", dark: "#8E8E93") // systemGray
+    static let hSleepLight = Color(light: "#30B0C7", dark: "#40C8E0") // systemTeal
+    static let hSleepDeep  = Color(light: "#5856D6", dark: "#5E5CE6") // systemIndigo
+    static let hSleepREM   = Color(light: "#AF52DE", dark: "#BF5AF2") // systemPurple
+    // HR zones: systemGray → systemTeal → systemYellow → systemOrange → systemRed.
+    static let hZone1 = Color(light: "#8E8E93", dark: "#8E8E93") // systemGray
+    static let hZone2 = Color(light: "#30B0C7", dark: "#40C8E0") // systemTeal
+    static let hZone3 = Color(light: "#FFCC00", dark: "#FFD60A") // systemYellow
+    static let hZone4 = Color(light: "#FF9500", dark: "#FF9F0A") // systemOrange
+    static let hZone5 = Color(light: "#FF3B30", dark: "#FF453A") // systemRed
+    // Stress: calm systemGreen → systemYellow → systemPink (Apple's own heart-rate/vitals red).
+    static let hStressStops: [Gradient.Stop] = [
+        .init(color: Color(light: "#34C759", dark: "#30D158"), location: 0.0),
+        .init(color: Color(light: "#FFCC00", dark: "#FFD60A"), location: 0.5),
+        .init(color: Color(light: "#FF2D55", dark: "#FF375F"), location: 1.0),
+    ]
+
+    // MARK: Aurora (Nord) data ramps — a frosty arctic palette after the Nord scheme: polar-night
+    // neutrals, Frost blues/teals, and the Aurora accent hues (red/orange/yellow/green/purple).
+    // Recovery: aurora red → orange → yellow → green → frost teal.
+    static let auRecovery000 = Color(light: "#A54650", dark: "#BF616A")
+    static let auRecovery030 = Color(light: "#B56A54", dark: "#D08770")
+    static let auRecovery055 = Color(light: "#C9A860", dark: "#EBCB8B")
+    static let auRecovery078 = Color(light: "#7E9E68", dark: "#A3BE8C")
+    static let auRecovery100 = Color(light: "#6C9C9A", dark: "#8FBCBB")
+    static let auRecoveryStops: [Gradient.Stop] = [
+        .init(color: auRecovery000, location: 0.00), .init(color: auRecovery030, location: 0.30),
+        .init(color: auRecovery055, location: 0.55), .init(color: auRecovery078, location: 0.78),
+        .init(color: auRecovery100, location: 1.00),
+    ]
+    // Strain: the cool Frost ramp (light frost → deep polar blue).
+    static let auStrain000 = Color(light: "#5F9FB2", dark: "#88C0D0")
+    static let auStrain033 = Color(light: "#5C82A6", dark: "#81A1C1")
+    static let auStrain066 = Color(light: "#456691", dark: "#5E81AC")
+    static let auStrain100 = Color(light: "#33507A", dark: "#3E5F8A")
+    static let auStrainStops: [Gradient.Stop] = [
+        .init(color: auStrain000, location: 0.00), .init(color: auStrain033, location: 0.33),
+        .init(color: auStrain066, location: 0.66), .init(color: auStrain100, location: 1.00),
+    ]
+    // Stress: calm aurora green → yellow → red.
+    static let auStressStops: [Gradient.Stop] = [
+        .init(color: Color(light: "#6E9460", dark: "#A3BE8C"), location: 0.0),
+        .init(color: Color(light: "#C9A860", dark: "#EBCB8B"), location: 0.5),
+        .init(color: Color(light: "#A54650", dark: "#BF616A"), location: 1.0),
+    ]
+
+    // MARK: Sunset (Ember) data ramps — a warm dusk gradient: deep plum through rose and coral into
+    // gold, with a violet rest world. Recovery: plum → rose → coral-red → orange → gold.
+    static let suRecovery000 = Color(light: "#6B2551", dark: "#7A2E5D")
+    static let suRecovery030 = Color(light: "#A83A5C", dark: "#C34A6E")
+    static let suRecovery055 = Color(light: "#E04E56", dark: "#FF6B6B")
+    static let suRecovery078 = Color(light: "#E37E3C", dark: "#FF9E5E")
+    static let suRecovery100 = Color(light: "#E0AE3E", dark: "#FFD166")
+    static let suRecoveryStops: [Gradient.Stop] = [
+        .init(color: suRecovery000, location: 0.00), .init(color: suRecovery030, location: 0.30),
+        .init(color: suRecovery055, location: 0.55), .init(color: suRecovery078, location: 0.78),
+        .init(color: suRecovery100, location: 1.00),
+    ]
+    // Strain: heat ramp — deep magenta → coral → amber.
+    static let suStrain000 = Color(light: "#79305A", dark: "#8E3B6B")
+    static let suStrain033 = Color(light: "#AC3C4A", dark: "#C74E5B")
+    static let suStrain066 = Color(light: "#E85F42", dark: "#FF7E5F")
+    static let suStrain100 = Color(light: "#E38F3C", dark: "#FFB25E")
+    static let suStrainStops: [Gradient.Stop] = [
+        .init(color: suStrain000, location: 0.00), .init(color: suStrain033, location: 0.33),
+        .init(color: suStrain066, location: 0.66), .init(color: suStrain100, location: 1.00),
+    ]
+    // Stress: calm sage → amber → rose-red.
+    static let suStressStops: [Gradient.Stop] = [
+        .init(color: Color(light: "#5F9456", dark: "#86B87A"), location: 0.0),
+        .init(color: Color(light: "#E0952E", dark: "#FFB74D"), location: 0.5),
+        .init(color: Color(light: "#E03656", dark: "#FF4D6D"), location: 1.0),
+    ]
+
+    // MARK: Forest (Earth) data ramps — earthy naturals: terracotta, wheat amber, sage and forest
+    // green. Classic red→green magnitude, but in muted earth tones. Recovery: terracotta → clay →
+    // wheat → sage → forest green.
+    static let foRecovery000 = Color(light: "#9C4330", dark: "#B5533A")
+    static let foRecovery030 = Color(light: "#AC583B", dark: "#C56B4A")
+    static let foRecovery055 = Color(light: "#BC8A3E", dark: "#D8A657")
+    static let foRecovery078 = Color(light: "#7F9068", dark: "#A3B18A")
+    static let foRecovery100 = Color(light: "#3B7345", dark: "#4E8C57")
+    static let foRecoveryStops: [Gradient.Stop] = [
+        .init(color: foRecovery000, location: 0.00), .init(color: foRecovery030, location: 0.30),
+        .init(color: foRecovery055, location: 0.55), .init(color: foRecovery078, location: 0.78),
+        .init(color: foRecovery100, location: 1.00),
+    ]
+    // Strain: warm earth ramp — olive → amber-brown → terracotta.
+    static let foStrain000 = Color(light: "#596233", dark: "#6E7A3E")
+    static let foStrain033 = Color(light: "#7E7038", dark: "#9A8B45")
+    static let foStrain066 = Color(light: "#AC7239", dark: "#C58A47")
+    static let foStrain100 = Color(light: "#AC583B", dark: "#C56B4A")
+    static let foStrainStops: [Gradient.Stop] = [
+        .init(color: foStrain000, location: 0.00), .init(color: foStrain033, location: 0.33),
+        .init(color: foStrain066, location: 0.66), .init(color: foStrain100, location: 1.00),
+    ]
+    // Stress: calm forest green → wheat → clay red.
+    static let foStressStops: [Gradient.Stop] = [
+        .init(color: Color(light: "#437E4C", dark: "#5A9C63"), location: 0.0),
+        .init(color: Color(light: "#BC8A3E", dark: "#D8A657"), location: 0.5),
+        .init(color: Color(light: "#8C3324", dark: "#A6412E"), location: 1.0),
+    ]
+
     // MARK: Recovery / Charge gradient — the gold "Charge" colour world.
     // A single warm metal ramp: a deep bronze floor climbs through brand gold into a
     // bright champagne peak — no green anywhere; depleted reads as dim gold, not coral.
@@ -199,15 +412,34 @@ public enum StrandPalette {
     public static let recovery078 = Color(light: "#6FB23A", dark: "#8FD86A") // primed — yellow-green
     public static let recovery100 = Color(light: "#0F9D62", dark: "#03E095") // peak — WHOOP green
 
-    /// Ordered gradient stops for the recovery scale (Titanium gold ramp, or the Classic red→green).
+    /// Ordered gradient stops for the recovery scale (Titanium gold ramp, Classic red→green, or
+    /// Apple Health's systemRed→systemGreen).
     public static var recoveryStops: [Gradient.Stop] {
-        isClassic ? cRecoveryStops : [
+        switch chartStyle {
+        case .classic: return cRecoveryStops
+        case .health:  return hRecoveryStops
+        case .aurora:  return auRecoveryStops
+        case .sunset:  return suRecoveryStops
+        case .forest:  return foRecoveryStops
+        // Signature keeps the readable red→green recovery scale (user decision 2026-07-23); its family
+        // green shows in the Charge accent/chrome, not the score arc.
+        case .titanium, .signature: return [
             .init(color: recovery000, location: 0.00),
             .init(color: recovery030, location: 0.30),
             .init(color: recovery055, location: 0.55),
             .init(color: recovery078, location: 0.78),
             .init(color: recovery100, location: 1.00),
         ]
+        }
+    }
+
+    /// Five data colours as one chart style would paint them, for the pictures of the Settings choice. Reads
+    /// each colour under that style and puts the chosen style straight back.
+    public static func swatch(for style: ChartStyle) -> [Color] {
+        let chosen = chartStyle
+        chartStyle = style
+        defer { chartStyle = chosen }
+        return [recoveryStops.first?.color ?? sleepDeep, zone2, sleepLight, sleepREM, recoveryStops.last?.color ?? sleepDeep]
     }
 
     /// The signature recovery gradient (bronze → champagne, or Classic red→green).
@@ -222,12 +454,19 @@ public enum StrandPalette {
     public static let strain100 = Color(light: "#D89240", dark: "#F0A85A") // soft amber peak
 
     public static var strainStops: [Gradient.Stop] {
-        isClassic ? cStrainStops : [
+        switch chartStyle {
+        case .classic: return cStrainStops
+        case .health:  return hStrainStops
+        case .aurora:  return auStrainStops
+        case .sunset:  return suStrainStops
+        case .forest:  return foStrainStops
+        case .titanium, .signature: return [
             .init(color: strain000, location: 0.00),
             .init(color: strain033, location: 0.33),
             .init(color: strain066, location: 0.66),
             .init(color: strain100, location: 1.00),
         ]
+        }
     }
 
     /// The strain gradient (output / heat, or the Classic blue ramp).
@@ -238,31 +477,280 @@ public enum StrandPalette {
     // Awake white-grey #CAC8CB, Light periwinkle #A7A4F4, SWS/Deep orchid-pink #FD96FD, REM purple
     // #AE5BEF — because the previous three near-identical blues made a fragmented on-device
     // hypnogram unreadable. Light-mode variants are the same hues darkened for contrast on white.
-    public static var sleepAwake: Color { isClassic ? cSleepAwake : Color(light: "#8E949E", dark: "#CAC8CB") }
-    public static var sleepLight: Color { isClassic ? cSleepLight : Color(light: "#7B78E0", dark: "#A7A4F4") }
-    public static var sleepDeep:  Color { isClassic ? cSleepDeep  : Color(light: "#C13EC1", dark: "#FD96FD") }
-    public static var sleepREM:   Color { isClassic ? cSleepREM   : Color(light: "#8E3BD6", dark: "#AE5BEF") }
+    public static var sleepAwake: Color {
+        switch chartStyle {
+        case .classic: return cSleepAwake
+        case .health:  return hSleepAwake
+        case .aurora:  return Color(light: "#6E7686", dark: "#CAD1DE")
+        case .sunset:  return Color(light: "#7C6E86", dark: "#B0A0B8")
+        case .forest:  return Color(light: "#7E7060", dark: "#A89A86")
+        case .titanium, .signature: return Color(light: "#8E949E", dark: "#CAC8CB")
+        }
+    }
+    public static var sleepLight: Color {
+        switch chartStyle {
+        case .classic: return cSleepLight
+        case .health:  return hSleepLight
+        case .aurora:  return Color(light: "#4E8FA6", dark: "#88C0D0")
+        case .sunset:  return Color(light: "#9E6EB0", dark: "#C89FD6")
+        case .forest:  return Color(light: "#7F9068", dark: "#A3B18A")
+        case .titanium, .signature: return Color(light: "#7B78E0", dark: "#A7A4F4")
+        }
+    }
+    public static var sleepDeep: Color {
+        switch chartStyle {
+        case .classic: return cSleepDeep
+        case .health:  return hSleepDeep
+        case .aurora:  return Color(light: "#3E608F", dark: "#5E81AC")
+        case .sunset:  return Color(light: "#4A3A70", dark: "#5E4B8B")
+        case .forest:  return Color(light: "#305840", dark: "#3E6B4F")
+        case .titanium, .signature: return Color(light: "#C13EC1", dark: "#FD96FD")
+        }
+    }
+    public static var sleepREM: Color {
+        switch chartStyle {
+        case .classic: return cSleepREM
+        case .health:  return hSleepREM
+        case .aurora:  return Color(light: "#8E5E88", dark: "#B48EAD")
+        case .sunset:  return Color(light: "#A83C82", dark: "#C74E9B")
+        case .forest:  return Color(light: "#82567C", dark: "#A0729A")
+        case .titanium, .signature: return Color(light: "#8E3BD6", dark: "#AE5BEF")
+        }
+    }
 
-    // MARK: HR zones — Titanium cool→warm (no green), or the Classic grey→green→yellow→orange→red.
-    public static var zone1: Color { isClassic ? cZone1 : Color(light: "#3A80D6", dark: "#4A90E2") }
-    public static var zone2: Color { isClassic ? cZone2 : Color(light: "#2E92B4", dark: "#3FA9C9") }
-    public static var zone3: Color { isClassic ? cZone3 : Color(light: "#C28E26", dark: "#E8B84B") }
-    public static var zone4: Color { isClassic ? cZone4 : Color(light: "#C2792E", dark: "#D98A3D") }
-    public static var zone5: Color { isClassic ? cZone5 : Color(light: "#C84E1E", dark: "#E0662F") }
+    // MARK: HR zones — Titanium cool→warm (no green), Classic grey→green→yellow→orange→red, or
+    // Apple Health grey→teal→yellow→orange→red.
+    public static var zone1: Color {
+        switch chartStyle {
+        case .classic: return cZone1
+        case .health:  return hZone1
+        case .aurora:  return Color(light: "#5A6376", dark: "#6B7488")
+        case .sunset:  return Color(light: "#5A4A6E", dark: "#6E5A82")
+        case .forest:  return Color(light: "#6C7260", dark: "#8A9078")
+        case .titanium, .signature: return Color(light: "#3A80D6", dark: "#4A90E2")
+        }
+    }
+    public static var zone2: Color {
+        switch chartStyle {
+        case .classic: return cZone2
+        case .health:  return hZone2
+        case .aurora:  return Color(light: "#5E8E8C", dark: "#8FBCBB")
+        case .sunset:  return Color(light: "#945685", dark: "#B06A9C")
+        case .forest:  return Color(light: "#547045", dark: "#6B8E5A")
+        case .titanium, .signature: return Color(light: "#2E92B4", dark: "#3FA9C9")
+        }
+    }
+    public static var zone3: Color {
+        switch chartStyle {
+        case .classic: return cZone3
+        case .health:  return hZone3
+        case .aurora:  return Color(light: "#C9A860", dark: "#EBCB8B")
+        case .sunset:  return Color(light: "#C43F64", dark: "#E5567A")
+        case .forest:  return Color(light: "#BC8A3E", dark: "#D8A657")
+        case .titanium, .signature: return Color(light: "#C28E26", dark: "#E8B84B")
+        }
+    }
+    public static var zone4: Color {
+        switch chartStyle {
+        case .classic: return cZone4
+        case .health:  return hZone4
+        case .aurora:  return Color(light: "#B56A54", dark: "#D08770")
+        case .sunset:  return Color(light: "#E85F42", dark: "#FF7E5F")
+        case .forest:  return Color(light: "#AC583B", dark: "#C56B4A")
+        case .titanium, .signature: return Color(light: "#C2792E", dark: "#D98A3D")
+        }
+    }
+    public static var zone5: Color {
+        switch chartStyle {
+        case .classic: return cZone5
+        case .health:  return hZone5
+        case .aurora:  return Color(light: "#A54650", dark: "#BF616A")
+        case .sunset:  return Color(light: "#E0384A", dark: "#FF4D5E")
+        case .forest:  return Color(light: "#8C3324", dark: "#A6412E")
+        case .titanium, .signature: return Color(light: "#C84E1E", dark: "#E0662F")
+        }
+    }
 
     /// HR zones indexed 1...5; index 0 mirrors zone1 for convenience.
     public static var hrZones: [Color] { [zone1, zone1, zone2, zone3, zone4, zone5] }
 
-    // MARK: Status — Titanium gold/amber/orange, or the Classic green/amber/red.
-    public static var statusPositive: Color { isClassic ? Color(light: "#2E9E4F", dark: "#46B45A") : Color(light: "#1F8A5B", dark: "#03E095") }
-    public static var statusWarning:  Color { isClassic ? Color(light: "#CFA528", dark: "#F2C53D") : Color(light: "#C2792E", dark: "#F0A020") }
-    public static var statusCritical: Color { isClassic ? Color(light: "#CB3A2F", dark: "#E5483B") : Color(light: "#C84E1E", dark: "#E0662F") }
+    // MARK: Pulse curve scale — one cool-to-warm scale for every heart-rate curve, fixed across chart styles
+    // so a pulse reads the same everywhere: blue at the resting pulse, then teal, green, yellow, orange and red
+    // at the lower edge of zones 1 to 5. The bpm of each step comes from `HeartRateColorScale` (StrandAnalytics).
 
-    // MARK: Per-metric accents — HRV / SpO₂ / energy / risk. Classic leans the traditional hues (purple HRV, red risk).
-    public static var metricCyan:   Color { isClassic ? Color(light: "#2E92B4", dark: "#3FA9C9") : Color(light: "#2E92B4", dark: "#3FA9C9") }
-    public static var metricPurple: Color { isClassic ? Color(light: "#6A4FC0", dark: "#8E6FD6") : Color(light: "#3A80D6", dark: "#4A90E2") }
-    public static var metricAmber:  Color { isClassic ? Color(light: "#CFA528", dark: "#F2C53D") : Color(light: "#C2792E", dark: "#D98A3D") }
-    public static var metricRose:   Color { isClassic ? Color(light: "#CB3A2F", dark: "#E5483B") : Color(light: "#C84E1E", dark: "#E0662F") }
+    /// Level 0, the resting pulse: blue.
+    public static let pulse0 = Color(light: "#3F74D8", dark: "#6E9BF5")
+    /// Level 1, zone 1: teal.
+    public static let pulse1 = Color(light: "#2A9DAA", dark: "#4CC9D6")
+    /// Level 2, zone 2: green.
+    public static let pulse2 = Color(light: "#3A9F60", dark: "#5CD48A")
+    /// Level 3, zone 3: yellow.
+    public static let pulse3 = Color(light: "#C99A1E", dark: "#F2C94C")
+    /// Level 4, zone 4: orange.
+    public static let pulse4 = Color(light: "#D9702A", dark: "#FF9A4D")
+    /// Level 5, zone 5: red.
+    public static let pulse5 = Color(light: "#CF3434", dark: "#FF5A5A")
+
+    /// The six steps, index = level 0 (rest) ... 5 (zone 5).
+    public static var pulseLevels: [Color] { [pulse0, pulse1, pulse2, pulse3, pulse4, pulse5] }
+
+    /// The colour at a fractional level (0...5) on the pulse scale.
+    public static func pulseColor(level: Double) -> Color {
+        let steps = pulseLevels
+        let top = Double(steps.count - 1)
+        let stops = steps.enumerated().map { Gradient.Stop(color: $0.element, location: Double($0.offset) / top) }
+        return sample(stops: stops, at: min(max(level, 0), top) / top)
+    }
+
+    /// A bottom-to-top gradient for a curve spanning `lo...hi` bpm, coloured by `level(bpm)` (0...5).
+    /// Sampled in even bpm steps so the colour changes where the wearer's zones change, not at fixed tenths.
+    public static func pulseGradient(lo: Double, hi: Double, level: (Double) -> Double) -> Gradient {
+        guard hi > lo else { return Gradient(colors: [pulseColor(level: level(lo))]) }
+        let n = 16
+        return Gradient(stops: (0...n).map { i in
+            let t = Double(i) / Double(n)
+            return Gradient.Stop(color: pulseColor(level: level(lo + t * (hi - lo))), location: t)
+        })
+    }
+
+    // MARK: Status — Titanium gold/amber/orange, Classic green/amber/red, or Apple Health's own
+    // systemGreen/systemYellow/systemRed.
+    public static var statusPositive: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#2E9E4F", dark: "#46B45A")
+        case .health:  return Color(light: "#34C759", dark: "#30D158")
+        case .aurora:  return Color(light: "#6E9460", dark: "#A3BE8C")
+        case .sunset:  return Color(light: "#5F9456", dark: "#86B87A")
+        case .forest:  return Color(light: "#3B7345", dark: "#4E8C57")
+        case .titanium, .signature: return Color(light: "#1F8A5B", dark: "#03E095")
+        }
+    }
+    public static var statusWarning: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CFA528", dark: "#F2C53D")
+        case .health:  return Color(light: "#FFCC00", dark: "#FFD60A")
+        case .aurora:  return Color(light: "#C9A860", dark: "#EBCB8B")
+        case .sunset:  return Color(light: "#E0952E", dark: "#FFB74D")
+        case .forest:  return Color(light: "#BC8A3E", dark: "#D8A657")
+        case .titanium, .signature: return Color(light: "#C2792E", dark: "#F0A020")
+        }
+    }
+    /// Warning foregrounds need stronger contrast than the brighter accent used for fills and charts.
+    /// Analysis migration required: no. This only changes presentation colours.
+    public static var statusWarningForeground: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#725500", dark: "#F2C53D")
+        case .health:  return Color(light: "#754B00", dark: "#FFD60A")
+        case .aurora:  return Color(light: "#665018", dark: "#EBCB8B")
+        case .sunset:  return Color(light: "#7A3F00", dark: "#FFB74D")
+        case .forest:  return Color(light: "#684514", dark: "#D8A657")
+        case .titanium, .signature: return Color(light: "#713B00", dark: "#F0A020")
+        }
+    }
+    public static var statusCritical: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CB3A2F", dark: "#E5483B")
+        case .health:  return Color(light: "#FF3B30", dark: "#FF453A")
+        case .aurora:  return Color(light: "#A54650", dark: "#BF616A")
+        case .sunset:  return Color(light: "#E03656", dark: "#FF4D6D")
+        case .forest:  return Color(light: "#9C3524", dark: "#B5432E")
+        case .titanium, .signature: return Color(light: "#C84E1E", dark: "#E0662F")
+        }
+    }
+
+    // MARK: Per-metric accents — HRV / SpO₂ / energy / risk. Classic leans the traditional hues
+    // (purple HRV, red risk); Apple Health uses Apple's own teal/indigo/orange/pink system colours.
+    public static var metricCyan: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#2E92B4", dark: "#3FA9C9")
+        case .health:  return Color(light: "#30B0C7", dark: "#40C8E0")
+        case .aurora:  return Color(light: "#4E8FA6", dark: "#88C0D0")
+        case .sunset:  return Color(light: "#3C9E9E", dark: "#5CC0C0")
+        case .forest:  return Color(light: "#3A7E6C", dark: "#4E9A86")
+        case .titanium, .signature: return Color(light: "#2E92B4", dark: "#3FA9C9")
+        }
+    }
+    public static var metricPurple: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#6A4FC0", dark: "#8E6FD6")
+        case .health:  return Color(light: "#5856D6", dark: "#5E5CE6")
+        case .aurora:  return Color(light: "#8E5E88", dark: "#B48EAD")
+        case .sunset:  return Color(light: "#8A3A82", dark: "#A64D9C")
+        case .forest:  return Color(light: "#7E5474", dark: "#9A6B8E")
+        case .titanium, .signature: return Color(light: "#3A80D6", dark: "#4A90E2")
+        }
+    }
+    public static var metricAmber: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CFA528", dark: "#F2C53D")
+        case .health:  return Color(light: "#FF9500", dark: "#FF9F0A")
+        case .aurora:  return Color(light: "#C9A860", dark: "#EBCB8B")
+        case .sunset:  return Color(light: "#E0952E", dark: "#FFB74D")
+        case .forest:  return Color(light: "#BC8A3E", dark: "#D8A657")
+        case .titanium, .signature: return Color(light: "#C2792E", dark: "#D98A3D")
+        }
+    }
+    public static var metricRose: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CB3A2F", dark: "#E5483B")
+        case .health:  return Color(light: "#FF2D55", dark: "#FF375F")
+        case .aurora:  return Color(light: "#A54650", dark: "#BF616A")
+        case .sunset:  return Color(light: "#E04E6E", dark: "#FF6B8A")
+        case .forest:  return Color(light: "#AC583B", dark: "#C56B4A")
+        case .titanium, .signature: return Color(light: "#C84E1E", dark: "#E0662F")
+        }
+    }
+
+    // MARK: AgeLess — its own scale, deliberately not the recovery greens and ambers: cyan for a little
+    // younger, deepening to indigo for much younger, coral for older. Fixed across chart styles so the
+    // feature keeps one identity.
+    public static let agelessYoung = Color(light: "#0E9FC2", dark: "#4FD8F5")
+    public static let agelessYoungDeep = Color(light: "#4B4FD6", dark: "#7B7FFF")
+    public static let agelessOld = Color(light: "#D9435A", dark: "#FF6B80")
+
+    // MARK: - Energy
+
+    /// A small, fixed colour world for expenditure. These colours intentionally do not follow the
+    /// selected score-chart style: calories should keep the same meaning beside Charge, Effort and Rest.
+    /// Apple's workout green since 2026-10-02 (the Exercise ring and Workout app lime), chosen by the user
+    /// after gold/coral read brown and cold in Light and a magenta trial was rejected. Dark uses the neon
+    /// lime itself; Light uses deeper greens of the same hue, because neon lime vanishes on white.
+    /// The four parts of the day's burn are told apart like Apple's activity rings: resting burn in the
+    /// Stand ring's cyan, daily movement in yellow, active burn and training in the workout green. Fills
+    /// and glyphs only: energy TEXT stays on the neutral text tokens, like the hero's CHARGE / EFFORT /
+    /// REST labels.
+    public static let energyResting = Color(light: "#0A9DB5", dark: "#2EE6F5")
+    public static let energyActive = Color(light: "#4FA300", dark: "#A6FF00")
+    public static let energyHighlight = Color(light: "#6AB80F", dark: "#B4FF2E")
+    /// The two halves of active burn on the Energy detail card: the walking-about kind (yellow) and the
+    /// deliberate kind (a deeper workout green), distinct from each other and from resting cyan.
+    public static let energyMovement = Color(light: "#D9A300", dark: "#FFD60A")
+    public static let energyTraining = Color(light: "#2F7A00", dark: "#7ED400")
+    /// Everyday burn (2026-11-27): what sitting, standing and small things add above resting. A paler
+    /// shade of the resting cyan, since it is resting's own extension rather than activity.
+    public static let energyEveryday = Color(light: "#5FBFD0", dark: "#9AF2F8")
+    /// The new design's Energy page (2026-11-08, owner's free choice): fire rather than the Liquid design's
+    /// green on a green Health wash. Clear, saturated tones, since gold and coral read brown in Light once
+    /// before: resting burn as an ember red-orange, active burn amber, and its two halves gold (daily movement)
+    /// and a deep orange (training). The Liquid design keeps the colours above.
+    public static let forgeEnergyResting = Color(light: "#E5533D", dark: "#FF6B4A")
+    public static let forgeEnergyActive = Color(light: "#F29100", dark: "#FFB020")
+    public static let forgeEnergyMovement = Color(light: "#E0A800", dark: "#FFD84A")
+    public static let forgeEnergyTraining = Color(light: "#EB6A00", dark: "#FF9433")
+    /// Everyday burn (2026-11-27): sitting, standing and small things above resting, a soft coral beside the
+    /// resting ember, apart from the amber and gold of activity.
+    public static let forgeEnergyEveryday = Color(light: "#F0846A", dark: "#FFA48C")
+    /// The empty part of the Energy ring in the new design.
+    public static var forgeEnergyTrack: Color { forgeEnergyActive.opacity(0.16) }
+    /// The dotted "what a normal day looks like" curve. A warm grey (2026-10-02, was a cool blue): it
+    /// stays apart from today's line by being muted and dotted, without pulling the chart cold.
+    public static let energyReference = Color(light: "#9A8A7C", dark: "#BFB2A6")
+    /// The empty part of energy rings and bars: a faint warm wash rather than a grey.
+    public static var energyTrack: Color { energyHighlight.opacity(0.16) }
+    public static var energyGradient: Gradient {
+        // Energy's own green only: the flame and other single-colour marks are not the resting/active split.
+        Gradient(colors: [energyHighlight, energyActive])
+    }
 
     // MARK: - Titanium & Gold domain "colour worlds" (NEW)
     //
@@ -275,26 +763,126 @@ public enum StrandPalette {
     // the data scale. The gauge ARC itself samples the recovery/strain/stress STOPS above, so it goes
     // full red→green / blue / green→red in Classic regardless of these.
 
-    /// Charge (recovery) — gold world / Classic green.
-    public static var chargeColor: Color  { isClassic ? Color(light: "#2E9E4F", dark: "#46B45A") : Color(light: "#0F9D62", dark: "#03E095") }
-    public static var chargeDeep: Color    { isClassic ? Color(light: "#207A3C", dark: "#2E9E4F") : Color(light: "#0B7A4A", dark: "#0B9D62") }
-    public static var chargeBright: Color  { isClassic ? Color(light: "#5FBE6E", dark: "#86D98E") : Color(light: "#5FD89A", dark: "#6BF0B4") }
-    public static var chargeGlow: Color    { isClassic ? Color(light: "#2E9E4F", dark: "#46B45A") : Color(light: "#0F9D62", dark: "#03E095") }
+    /// Charge (recovery) — gold world / Classic green / Apple Health systemGreen.
+    public static var chargeColor: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#2E9E4F", dark: "#46B45A")
+        case .health:  return Color(light: "#34C759", dark: "#30D158")
+        case .aurora:  return Color(light: "#6E9460", dark: "#A3BE8C")
+        case .sunset:  return Color(light: "#E0AE3E", dark: "#FFD166")
+        case .forest:  return Color(light: "#437E4C", dark: "#5A9C63")
+        case .signature: return Color(light: "#0C8F62", dark: "#31E39C") // redesign Charge green
+        case .titanium: return Color(light: "#0F9D62", dark: "#03E095")
+        }
+    }
+    public static var chargeDeep: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#207A3C", dark: "#2E9E4F")
+        case .health:  return Color(light: "#238A45", dark: "#1F7A3D")
+        case .aurora:  return Color(light: "#5C7E50", dark: "#7A9F6A")
+        case .sunset:  return Color(light: "#BC6630", dark: "#D97E3C")
+        case .forest:  return Color(light: "#305840", dark: "#3E6B4F")
+        case .signature: return Color(light: "#0A6E4C", dark: "#1FB87E") // redesign Charge green (deep)
+        case .titanium: return Color(light: "#0B7A4A", dark: "#0B9D62")
+        }
+    }
+    public static var chargeBright: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#5FBE6E", dark: "#86D98E")
+        case .health:  return Color(light: "#6FDB8E", dark: "#7BE89E")
+        case .aurora:  return Color(light: "#86B074", dark: "#BBD49F")
+        case .sunset:  return Color(light: "#E0B85E", dark: "#FFD98A")
+        case .forest:  return Color(light: "#6BA868", dark: "#8FC88A")
+        case .signature: return Color(light: "#3FB483", dark: "#6BF7C0") // redesign Charge green (bright)
+        case .titanium: return Color(light: "#5FD89A", dark: "#6BF0B4")
+        }
+    }
+    public static var chargeGlow: Color { chargeColor }
     /// Diagonal accent pair for the Charge card wash + gauge stroke (deep → bright).
     public static var chargeGradient: Gradient { Gradient(colors: [chargeDeep, chargeBright]) }
 
-    /// Effort (strain) — amber world / Classic blue.
-    public static var effortColor: Color   { isClassic ? Color(light: "#3A74C4", dark: "#4A90E2") : Color(light: "#2A78C8", dark: "#4090E0") }
-    public static var effortDeep: Color    { isClassic ? Color(light: "#284F9C", dark: "#2F6FCB") : Color(light: "#1E5B96", dark: "#2A6FB0") }
-    public static var effortBright: Color  { isClassic ? Color(light: "#5E92D6", dark: "#7FB2E8") : Color(light: "#5AA0E0", dark: "#74B6F0") }
-    public static var effortGlow: Color    { isClassic ? Color(light: "#3A74C4", dark: "#4A90E2") : Color(light: "#2A78C8", dark: "#4090E0") }
+    /// Effort (strain) — amber world / Classic blue / Apple Health systemOrange.
+    public static var effortColor: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#3A74C4", dark: "#4A90E2")
+        case .health:  return Color(light: "#FF9500", dark: "#FF9F0A")
+        case .aurora:  return Color(light: "#5C82A6", dark: "#81A1C1")
+        case .sunset:  return Color(light: "#E04E50", dark: "#FF6B6B")
+        case .forest:  return Color(light: "#AC7239", dark: "#C58A47")
+        case .signature: return Color(light: "#0A63B8", dark: "#3AA0FF") // redesign Effort blue
+        case .titanium: return Color(light: "#2A78C8", dark: "#4090E0")
+        }
+    }
+    public static var effortDeep: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#284F9C", dark: "#2F6FCB")
+        case .health:  return Color(light: "#C97400", dark: "#D68200")
+        case .aurora:  return Color(light: "#456691", dark: "#5E81AC")
+        case .sunset:  return Color(light: "#AC3049", dark: "#C7405B")
+        case .forest:  return Color(light: "#7E552D", dark: "#9A6B3A")
+        case .signature: return Color(light: "#084C8E", dark: "#2A7FD0") // redesign Effort blue (deep)
+        case .titanium: return Color(light: "#1E5B96", dark: "#2A6FB0")
+        }
+    }
+    public static var effortBright: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#5E92D6", dark: "#7FB2E8")
+        case .health:  return Color(light: "#FFB454", dark: "#FFC670")
+        case .aurora:  return Color(light: "#6E9FB6", dark: "#A6C6D8")
+        case .sunset:  return Color(light: "#E87E68", dark: "#FF9E8A")
+        case .forest:  return Color(light: "#C29A5A", dark: "#E0B478")
+        case .signature: return Color(light: "#3A88D6", dark: "#6BB8FF") // redesign Effort blue (bright)
+        case .titanium: return Color(light: "#5AA0E0", dark: "#74B6F0")
+        }
+    }
+    public static var effortGlow: Color { effortColor }
     public static var effortGradient: Gradient { Gradient(colors: [effortDeep, effortBright]) }
 
-    /// Rest (sleep) — blue world / Classic indigo.
-    public static var restColor: Color     { isClassic ? Color(light: "#3A80D6", dark: "#6FA8E8") : Color(light: "#5E7896", dark: "#83A0B8") }
-    public static var restDeep: Color      { isClassic ? Color(light: "#203E73", dark: "#2A4C8F") : Color(light: "#234F9E", dark: "#2F6FCB") }
-    public static var restBright: Color    { isClassic ? Color(light: "#6A4FC0", dark: "#8E6FD6") : Color(light: "#5790DA", dark: "#6FA8E8") }
-    public static var restGlow: Color      { isClassic ? Color(light: "#3A80D6", dark: "#6FA8E8") : Color(light: "#3A80D6", dark: "#4A90E2") }
+    /// Rest (sleep) — blue world / Classic indigo / Apple Health systemIndigo (Apple's own Sleep colour).
+    public static var restColor: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#3A80D6", dark: "#6FA8E8")
+        case .health:  return Color(light: "#5856D6", dark: "#5E5CE6")
+        case .aurora:  return Color(light: "#3E608F", dark: "#5E81AC")
+        case .sunset:  return Color(light: "#624788", dark: "#7C5EA8")
+        case .forest:  return Color(light: "#3A6058", dark: "#4E7A70")
+        case .signature: return Color(light: "#5546C4", dark: "#8C7BFF") // redesign Rest violet
+        case .titanium: return Color(light: "#5E7896", dark: "#83A0B8")
+        }
+    }
+    public static var restDeep: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#203E73", dark: "#2A4C8F")
+        case .health:  return Color(light: "#403DB0", dark: "#4644B8")
+        case .aurora:  return Color(light: "#333A56", dark: "#434C6E")
+        case .sunset:  return Color(light: "#3E2E62", dark: "#4E3A7A")
+        case .forest:  return Color(light: "#253A37", dark: "#2F4A46")
+        case .signature: return Color(light: "#3E3299", dark: "#6B5BE0") // redesign Rest violet (deep)
+        case .titanium: return Color(light: "#234F9E", dark: "#2F6FCB")
+        }
+    }
+    public static var restBright: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#6A4FC0", dark: "#8E6FD6")
+        case .health:  return Color(light: "#8987E8", dark: "#9492F0")
+        case .aurora:  return Color(light: "#4E8FA6", dark: "#88C0D0")
+        case .sunset:  return Color(light: "#8E6EB6", dark: "#B08FD6")
+        case .forest:  return Color(light: "#5E9484", dark: "#7FB0A0")
+        case .signature: return Color(light: "#6E5FD6", dark: "#A99CFF") // redesign Rest violet (bright)
+        case .titanium: return Color(light: "#5790DA", dark: "#6FA8E8")
+        }
+    }
+    public static var restGlow: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#3A80D6", dark: "#6FA8E8")
+        case .health:  return restColor
+        case .aurora:  return Color(light: "#4E8FA6", dark: "#88C0D0")
+        case .sunset:  return Color(light: "#8E6EB6", dark: "#B08FD6")
+        case .forest:  return Color(light: "#5E9484", dark: "#7FB0A0")
+        case .signature: return Color(light: "#5546C4", dark: "#8C7BFF") // redesign Rest violet (glow)
+        case .titanium: return Color(light: "#3A80D6", dark: "#4A90E2")
+        }
+    }
     /// The Rest family's most legible LINE colour — for strokes that must read on a busy or translucent
     /// surface, such as the body-clock dial's arcs over a custom background image.
     ///
@@ -303,17 +891,181 @@ public enum StrandPalette {
     /// blue, and classic's `restColor` is the blue where modern's is a muted steel — so a card naming
     /// either token directly gets the right colour in one palette and the wrong one in the other. Both
     /// resolve to #6FA8E8 in dark.
-    public static var restLine: Color { isClassic ? restColor : restBright }
-
+    public static var restLine: Color {
+        chartStyle == .classic ? restColor : restBright
+    }
     public static var restGradient: Gradient { Gradient(colors: [restDeep, restBright]) }
 
-    /// Stress — blue→gold→orange world / Classic green→amber→red.
-    public static var stressColor: Color   { isClassic ? Color(light: "#CFA528", dark: "#F2C53D") : Color(light: "#C7891A", dark: "#F0A020") }
-    public static var stressDeep: Color    { isClassic ? Color(light: "#2E9E4F", dark: "#46B45A") : Color(light: "#3A80D6", dark: "#4A90E2") }
-    public static var stressBright: Color  { isClassic ? Color(light: "#CB3A2F", dark: "#E5483B") : Color(light: "#C84E1E", dark: "#E0662F") }
-    public static var stressGlow: Color    { isClassic ? Color(light: "#CFA528", dark: "#F2C53D") : Color(light: "#C7891A", dark: "#F0A020") }
+    /// Stress — blue→gold→orange world / Classic green→amber→red / Apple Health
+    /// systemGreen→systemYellow→systemPink (Apple's own heart-rate/vitals red).
+    public static var stressColor: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CFA528", dark: "#F2C53D")
+        case .health:  return Color(light: "#FFCC00", dark: "#FFD60A")
+        case .aurora:  return Color(light: "#C9A860", dark: "#EBCB8B")
+        case .sunset:  return Color(light: "#E0952E", dark: "#FFB74D")
+        case .forest:  return Color(light: "#BC8A3E", dark: "#D8A657")
+        case .titanium, .signature: return Color(light: "#C7891A", dark: "#F0A020")
+        }
+    }
+    public static var stressDeep: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#2E9E4F", dark: "#46B45A")
+        case .health:  return Color(light: "#34C759", dark: "#30D158")
+        case .aurora:  return Color(light: "#6E9460", dark: "#A3BE8C")
+        case .sunset:  return Color(light: "#5F9456", dark: "#86B87A")
+        case .forest:  return Color(light: "#437E4C", dark: "#5A9C63")
+        case .titanium, .signature: return Color(light: "#3A80D6", dark: "#4A90E2")
+        }
+    }
+    public static var stressBright: Color {
+        switch chartStyle {
+        case .classic: return Color(light: "#CB3A2F", dark: "#E5483B")
+        case .health:  return Color(light: "#FF2D55", dark: "#FF375F")
+        case .aurora:  return Color(light: "#A54650", dark: "#BF616A")
+        case .sunset:  return Color(light: "#E03656", dark: "#FF4D6D")
+        case .forest:  return Color(light: "#8C3324", dark: "#A6412E")
+        case .titanium, .signature: return Color(light: "#C84E1E", dark: "#E0662F")
+        }
+    }
+    public static var stressGlow: Color { stressColor }
     /// 3-stop gauge ramp: calm → balanced → high.
     public static var stressGradient: Gradient { Gradient(colors: [stressDeep, stressColor, stressBright]) }
+
+    // MARK: - Lane colours — Strength / Cardio (redesign)
+    //
+    // Teal for Strength: orange, red and yellow are status colours and green is Charge, and a lane must
+    // never read as a status. `LaneColorTests` pins the hue and contrast margins.
+
+    /// The raw hex table backing the lane tokens below, keyed by `chartStyle`.
+    enum LaneColorTable {
+        /// A light/dark hex pair, kept as raw strings so `LaneColorTests` can parse them directly (a
+        /// SwiftUI `Color` built from a dynamic provider cannot be read back).
+        struct Hex {
+            let light: String
+            let dark: String
+        }
+
+        /// The six lane swatches for one chart style, each lane as deep → color → bright.
+        struct Style {
+            let strengthDeep: Hex
+            let strengthColor: Hex
+            let strengthBright: Hex
+            let cardioDeep: Hex
+            let cardioColor: Hex
+            let cardioBright: Hex
+        }
+
+        static let signature = Style(
+            strengthDeep: Hex(light: "#064E53", dark: "#086E74"),
+            strengthColor: Hex(light: "#0A8F97", dark: "#1ED6E0"),
+            strengthBright: Hex(light: "#0FB3BC", dark: "#7CEBF0"),
+            cardioDeep: Hex(light: "#291268", dark: "#3A1A93"),
+            cardioColor: Hex(light: "#440CDF", dark: "#7D51F6"),
+            cardioBright: Hex(light: "#622FEE", dark: "#A98CF8")
+        )
+        static let titanium = Style(
+            strengthDeep: Hex(light: "#064A50", dark: "#0A6A72"),
+            strengthColor: Hex(light: "#0B8791", dark: "#22C7D6"),
+            strengthBright: Hex(light: "#12A6B2", dark: "#7FE3EC"),
+            cardioDeep: Hex(light: "#2E1763", dark: "#41218C"),
+            cardioColor: Hex(light: "#4B1BBB", dark: "#7A4CE6"),
+            cardioBright: Hex(light: "#662FE4", dark: "#A788F2")
+        )
+        static let classic = Style(
+            strengthDeep: Hex(light: "#074A4E", dark: "#0B6B70"),
+            strengthColor: Hex(light: "#0D858C", dark: "#25C4CC"),
+            strengthBright: Hex(light: "#14A2AA", dark: "#83E0E5"),
+            cardioDeep: Hex(light: "#2A1763", dark: "#3C218C"),
+            cardioColor: Hex(light: "#431BBB", dark: "#734CE6"),
+            cardioBright: Hex(light: "#5D2FE4", dark: "#A288F2")
+        )
+        static let health = Style(
+            strengthDeep: Hex(light: "#064C52", dark: "#0A7078"),
+            strengthColor: Hex(light: "#0A8C96", dark: "#1FD3E0"),
+            strengthBright: Hex(light: "#0FAEB9", dark: "#7FEAF1"),
+            cardioDeep: Hex(light: "#211268", dark: "#2E1A93"),
+            cardioColor: Hex(light: "#2F0CDF", dark: "#6C51F6"),
+            cardioBright: Hex(light: "#4F2FEE", dark: "#9E8CF8")
+        )
+        static let aurora = Style(
+            strengthDeep: Hex(light: "#1F4648", dark: "#2E6466"),
+            strengthColor: Hex(light: "#3E8384", dark: "#5FB3B3"),
+            strengthBright: Hex(light: "#4F9FA0", dark: "#9ACFCE"),
+            cardioDeep: Hex(light: "#351F51", dark: "#4D2D76"),
+            cardioColor: Hex(light: "#5A3091", dark: "#8757C7"),
+            cardioBright: Hex(light: "#723EB6", dark: "#A883D8")
+        )
+        static let sunset = Style(
+            strengthDeep: Hex(light: "#074A50", dark: "#0B6C74"),
+            strengthColor: Hex(light: "#0C8891", dark: "#22C9D4"),
+            strengthBright: Hex(light: "#13A7B1", dark: "#82E4EA"),
+            cardioDeep: Hex(light: "#36156A", dark: "#4A1F8F"),
+            cardioColor: Hex(light: "#5A15C6", dark: "#7F48EE"),
+            cardioBright: Hex(light: "#7431EA", dark: "#A884F5")
+        )
+        static let forest = Style(
+            strengthDeep: Hex(light: "#1C4545", dark: "#2A6566"),
+            strengthColor: Hex(light: "#357B7A", dark: "#4FA9A8"),
+            strengthBright: Hex(light: "#449897", dark: "#8CC9C8"),
+            cardioDeep: Hex(light: "#311F51", dark: "#482D76"),
+            cardioColor: Hex(light: "#543091", dark: "#8057C7"),
+            cardioBright: Hex(light: "#6A3EB6", dark: "#A283D8")
+        )
+
+        static func style(_ chartStyle: ChartStyle) -> Style {
+            switch chartStyle {
+            case .signature: return signature
+            case .titanium: return titanium
+            case .classic: return classic
+            case .health: return health
+            case .aurora: return aurora
+            case .sunset: return sunset
+            case .forest: return forest
+            }
+        }
+    }
+
+    /// Strength lane identity: electric teal in every style; graphite in the new design (2026-12-05), which sits beside
+    /// the Training tab's orange and cardio's pink and stays readable in both appearances.
+    public static var strengthDeep: Color {
+        if forgeCardio { return Color(light: "#2C2C30", dark: "#AEAEB2") }
+        let hex = LaneColorTable.style(chartStyle).strengthDeep
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var strengthColor: Color {
+        if forgeCardio { return Color(light: "#3A3A3F", dark: "#C7C7CC") }
+        let hex = LaneColorTable.style(chartStyle).strengthColor
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var strengthBright: Color {
+        if forgeCardio { return Color(light: "#636366", dark: "#E5E5EA") }
+        let hex = LaneColorTable.style(chartStyle).strengthBright
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var strengthGradient: Gradient { Gradient(colors: [strengthDeep, strengthBright]) }
+
+    /// Cardio lane identity: electric violet-indigo in every style.
+    /// The new design's cardio lane: OpenGym's heart pink, apart from strength's teal, the green controls
+    /// and energy's orange around it. The shipped design keeps the chart style's own cardio colour.
+    private static var forgeCardio: Bool { NoopVisualStyle.skin == .forge }
+
+    public static var cardioDeep: Color {
+        if forgeCardio { return Color(light: "#A80C3A", dark: "#D92B55") }
+        let hex = LaneColorTable.style(chartStyle).cardioDeep
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var cardioColor: Color {
+        if forgeCardio { return Color(light: "#D70F4A", dark: "#FF375F") }
+        let hex = LaneColorTable.style(chartStyle).cardioColor
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var cardioBright: Color {
+        if forgeCardio { return Color(light: "#F2486F", dark: "#FF6B88") }
+        let hex = LaneColorTable.style(chartStyle).cardioBright
+        return Color(light: hex.light, dark: hex.dark)
+    }
+    public static var cardioGradient: Gradient { Gradient(colors: [cardioDeep, cardioBright]) }
 
     // MARK: Scenic background (NEW) — detail-screen hero gradient + starfield.
     /// Radial canvas: lit center → deep edge. Used by `ScenicHeroBackground` (warm-lit on light).
@@ -381,13 +1133,122 @@ public enum StrandPalette {
 
     /// The state word for a recovery score, per spec §9.3.
     /// DEPLETED · LOW · MODERATE · PRIMED · PEAK
+    ///
+    /// The thresholds themselves now live in `ChargeBand` — the ONE place the codebase decides what a
+    /// Charge number means, so a ring's colour and the word beside it can never disagree. This is a
+    /// thin forwarder kept for the call sites that only want the word.
     public static func recoveryState(_ score: Double) -> String {
-        switch score {
-        case ..<25:  return String(localized: "DEPLETED", bundle: .module)
-        case ..<50:  return String(localized: "LOW", bundle: .module)
-        case ..<70:  return String(localized: "MODERATE", bundle: .module)
-        case ..<88:  return String(localized: "PRIMED", bundle: .module)
-        default:     return String(localized: "PEAK", bundle: .module)
+        ChargeBand.of(score: score).word
+    }
+
+    /// The colour for a CHARGE score wherever it is drawn as a ring or a tint — the Today hero, both
+    /// iOS widgets, the watch glance and the watch complications.
+    ///
+    /// It samples the recovery ramp CONTINUOUSLY (as WHOOP does) rather than stepping per band: the
+    /// band exists to pick a word and a tone, not to quantise the colour. Every Charge surface must go
+    /// through here. They did not, and the app contradicted itself: the complications already sampled
+    /// `recoveryColor(_:)` while the hero, both widgets and the glance painted a FIXED `chargeColor`, so
+    /// one score read red on the watch face and green in the widget beside it.
+    ///
+    /// `score` is the 0...100 Charge value. A day with no score has no colour to sample — callers pass
+    /// their own empty-state tint (`textTertiary`) rather than a fabricated 0, which would read as a
+    /// real, terrible recovery.
+    public static func chargeRingColor(_ score: Double) -> Color {
+        chargeBandColor(ChargeBand.of(score: score))
+    }
+
+    /// The coloured ring's Charge colour: red to green by band, from the classic readiness swatches, so it
+    /// stays a traffic light under every chart style. Same bands as `chargeRingColor`, only the palette is fixed.
+    public static func coloredRingCharge(_ score: Double) -> Color {
+        switch ChargeBand.of(score: score) {
+        case .depleted: return cRecovery000
+        case .low:      return cRecovery030
+        case .moderate: return cRecovery055
+        case .primed:   return cRecovery078
+        case .peak:     return cRecovery100
+        }
+    }
+
+    /// The one colour a coloured ring of `metric` is drawn in, used by the ring and by anything that names
+    /// the same score beside it. A missing score draws in the missing grey.
+    public static func coloredRingTint(metric: OrganicScoreMetric, score: Double?) -> Color {
+        switch metric {
+        case .charge: return score.map(coloredRingCharge) ?? organicMissing
+        case .effort: return score == nil ? organicMissing : coloredRingEffort
+        case .rest:   return score == nil ? organicMissing : coloredRingRest
+        }
+    }
+
+    /// The DISCRETE colour for a Charge band, one flat swatch per band per style — never an
+    /// interpolated in-between.
+    ///
+    /// `chargeRingColor` used to sample the CONTINUOUS `recoveryStops` ramp, whose stop locations
+    /// (0/.30/.55/.78/1.00) were never reconciled with `ChargeBand`'s own thresholds (25/50/70/88).
+    /// A score of 51 reads "MODERATE" in text but sampled a blend sitting BETWEEN the ramp's orange
+    /// stop (.30) and yellow stop (.55) — a muddy in-between that is not any style's real system
+    /// colour, and does not match the word printed under it. `GlowRing` fills its arc FLAT in one
+    /// colour (unlike `RecoveryRing`'s swept gradient, where continuous sampling is correct), so every
+    /// flat-filled Charge ring inherited that mismatch — the Today hero, both iOS widgets, the watch
+    /// glance, the watch complications, and Momentum's tone-by-Charge messages.
+    ///
+    /// The fix re-keys the SAME named per-style stop constants (nothing invented) onto `ChargeBand`'s
+    /// thresholds instead of the ramp's own stop locations, so the ring colour and the band word always
+    /// name the same band. The Titanium/Signature constants were already commented "depleted / low /
+    /// moderate / primed / peak" — the 1:1 mapping was always the intent, just never wired through.
+    ///
+    /// `recoveryColor`/`recoveryStops` are UNCHANGED and still continuous: a swept gauge arc, a
+    /// sparkline or a trend line should keep blending smoothly between samples. Only the flat-fill case
+    /// wants a discrete swatch.
+    public static func chargeBandColor(_ band: ChargeBand) -> Color {
+        switch chartStyle {
+        case .classic:
+            switch band {
+            case .depleted: return cRecovery000
+            case .low:      return cRecovery030
+            case .moderate: return cRecovery055
+            case .primed:   return cRecovery078
+            case .peak:     return cRecovery100
+            }
+        case .health:
+            switch band {
+            case .depleted: return hRecovery000
+            case .low:      return hRecovery030
+            case .moderate: return hRecovery055
+            case .primed:   return hRecovery078
+            case .peak:     return hRecovery100
+            }
+        case .aurora:
+            switch band {
+            case .depleted: return auRecovery000
+            case .low:      return auRecovery030
+            case .moderate: return auRecovery055
+            case .primed:   return auRecovery078
+            case .peak:     return auRecovery100
+            }
+        case .sunset:
+            switch band {
+            case .depleted: return suRecovery000
+            case .low:      return suRecovery030
+            case .moderate: return suRecovery055
+            case .primed:   return suRecovery078
+            case .peak:     return suRecovery100
+            }
+        case .forest:
+            switch band {
+            case .depleted: return foRecovery000
+            case .low:      return foRecovery030
+            case .moderate: return foRecovery055
+            case .primed:   return foRecovery078
+            case .peak:     return foRecovery100
+            }
+        case .titanium, .signature:
+            switch band {
+            case .depleted: return recovery000
+            case .low:      return recovery030
+            case .moderate: return recovery055
+            case .primed:   return recovery078
+            case .peak:     return recovery100
+            }
         }
     }
 
@@ -709,3 +1570,11 @@ private func swatchRow(_ title: String, _ items: [(String, Color)]) -> some View
     }
 }
 #endif
+
+public extension StrandPalette {
+    /// A link or control's colour: the surrounding tint in the new design (a tab's own control colour, as
+    /// Training's green), the fixed accent in the shipped one, so one page's controls never mix two colours.
+    static var controlStyle: AnyShapeStyle {
+        NoopVisualStyle.skin == .forge ? AnyShapeStyle(.tint) : AnyShapeStyle(StrandPalette.accent)
+    }
+}

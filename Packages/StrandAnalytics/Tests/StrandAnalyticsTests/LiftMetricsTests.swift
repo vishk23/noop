@@ -215,4 +215,18 @@ final class LiftMetricsTests: XCTestCase {
         XCTAssertTrue(LiftMetrics.isPerformed(reps: sets[0].reps))
         XCTAssertEqual(LiftMetrics.muscleCounts(sets).direct[.chest], 1)
     }
+
+    /// 100 × 5 estimates 116.7; 105 × 3 estimates 115.5, 102.5 × 5 estimates 119.6.
+    func testEstimatedRecordBeatsEveryEarlierSet() {
+        let earlier: [(weightKg: Double?, reps: Int?)] = [(100, 5), (90, 8), (nil, 5)]
+        XCTAssertTrue(LiftMetrics.isEstimatedRecord(weightKg: 102.5, reps: 5, earlier: earlier))
+        XCTAssertFalse(LiftMetrics.isEstimatedRecord(weightKg: 105, reps: 3, earlier: earlier))
+        XCTAssertFalse(LiftMetrics.isEstimatedRecord(weightKg: 100, reps: 5, earlier: earlier), "a tie is not a record")
+    }
+
+    func testFirstTimeIsNoRecord() {
+        XCTAssertFalse(LiftMetrics.isEstimatedRecord(weightKg: 60, reps: 5, earlier: []))
+        XCTAssertFalse(LiftMetrics.isEstimatedRecord(weightKg: 60, reps: 5, earlier: [(nil, nil)]))
+        XCTAssertFalse(LiftMetrics.isEstimatedRecord(weightKg: nil, reps: 5, earlier: [(40, 5)]))
+    }
 }

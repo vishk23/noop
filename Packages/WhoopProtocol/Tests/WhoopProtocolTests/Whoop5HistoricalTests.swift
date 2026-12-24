@@ -338,6 +338,28 @@ final class Whoop5HistoricalTests: XCTestCase {
         return b
     }
 
+    /// A CRC-valid record whose gravity_x float is NaN: the triplet is dropped, the rest of the record kept.
+    /// A NaN stored as NULL in the NOT NULL gravity column failed the chunk's insert, so it was never acked and
+    /// came back every sync; the same value crashed daytime stress.
+    func testHistoricalV18NonFiniteGravityDropsTheTriplet() {
+        for nan: [UInt8] in [[0x00, 0x00, 0xC0, 0x7F], [0x00, 0x00, 0x80, 0x7F]] {   // NaN, +infinity
+            var b = mutatingCRCValid(45, to: nan[0])
+            for (i, byte) in nan.enumerated() { b[45 + i] = byte }
+            let declaredLength = Int(b[2]) | (Int(b[3]) << 8)
+            let payloadEnd = declaredLength + 8 - 4
+            let crc = crc32(b, 8, payloadEnd)
+            for i in 0..<4 { b[payloadEnd + i] = UInt8((crc >> (8 * i)) & 0xFF) }
+            let f = parseFrame(b, family: .whoop5)
+            XCTAssertEqual(f.crcOK, true)
+            XCTAssertNil(f.parsed["gravity_x"])
+            XCTAssertNil(f.parsed["gravity_y"], "a triplet with one broken axis is dropped whole")
+            XCTAssertNil(f.parsed["gravity_z"])
+            let s = extractHistoricalStreams([f], deviceClockRef: 0, wallClockRef: 0)
+            XCTAssertEqual(s.gravity, [])
+            XCTAssertEqual(s.hr.map(\.bpm), [102], "the rest of the record still lands")
+        }
+    }
+
     func testHistoricalV18SleepStateStreamCarriesEachNibble() {
         // The non-zero codes come only from an in-memory byte override (we hold NO real sleeping-night
         // capture), so this proves the PLUMBING carries whatever the band reports — it does NOT assert

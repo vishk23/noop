@@ -12,13 +12,16 @@ import StrandDesign
 //
 // Opt-out via `PuffinExperiment.journalReminderKey` (default ON — the same key also gates the Android
 // morning sleep sheet twin). Read-only: it never writes a journal entry. Twin of Android
-// `JournalReminderCard` (android/.../ui/JournalReminder.kt). Design-Reset compliant — a flat accent-tinted
-// NoopCard, NoopMetrics / StrandPalette / StrandFont tokens, matching the other Today cards.
+// `JournalReminderCard` (android/.../ui/JournalReminder.kt). Design-Reset compliant — a neutral grouped
+// card whose journal symbol and actionable state carry the semantic warm-orange accent.
 
 struct JournalReminderCard: View {
 
     @EnvironmentObject var repo: Repository
     @EnvironmentObject var router: NavRouter
+    @AppStorage(AppleInspiredColorsPrefs.enabledKey)
+    private var appleInspiredColors = AppleInspiredColorsPrefs.defaultEnabled
+    private var journalColor: Color { AppleInspiredColors.color(for: "journal", enabled: appleInspiredColors) }
 
     /// Default ON so the reminder works out of the box; the Settings toggle / this key opt out.
     @AppStorage(PuffinExperiment.journalReminderKey) private var reminderEnabled = true
@@ -30,15 +33,21 @@ struct JournalReminderCard: View {
     private static let stripDays = 7
 
     var body: some View {
-        Group {
-            if reminderEnabled, let logged = loggedDays {
-                card(logged)
+        if reminderEnabled {
+            // A VStack, not a Group: a Group hands its modifiers to its children, and before the first load
+            // there is no child, so the `.task` below never ran, `loggedDays` stayed nil and the card never
+            // appeared. The stack is a view of its own even while empty, so the load always starts.
+            VStack(spacing: 0) {
+                if let logged = loggedDays {
+                    card(logged)
+                }
             }
-        }
-        // Re-read whenever a sync bumps refreshSeq or the toggle flips (mirrors AutoWorkoutCard's task id),
-        // so the strip and the "logged today" state stay current after the user logs and comes back.
-        .task(id: JournalReminderLoadKey(seq: repo.refreshSeq, enabled: reminderEnabled)) {
-            await reload()
+            // Re-read whenever a sync bumps refreshSeq, so the strip and the "logged today" state stay current
+            // after the user logs and comes back. Flipping the toggle removes and recreates this view, which
+            // starts a fresh task on its own, so the toggle needs no place in the id.
+            .task(id: repo.refreshSeq) {
+                await reload()
+            }
         }
     }
 
@@ -56,12 +65,12 @@ struct JournalReminderCard: View {
         // and nested SwiftUI buttons don't work — so header + subtitle carry their own onTapGesture (→
         // today) and the bars carry theirs. The regions are non-overlapping in the VStack, so a tap lands
         // on exactly one. Tapping a bar does NOT set today, so a bar's day always wins.
-        return NoopCard(tint: StrandPalette.accent) {
+        return NoopCard(cornerRadius: NoopMetrics.groupedRadius) {
             VStack(alignment: .leading, spacing: NoopMetrics.space3) {
                 HStack(spacing: NoopMetrics.space2) {
                     Image(systemName: "book.closed")
                         .font(.system(size: 18))
-                        .foregroundStyle(StrandPalette.accent)
+                        .foregroundStyle(journalColor)
                         .accessibilityHidden(true)
                     Text(String(localized: "Journal"))
                         .font(StrandFont.headline)
@@ -90,12 +99,12 @@ struct JournalReminderCard: View {
                             .frame(height: 22)                    // taller invisible tap target
                             .overlay {
                                 RoundedRectangle(cornerRadius: 3)
-                                    .fill(isLogged ? StrandPalette.accent : StrandPalette.textTertiary.opacity(0.22))
+                                    .fill(isLogged ? journalColor : StrandPalette.textTertiary.opacity(0.22))
                                     .frame(height: 10)
                                     .overlay {
                                         if off == 0, !isLogged {
                                             RoundedRectangle(cornerRadius: 3)
-                                                .strokeBorder(StrandPalette.accent, lineWidth: 1)
+                                                .strokeBorder(journalColor, lineWidth: 1)
                                         }
                                     }
                             }
@@ -107,7 +116,7 @@ struct JournalReminderCard: View {
                 }
                 Text(subtitle)
                     .font(StrandFont.footnote)
-                    .foregroundStyle((!todayLogged || hasMissed) ? StrandPalette.accent : StrandPalette.textSecondary)
+                    .foregroundStyle((!todayLogged || hasMissed) ? journalColor : StrandPalette.textSecondary)
                     .contentShape(Rectangle())
                     .onTapGesture { router.openJournal() }
                     .accessibilityAddTraits(.isButton)   // it opens the journal — announce it as one
@@ -115,8 +124,8 @@ struct JournalReminderCard: View {
         }
     }
 
-    /// Screen-reader label for a strip bar (#656): the day it deep-links to. Twin of JournalLogCard's
-    /// day-picker labels; "%lld days ago" is a String Catalog key so it stays localized.
+    /// Screen-reader label for a strip bar (#656): the day it deep-links to. Twin of the journal day
+    /// card's day pills; "%lld days ago" is a String Catalog key so it stays localized.
     private static func barLabel(_ offset: Int) -> LocalizedStringKey {
         switch offset {
         case 0: return "Today"
@@ -140,10 +149,4 @@ struct JournalReminderCard: View {
             Repository.localDayKey(cal.date(byAdding: .day, value: -n, to: today) ?? today)
         }
     }
-}
-
-/// Reload key: a sync (seq) or toggle flip re-reads completion. Mirrors `AutoWorkoutLoadKey`.
-private struct JournalReminderLoadKey: Equatable {
-    let seq: Int
-    let enabled: Bool
 }

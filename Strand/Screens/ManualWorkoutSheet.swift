@@ -1,6 +1,7 @@
 import SwiftUI
 import StrandDesign
 import WhoopStore
+import StrandCore
 
 /// Carries the measured natural height of the Sport picker's floating suggestion panel up to the
 /// view, so the overlay can size itself to its content (capped) rather than to the text field.
@@ -26,6 +27,9 @@ struct ManualWorkoutSheet: View {
     let editing: WorkoutRow?
     /// Called with the validated row (and the original, when editing) once the user taps Save.
     let onSave: (_ row: WorkoutRow, _ replacing: WorkoutRow?) -> Void
+    /// Where the HR curve for setting the span on the strap's own heart rate comes from. nil hides the curve
+    /// (previews, or a caller with no repository at hand).
+    let hrSource: Repository?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -64,12 +68,15 @@ struct ManualWorkoutSheet: View {
     /// itself (capped at 168) instead of being squeezed to the text field's height. See `suggestionList`.
     @State private var suggestionsHeight: CGFloat = 0
 
-    init(editing: WorkoutRow? = nil,
+    /// `prefill` seeds a NEW workout (sport, day, times) without making it an edit, e.g. the goals'
+    /// "add the workout" for yesterday; `editing` wins when both are given.
+    init(editing: WorkoutRow? = nil, prefill: WorkoutRow? = nil, hrSource: Repository? = nil,
          onSave: @escaping (_ row: WorkoutRow, _ replacing: WorkoutRow?) -> Void) {
         self.editing = editing
         self.onSave = onSave
+        self.hrSource = hrSource
         // Pre-fill from the edited row (display "detected" as "Activity" so a re-label starts clean).
-        let e = editing
+        let e = editing ?? prefill
         // Seeds the LOCALE-STABLE editable form, not the localized display: the field's content is
         // persisted verbatim on save, and a translated word would split cross-source dedup per language.
         _sport = State(initialValue: e.map { WorkoutSource.editableSport($0.sport) } ?? "")
@@ -147,7 +154,103 @@ struct ManualWorkoutSheet: View {
         #endif
     }
 
-    private var formContent: some View {
+    @ViewBuilder private var formContent: some View {
+        if NoopVisualStyle.skin == .forge {
+            forgeForm
+        } else {
+            shippedForm
+        }
+    }
+
+    /// The new design: Cancel and Save on top, the sport as chips, times and the optional figures in cards.
+    private var forgeForm: some View {
+        VStack(alignment: .leading, spacing: NoopMetrics.gap) {
+            HStack {
+                Button("Cancel") { dismiss() }
+                    .foregroundStyle(StrandPalette.forgeAccent)
+                Spacer()
+                Text(editing == nil ? "Add Workout" : "Edit Workout")
+                    .font(StrandFont.headline)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                Spacer()
+                Button(editing == nil ? "Add" : "Save") { save() }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(builtRow == nil ? StrandPalette.textTertiary : StrandPalette.forgeAccent)
+                    .disabled(builtRow == nil)
+                    .accessibilityLabel(editing == nil ? "Add workout" : "Save workout")
+            }
+            .frame(minHeight: 44)
+            NoopCard {
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    ForgeFlowLayout {
+                        ForEach(forgeSportChips, id: \.self) { name in
+                            ForgeFilterChip(title: WorkoutSource.localizedDisplaySport(name), isSelected: sport == name) {
+                                sport = name
+                                sportFocused = false
+                            }
+                        }
+                    }
+                    sportPicker
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .zIndex(1)
+            if let hrSource {
+                WorkoutSpanPicker(repo: hrSource, start: $start, end: $end, editing: editing)
+            }
+            NoopCard {
+                VStack(alignment: .leading, spacing: NoopMetrics.space2) {
+                    DatePicker("Start", selection: startBinding, in: ...Date(), displayedComponents: [.date, .hourAndMinute])
+                        .font(StrandFont.subhead)
+                        .accessibilityLabel("Start date and time")
+                    Divider().overlay(StrandPalette.hairline)
+                    DatePicker("End", selection: $end, in: ...Date(), displayedComponents: [.date, .hourAndMinute])
+                        .font(StrandFont.subhead)
+                        .accessibilityLabel("End date and time")
+                    Divider().overlay(StrandPalette.hairline)
+                    Stepper(value: durationBinding, in: 1...(24 * 60), step: 5) {
+                        HStack {
+                            Text("Duration").font(StrandFont.subhead)
+                            Spacer()
+                            Text(durationLabel)
+                                .font(StrandFont.subhead.monospacedDigit())
+                                .foregroundStyle(StrandPalette.textSecondary)
+                        }
+                    }
+                    .accessibilityLabel("Duration in minutes")
+                }
+            }
+            ForgeListGroup("Optional") {
+                forgeNumberRow(String(localized: "Distance"), numberInput(String(localized: "optional"), text: $distanceText, unit: distanceUnit, field: .distance))
+                Divider().overlay(StrandPalette.hairline)
+                forgeNumberRow(String(localized: "Avg HR"), numberInput(String(localized: "optional"), text: $avgHrText, unit: "bpm", field: .avgHr))
+                Divider().overlay(StrandPalette.hairline)
+                forgeNumberRow(String(localized: "Calories"), numberInput(String(localized: "optional"), text: $kcalText, unit: "kcal", field: .calories))
+            }
+            if let validationNote { noteRow(validationNote) }
+            if avgHrEditedNote { noteRow(String(localized: "Avg HR is shown as typed. The HR graph, zones and Effort stay from the recorded session.")) }
+        }
+    }
+
+    private func forgeNumberRow(_ label: String, _ input: some View) -> some View {
+        HStack(spacing: NoopMetrics.space3) {
+            Text(label).font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
+            Spacer(minLength: 0)
+            input.frame(maxWidth: 170)
+        }
+        .frame(minHeight: 44)
+    }
+
+    /// The wearer's last sports first, then the catalogue's first ones, eight at most.
+    private var forgeSportChips: [String] {
+        var names = recentSports
+        for candidate in WorkoutCatalog.matching("").map(\.name) where !names.contains(candidate) {
+            names.append(candidate)
+        }
+        return Array(names.prefix(8))
+    }
+
+    private var shippedForm: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.space5) {
             header
             VStack(alignment: .leading, spacing: NoopMetrics.space4) {
@@ -157,6 +260,9 @@ struct ManualWorkoutSheet: View {
                 // Raise the Sport field above the following rows so its floating suggestion dropdown
                 // (an overlay, see `sportPicker`) draws ON TOP of Start / End / Duration, not behind them.
                 .zIndex(1)
+                if let hrSource {
+                    WorkoutSpanPicker(repo: hrSource, start: $start, end: $end, editing: editing)
+                }
                 field(String(localized: "Start")) {
                     DatePicker("", selection: startBinding, in: ...Date(),
                                displayedComponents: [.date, .hourAndMinute])
@@ -384,7 +490,7 @@ struct ManualWorkoutSheet: View {
     private func noteRow(_ text: String) -> some View {
         Text(text)
             .font(StrandFont.footnote)
-            .foregroundStyle(StrandPalette.statusWarning)
+            .foregroundStyle(StrandPalette.statusWarningForeground)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityLabel(text)
     }

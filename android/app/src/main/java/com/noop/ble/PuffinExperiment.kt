@@ -52,6 +52,18 @@ class PuffinExperiment(
         get() = prefs.getBoolean(KEY_BROADCAST_HR, false)
         set(v) = prefs.edit().putBoolean(KEY_BROADCAST_HR, v).apply()
 
+    /** True if the user opted in to the strap's own STANDARD heart-rate service switch
+     *  (`TOGGLE_GENERIC_HR_PROFILE`), which is a different setting from sharing and has its own control.
+     *
+     *  Its own key rather than riding on [KEY_BROADCAST_HR], for the reason this repo gives every
+     *  persistent strap write its own: since 2026-11-15 the sharing switch's OFF direction deliberately
+     *  leaves the service alone, so the service needs a switch that can put it back — and consent to share
+     *  a heart rate is not consent to turn off the channel this app reads its own live heart rate on.
+     *  Default false. Mirrors the macOS `PuffinExperiment.standardHrServiceKey`. */
+    var standardHrService: Boolean
+        get() = prefs.getBoolean(KEY_STANDARD_HR_SERVICE, false)
+        set(v) = prefs.edit().putBoolean(KEY_STANDARD_HR_SERVICE, v).apply()
+
     /** True if the user opted in to the "ECG raw-data gate" (#891): NOOP writes the device-config key
      *  `enable_raw_data_w_ecg` — the key the strap's own 115/116 enumeration listed, which reads '0' on a
      *  subscription-free WHOOP MG whose three TOGGLE_LABRADOR commands all ack SUCCESS and emit nothing.
@@ -67,24 +79,45 @@ class PuffinExperiment(
         get() = prefs.getBoolean(KEY_ECG_RAW_DATA, false)
         set(v) = prefs.edit().putBoolean(KEY_ECG_RAW_DATA, v).apply()
 
-    /** Whether the MG ECG probe may send its three session toggles. Twin of Apple's `ecgEnabled`. */
+    /** Whether the MG ECG reading may send its three session toggles. On by default since 2026-12-06,
+     *  like Apple's `ecgEnabled`; still gated on a positively identified MG and started by the wearer. */
     var ecgEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ECG, false)
+        get() = prefs.getBoolean(KEY_ECG, true)
         set(v) = prefs.edit().putBoolean(KEY_ECG, v).apply()
 
-    /** True if the user opted in to "Experimental sleep staging (V2)": detected nights are re-staged with
-     *  [com.noop.analytics.SleepStagerV2] (the transparent cardiorespiratory recipe, reimplemented from
-     *  contributor PR #600) instead of the older V1 [com.noop.analytics.SleepStager]. Pure analysis switch
-     *  — it changes ONLY which staging engine runs over an already-detected sleep window; detection, scoring
-     *  and the V1 code path itself are untouched. Model-agnostic (works on WHOOP 4 and 5). **Default true —
-     *  V2, not V1, is what stages a normal user's nights**:
-     *  V2 was promoted to the default staging engine after a 44-subject cross-subject benchmark (AAUWSS +
-     *  Walch sleep-accel, leave-one-subject-out) showed V2 strictly dominates V1 (kappa 0.35 vs 0.03, deep
-     *  recall 55% vs 1%) — the multi-subject validation this recipe originally lacked. V1 remains available.
-     *  Mirrors the macOS `PuffinExperiment.experimentalSleepV2Key`. */
+    /** Phase-engine compatibility for legacy Kotlin call sites. Shared-core detection uses
+     *  [sleepStagerMethod], including the V3 conservative onset policy. */
     var experimentalSleepV2: Boolean
-        get() = prefs.getBoolean(KEY_EXPERIMENTAL_SLEEP_V2, true)
-        set(v) = prefs.edit().putBoolean(KEY_EXPERIMENTAL_SLEEP_V2, v).apply()
+        get() = sleepStagerMethod != "v1"
+        set(v) { sleepStagerMethod = if (v) "v2" else "v1" }
+
+    /** Lab "Sleep stages (test)": which recipe stages a V2-family night in the core, by its raw value
+     *  (`SleepStager.StagingRecipe`). Unset or unknown is "standard". Twin of Apple's `sleepStagingRecipeKey`. */
+    var sleepStagingRecipe: String
+        get() = prefs.getString(KEY_SLEEP_STAGING_RECIPE, null)?.takeIf { it in SLEEP_RECIPES } ?: "standard"
+        set(v) {
+            require(v in SLEEP_RECIPES)
+            prefs.edit().putString(KEY_SLEEP_STAGING_RECIPE, v).apply()
+        }
+
+    /** A restore's sleep choices (`sleep.stagerMethod`, `sleep.stagingRecipe`), each only when known, written
+     *  synchronously: the app restarts right after a restore and can drop an asynchronous write. */
+    fun applyRestoredSleep(method: String?, recipe: String?) {
+        val editor = prefs.edit()
+        method?.takeIf { it in SLEEP_METHODS }?.let { editor.putString(KEY_SLEEP_STAGER_METHOD, it) }
+        recipe?.takeIf { it in SLEEP_RECIPES }?.let { editor.putString(KEY_SLEEP_STAGING_RECIPE, it) }
+        editor.commit()
+    }
+
+    /** Complete shared-core pipeline. Explicit new choices override the legacy phase-engine flag. */
+    var sleepStagerMethod: String
+        get() = prefs.getString(KEY_SLEEP_STAGER_METHOD, null)?.takeIf { it in SLEEP_METHODS }
+            ?: if (prefs.contains(KEY_EXPERIMENTAL_SLEEP_V2) &&
+                   !prefs.getBoolean(KEY_EXPERIMENTAL_SLEEP_V2, true)) "v1" else "v3"
+        set(v) {
+            require(v in SLEEP_METHODS)
+            prefs.edit().putString(KEY_SLEEP_STAGER_METHOD, v).apply()
+        }
 
     /** True if the user opted in to "HR-from-PPG sub-lag interpolation" (default false): the v26 optical-PPG
      *  gap-fill HR estimator ([com.noop.protocol.PpgHr]) refines its integer autocorrelation lag with a
@@ -99,7 +132,7 @@ class PuffinExperiment(
         set(v) = prefs.edit().putBoolean(KEY_PPG_HR_SUBLAG_INTERP, v).apply()
 
     /** True if the user opted in to the experimental "HRV readiness (Plews/Altini)" tier readout (default
-     *  false): a read-only Test Centre readout of the SWC log-HRV tier ([com.noop.analytics.HRVReadiness]).
+     *  false): a read-only Test Centre readout of the SWC log-HRV tier ([com.noop.core.CoreHrvWeek]).
      *  It changes NOTHING downstream — the Charge ring stays byte-identical whether on or off; it only
      *  surfaces the tier + baseline band in the Experimental algorithms card. Rough / early (n=1, not yet
      *  validated against varying real data). Mirrors the macOS `PuffinExperiment.hrvReadinessKey`. */
@@ -273,7 +306,8 @@ class PuffinExperiment(
      */
     fun resetFiveMGGatedProbes() {
         val editor = prefs.edit()
-        FIVE_MG_GATED_KEYS.forEach { editor.putBoolean(it, false) }
+        // The ECG switch returns to its default (on): it sends nothing unless the strap is an MG.
+        FIVE_MG_GATED_KEYS.forEach { if (it == KEY_ECG) editor.remove(it) else editor.putBoolean(it, false) }
         editor.apply()
     }
 
@@ -301,6 +335,10 @@ class PuffinExperiment(
 
         /** "Broadcast heart rate" opt-in (mirrors macOS `PuffinExperiment.broadcastHrKey`). */
         const val KEY_BROADCAST_HR = "noopBroadcastHr"
+
+        /** The strap's own standard heart-rate SERVICE switch, separate from sharing since 2026-11-15
+         *  (mirrors macOS `PuffinExperiment.standardHrServiceKey`). */
+        const val KEY_STANDARD_HR_SERVICE = "noopStandardHrService"
 
         /**
          * Opt-in "MG ECG probe" — the Kotlin twin of Apple's `PuffinExperiment.ecgKey`.
@@ -341,6 +379,10 @@ class PuffinExperiment(
 
         /** "Experimental sleep staging (V2)" opt-in (mirrors macOS `PuffinExperiment.experimentalSleepV2Key`). */
         const val KEY_EXPERIMENTAL_SLEEP_V2 = "noopExperimentalSleepV2"
+        const val KEY_SLEEP_STAGER_METHOD = "noopSleepStagerMethod"
+        val SLEEP_METHODS = listOf("v3", "v2", "v1")
+        const val KEY_SLEEP_STAGING_RECIPE = "noopSleepStagingRecipe"
+        val SLEEP_RECIPES = listOf("standard", "restless", "trained")
 
         /** "HR-from-PPG sub-lag interpolation" opt-in (mirrors macOS `PuffinExperiment.ppgHrSubLagInterpKey`). */
         const val KEY_PPG_HR_SUBLAG_INTERP = "noopPpgHrSubLagInterp"

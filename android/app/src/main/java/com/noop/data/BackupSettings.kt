@@ -33,7 +33,11 @@ object BackupSettingsCodec {
     const val ENTRY_NAME = "settings.json"
 
     /** The JSON kind a whitelisted key must decode to. Anything else is dropped, never guessed at. */
-    enum class Kind { INT, DOUBLE, STRING }
+    enum class Kind {
+        INT, DOUBLE, STRING,
+        /** A switch, written as JSON `true`/`false`; only a real JSON boolean decodes, never a number. */
+        BOOL,
+    }
 
     /**
      * THE whitelist — the only keys `settings.json` may carry, keyed by their CANONICAL
@@ -55,12 +59,24 @@ object BackupSettingsCodec {
         "profile.waistCm" to Kind.DOUBLE,
         "profile.hrMax" to Kind.INT,
         "profile.hrZoneThresholds" to Kind.STRING,
+        // The zone mode (auto, percent, bpm) and the two bound sets, and the VO₂max the wearer entered with its day
+        // and weight plus the activity category: the same keys the Apple whitelist carries, so a backup restores the
+        // zones and the aerobic ceiling on either platform.
+        "profile.zoneMode" to Kind.STRING,
+        "profile.zonePercentEdges" to Kind.STRING,
+        "profile.zoneBpmEdges" to Kind.STRING,
+        "profile.vo2maxManual" to Kind.DOUBLE,
+        "profile.vo2maxManualDay" to Kind.STRING,
+        "profile.vo2maxManualWeightKg" to Kind.DOUBLE,
+        "profile.activityLevelOverride" to Kind.INT,
         "units.system" to Kind.STRING,
         "units.distance" to Kind.STRING,
         "units.temperature" to Kind.STRING,
         "units.skinTempDisplay" to Kind.STRING,   // #1846, carried like the other display units
         "effort.scale" to Kind.STRING,
         "dayCycle.mode" to Kind.STRING,
+        "sleep.stagerMethod" to Kind.STRING,
+        "sleep.stagingRecipe" to Kind.STRING,
         // The ONE layout pref carried (#today-hosted-cards): the Trends/Sleep cards the user chose to host
         // in Today, a JSON [String] of ids. Unlike section order, this is a deliberate composition the user
         // built and expects across a restore. Its POSITION (the addedCards slot in today.sectionOrder) is
@@ -73,6 +89,55 @@ object BackupSettingsCodec {
         // SCOPE: NAMES only — the wire carries no kind/group, so a numeric custom behaviour restores as a
         // plain .bool toggle (identical on both platforms; historical entries keep their DB numericValue).
         "journal.customBehaviors" to Kind.STRING,
+        // The training weight unit, the energy plan's formula log, measured resting rate and scale correction:
+        // the iPhone has carried them since they arrived, and a restore without them stepped every day's burn
+        // with nobody having changed anything (found 2026-11-28). Same storage keys as the canonical ones.
+        "training.weightUnit" to Kind.STRING,
+        "energy.bmrFormulaLog" to Kind.STRING,
+        "energy.measuredBMR" to Kind.STRING,
+        "energy.scaleCorrection" to Kind.STRING,
+        // The diet plan and the Food page's own calorie goal and split, on both platforms from 2026-11-28.
+        "food.plan" to Kind.STRING,
+        // The fixed calorie goal lives in the core's database since v123 (`CalorieGoal`); this key is its echo, kept
+        // so a backup still restores into an older app, and handed to the core once when the database holds no goal.
+        "food.goal.kcal" to Kind.DOUBLE,
+        "food.goal.proteinPercent" to Kind.DOUBLE,
+        "food.goal.carbsPercent" to Kind.DOUBLE,
+        "food.goal.fatPercent" to Kind.DOUBLE,
+        // Training plan phase 3 (2026-11-30): the training notification mode, whether quiet hours follow the
+        // sleep window, and the cycle context that switches phase readings off. Strings in `noop_prefs` under
+        // their canonical names, as on the iPhone.
+        "notif.training.mode" to Kind.STRING,
+        "notif.quietTimes" to Kind.STRING,
+        "cycle.context" to Kind.STRING,
+        // The safety record (`TrainingSafety` in the core) as one JSON string, under the iPhone's key.
+        "training.safety" to Kind.STRING,
+        "training.walkPlan" to Kind.STRING,
+        "training.runPlan" to Kind.STRING,
+        "training.detailMode" to Kind.STRING,
+        "training.bodyCare" to Kind.STRING,
+        "fitness.fieldTests" to Kind.STRING,
+        "training.jointPainReports" to Kind.STRING,
+        "fitness.selfTests" to Kind.STRING,
+        "training.equipmentProfiles" to Kind.STRING,
+        "training.warmupSteps" to Kind.STRING,
+        "training.restRules" to Kind.STRING,
+        "training.ownedWeights" to Kind.STRING,
+        "training.strengthAdjustments" to Kind.STRING,
+        // The exercises the wearer starred, one id per line.
+        "training.favoriteExerciseIds" to Kind.STRING,
+        "studio.agelessAnswers" to Kind.STRING,
+        "trainingLoad.ownWeeklyGoal" to Kind.STRING,
+        // The weekdays the wearer has off (`FreeDaySleep.settingsKey` in the core).
+        "sleep.freeDays" to Kind.STRING,
+        // Activity detection: whether it runs, whether walks are asked about and how often to ask. Per install
+        // and off by default, so a restore onto a new phone left it off and that phone never detected what the
+        // other device did. The notification switch stays per device (it needs that device's permission).
+        "activity.detect" to Kind.BOOL,
+        "activity.walks" to Kind.BOOL,
+        "activity.level" to Kind.STRING,
+        // Food blocks from a cooking chat: whether a block whose every line is sure skips its preview (N7).
+        "food.blockSkipPreview" to Kind.BOOL,
     )
 
     /**
@@ -113,6 +178,7 @@ object BackupSettingsCodec {
         Kind.STRING -> value as? String
         Kind.INT -> (value as? Number)?.toInt()
         Kind.DOUBLE -> (value as? Number)?.toDouble()
+        Kind.BOOL -> value as? Boolean
     }
 }
 
@@ -138,6 +204,23 @@ object BackupSettingsBridge {
     private const val JOURNAL_CATALOG_V2_PREF = "noop.journalCatalogV2"
     private const val JOURNAL_LEGACY_CUSTOM_PREF = "noop.journalCustomQuestions"
     private const val JOURNAL_LEGACY_HIDDEN_PREF = "noop.journalHiddenQuestions"
+
+    /** Whitelisted strings `noop_prefs` keeps under their canonical names, exported and restored as they are. */
+    internal val PLAIN_STRING_KEYS = listOf("training.weightUnit", "energy.bmrFormulaLog", "energy.measuredBMR",
+                                            "energy.scaleCorrection", "food.plan", "notif.training.mode",
+                                            "notif.quietTimes", "cycle.context", "training.safety",
+                                            "training.walkPlan", "training.runPlan", "training.detailMode",
+                                            "training.bodyCare", "fitness.fieldTests", "training.jointPainReports",
+                                            "fitness.selfTests", "training.equipmentProfiles",
+                                            "trainingLoad.ownWeeklyGoal", "studio.agelessAnswers",
+                                            "sleep.freeDays", "training.favoriteExerciseIds")
+    /** The activity-detection levels the core knows (`ActivityCandidates.Level`); anything else is not restored. */
+    internal val ACTIVITY_LEVELS = setOf("more", "balanced", "onlyClear")
+    /** Whether a food block whose every line is sure skips its preview; read by the food block screen. */
+    const val FOOD_BLOCK_SKIP_PREVIEW = "food.blockSkipPreview"
+    /** Whitelisted numbers `noop_prefs` keeps as floats under their canonical names (the Food page's goal). */
+    internal val FLOAT_KEYS = listOf("food.goal.kcal", "food.goal.proteinPercent", "food.goal.carbsPercent",
+                                     "food.goal.fatPercent")
 
     /** The whitelisted, user-SET settings of this device as the `settings.json` string, or null. */
     fun snapshotJson(context: Context): String? {
@@ -179,6 +262,24 @@ object BackupSettingsBridge {
             }.getOrDefault(emptyList())
             if (names.isNotEmpty()) values["journal.customBehaviors"] = names.joinToString("\n")
         }
+        // Stored under their canonical names: the strings as they are, the food goal's numbers as the floats
+        // Android keeps them in.
+        for (key in PLAIN_STRING_KEYS) noop.getString(key, null)?.takeIf { it.isNotEmpty() }?.let { values[key] = it }
+        for (key in FLOAT_KEYS) if (noop.contains(key)) values[key] = noop.getFloat(key, 0f).toDouble()
+        // Activity detection, under the keys the Settings page and `CoreActivity` read. Only what was set here.
+        if (noop.contains(NoopPrefs.KEY_AUTO_DETECT_WORKOUTS)) {
+            values["activity.detect"] = noop.getBoolean(NoopPrefs.KEY_AUTO_DETECT_WORKOUTS, false)
+        }
+        if (noop.contains(com.noop.core.CoreActivity.KEY_WALKS)) {
+            values["activity.walks"] = noop.getBoolean(com.noop.core.CoreActivity.KEY_WALKS, true)
+        }
+        noop.getString(com.noop.core.CoreActivity.KEY_LEVEL, null)?.takeIf { it in ACTIVITY_LEVELS }
+            ?.let { values["activity.level"] = it }
+        if (noop.contains(FOOD_BLOCK_SKIP_PREVIEW)) {
+            values[FOOD_BLOCK_SKIP_PREVIEW] = noop.getBoolean(FOOD_BLOCK_SKIP_PREVIEW, false)
+        }
+        values["sleep.stagerMethod"] = com.noop.ble.PuffinExperiment.from(context).sleepStagerMethod
+        values["sleep.stagingRecipe"] = com.noop.ble.PuffinExperiment.from(context).sleepStagingRecipe
         return BackupSettingsCodec.encode(values)
     }
 
@@ -186,7 +287,8 @@ object BackupSettingsBridge {
      * Re-apply a restored `settings.json` to this device. The caller ([DataBackup.importFrom]) invokes
      * this only AFTER the DB swap succeeded — never on a failed or rolled-back restore. Keys absent
      * from the payload leave the device's current values alone; the profile setters clamp to their
-     * normal ranges, so a hand-edited payload can't write absurd values.
+     * normal ranges, so a hand-edited payload can't write absurd values. Every write is on disk when this
+     * returns, because the restart that follows a restore may exit the process at once.
      */
     fun apply(context: Context, json: String) {
         val values = BackupSettingsCodec.decode(json)
@@ -194,6 +296,10 @@ object BackupSettingsBridge {
 
         ProfileStore.from(context).applyBackup(values)
 
+        com.noop.ble.PuffinExperiment.from(context).applyRestoredSleep(
+            method = values["sleep.stagerMethod"] as? String,
+            recipe = values["sleep.stagingRecipe"] as? String,
+        )
         val editor = NoopPrefs.of(context).edit()
         (values["units.system"] as? String)?.let { editor.putString(NoopPrefs.KEY_UNIT_SYSTEM, it) }
         (values["units.distance"] as? String)?.let { editor.putString(NoopPrefs.KEY_DISTANCE_UNIT_SYSTEM, it) }
@@ -211,6 +317,13 @@ object BackupSettingsBridge {
         (values["effort.scale"] as? String)?.let { editor.putString(UnitPrefs.KEY_EFFORT_SCALE, it) }
         (values["dayCycle.mode"] as? String)?.let { editor.putString(NoopPrefs.KEY_DAY_CYCLE_MODE, it) }
         (values[HostedCardPrefs.KEY_SELECTION] as? String)?.let { editor.putString(HostedCardPrefs.KEY_SELECTION, it) }
+        for (key in PLAIN_STRING_KEYS) (values[key] as? String)?.let { editor.putString(key, it) }
+        for (key in FLOAT_KEYS) (values[key] as? Double)?.let { editor.putFloat(key, it.toFloat()) }
+        (values["activity.detect"] as? Boolean)?.let { editor.putBoolean(NoopPrefs.KEY_AUTO_DETECT_WORKOUTS, it) }
+        (values["activity.walks"] as? Boolean)?.let { editor.putBoolean(com.noop.core.CoreActivity.KEY_WALKS, it) }
+        (values["activity.level"] as? String)?.takeIf { it in ACTIVITY_LEVELS }
+            ?.let { editor.putString(com.noop.core.CoreActivity.KEY_LEVEL, it) }
+        (values[FOOD_BLOCK_SKIP_PREVIEW] as? Boolean)?.let { editor.putBoolean(FOOD_BLOCK_SKIP_PREVIEW, it) }
         // #1361: restore custom behaviours — write the names to the legacy custom key, clear stale hidden,
         // and drop the v2 blob so the next catalog load re-migrates them (restart-gated, #57). Mirrors iOS.
         (values["journal.customBehaviors"] as? String)?.let { joined ->
@@ -218,6 +331,8 @@ object BackupSettingsBridge {
             editor.remove(JOURNAL_LEGACY_HIDDEN_PREF)
             editor.remove(JOURNAL_CATALOG_V2_PREF)
         }
-        editor.apply()
+        // Synchronous, like every write of a restore: the app restarts right after (`Runtime.exit`), which can
+        // drop an asynchronous `apply()` before it reaches the disk.
+        editor.commit()
     }
 }
