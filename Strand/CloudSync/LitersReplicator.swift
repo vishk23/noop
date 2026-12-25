@@ -49,12 +49,73 @@ final class LitersReplicator: @unchecked Sendable {
         base.appendingPathComponent("liters").absoluteString
     }
 
+    /// Everything needed to open the writer without a `CloudSyncClient` in hand.
+    struct Destination: Sendable {
+        let databasePath: String
+        let endpoint: String
+        let token: String
+    }
+
+    /// The destination as the settings describe it now, resolved the way `CloudSyncAppDelegate`
+    /// resolves its client. Used by `LitersBackgroundUploader`, which may run in a process iOS
+    /// relaunched only to deliver an upload's completion, where no sync is in progress.
+    static func currentDestination() -> Destination? {
+        guard let urlString = CloudSyncSettings.effectiveURL,
+              let token = CloudSyncSettings.effectiveToken,
+              let base = URL(string: urlString),
+              let databasePath = try? StorePaths.defaultDatabasePath() else { return nil }
+        return Destination(databasePath: databasePath, endpoint: endpoint(base: base), token: token)
+    }
+
     /// One push. Returns liters' own summary so the caller records the real numbers rather than a
     /// guess. Throws `LitersError` — the caller is expected to fall back to `/ingest`.
     func push(databasePath: String, endpoint: String, token: String) throws -> PushSummary {
         lock.lock()
         defer { lock.unlock() }
+        return try openLocked(databasePath: databasePath, endpoint: endpoint, token: token).push()
+    }
 
+    // MARK: - Host-executed uploads (background URLSession)
+    //
+    // A push split at the network boundary, so a file too big for a background window (the full
+    // snapshot after a schema rewrite or VACUUM) can go up through `LitersBackgroundUploader`'s
+    // background URLSession, which outlives the process. `prepare` does everything `push` does
+    // except the upload; `complete` validates the server's acknowledgement and advances the
+    // persisted position; `abandon` forgets the prepared cursor. All three are safe in a process
+    // that iOS relaunched just to deliver the upload's completion: the writer is reopened from the
+    // same database, endpoint and token, and the position it validates against is on disk.
+
+    /// Captures pending changes (a full snapshot if one is needed) and describes the next file the
+    /// bucket is missing. `upload == nil` means the bucket is current.
+    func prepare(databasePath: String, endpoint: String, token: String) throws -> PreparedPush {
+        lock.lock()
+        defer { lock.unlock() }
+        return try openLocked(databasePath: databasePath, endpoint: endpoint, token: token)
+            .preparePush()
+    }
+
+    /// Hands the server's response for a prepared upload back to liters, which checks that it
+    /// acknowledges exactly the file it was sent. A stale or duplicate completion changes nothing.
+    func complete(databasePath: String, endpoint: String, token: String,
+                  level: UInt8, minTxid: UInt64, maxTxid: UInt64,
+                  status: UInt16, headers: [HttpHeader], body: Data) throws -> CompletedPush {
+        lock.lock()
+        defer { lock.unlock() }
+        return try openLocked(databasePath: databasePath, endpoint: endpoint, token: token)
+            .completePush(level: level, minTxid: minTxid, maxTxid: maxTxid,
+                          status: status, headers: headers, body: body)
+    }
+
+    /// Gives up on a prepared upload whose outcome is unknown. Always safe: the next prepare or
+    /// push re-derives the position from the bucket. Opens nothing; a closed writer has no cursor.
+    func abandon() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? writer?.abandonPush()
+    }
+
+    /// The writer for `endpoint`, opened on first use and then kept (see the type doc for why).
+    private func openLocked(databasePath: String, endpoint: String, token: String) throws -> LitersWriter {
         if openedFor != endpoint { closeLocked() }
         if writer == nil {
             writer = try LitersWriter.newWithHttpClient(
@@ -64,7 +125,7 @@ final class LitersReplicator: @unchecked Sendable {
             openedFor = endpoint
         }
         guard let writer else { throw LitersError.Other(message: "writer unavailable") }
-        return try writer.push()
+        return writer
     }
 
     /// **`maintain()` is deliberately never called from the push path**, and that is a decision,

@@ -81,6 +81,11 @@ final class CloudSyncAppDelegate: NSObject, UIApplicationDelegate {
         // Quick-action stand-in duty #3 (Forge): reconnect the exercise-media download session, so a pack
         // that finished in the background installs — exactly as `HomeScreenQuickActionAppDelegate` does.
         _ = ExerciseMediaStore.shared
+        #if LITERS
+        // Reconnect the liters upload session, so a snapshot upload that finished while the app was
+        // not running is acknowledged and the next file starts.
+        LitersBackgroundUploader.shared.activate()
+        #endif
         return true
     }
 
@@ -92,6 +97,16 @@ final class CloudSyncAppDelegate: NSObject, UIApplicationDelegate {
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        #if LITERS
+        // Two background sessions share this one entry point: dispatch on the identifier.
+        if identifier == LitersBackgroundUploader.identifier {
+            LitersBackgroundUploader.backgroundCompletionHandler = { @Sendable in
+                DispatchQueue.main.async { completionHandler() }
+            }
+            LitersBackgroundUploader.shared.activate()
+            return
+        }
+        #endif
         ExerciseMediaDownloader.backgroundCompletionHandler = { @Sendable in
             DispatchQueue.main.async { completionHandler() }
         }

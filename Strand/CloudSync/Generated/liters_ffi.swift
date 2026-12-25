@@ -474,6 +474,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
     typealias FfiType = UInt16
     typealias SwiftType = UInt16
@@ -2000,6 +2016,13 @@ public func FfiConverterTypeLitersReplica_lower(_ value: LitersReplica) -> UInt6
 public protocol LitersWriterProtocol: AnyObject, Sendable {
     
     /**
+     * Gives up on a prepared upload (the transfer failed, was cancelled, or
+     * its outcome is unknown). The next `prepare_push`/`push` re-derives the
+     * bucket position, so it is always safe to call. Local files are kept.
+     */
+    func abandonPush() throws 
+    
+    /**
      * Aborts the in-flight `push`/`maintain`/`snapshot`, if any: it returns
      * `Cancelled` promptly (mid-transfer on the HTTP backend). Each call
      * installs a fresh token at its start, so cancel only ever affects the
@@ -2019,6 +2042,22 @@ public protocol LitersWriterProtocol: AnyObject, Sendable {
     func close() 
     
     /**
+     * Second half of an app-executed push: the HTTP status, response headers
+     * and body the app received for a `prepare_push` upload. Validated
+     * exactly as `push()` validates its own uploads (protocol header, status
+     * mapping — 401 `Unauthorized`, 409 `Conflict`, … — and the
+     * acknowledgement naming the same file and size).
+     *
+     * Safe to call in a different process from the one that prepared the
+     * upload, and idempotent: completing a file that is already placed
+     * returns `already_complete`. A completion that no longer matches the
+     * writer's state (it was reset since) is refused without changing
+     * anything — call `prepare_push` again. On any error the next
+     * `prepare_push` re-derives the bucket position.
+     */
+    func completePush(level: UInt8, minTxid: UInt64, maxTxid: UInt64, status: UInt16, headers: [HttpHeader], body: Data) throws  -> CompletedPush
+    
+    /**
      * Runs due compaction, snapshotting, and retention with litestream's
      * default cadences.
      */
@@ -2028,6 +2067,32 @@ public protocol LitersWriterProtocol: AnyObject, Sendable {
      * Current local replication position.
      */
     func position() throws  -> UInt64
+    
+    /**
+     * First half of an **app-executed** push, for uploads that must survive
+     * the app being suspended or killed (iOS background `URLSession`).
+     *
+     * Does everything `push()` does except the transfer: captures committed
+     * changes into a local LTX file (a full snapshot when required),
+     * checkpoints, and checks the bucket's lineage (one small listing
+     * request through the writer's own transport). Then, instead of
+     * uploading, returns the next file the bucket is missing and the exact
+     * request to send it with.
+     *
+     * The app sends `upload.method` to `upload.url` with `upload.headers`
+     * and the file at `upload.file_path` as the body, then passes the
+     * response to `complete_push` — from whichever process receives it — or
+     * calls `abandon_push` if it gives up. Repeat while `upload` is
+     * non-nil; one file at a time, in order.
+     *
+     * Crash-safe by construction: nothing advances until `complete_push`
+     * accepts the server's acknowledgement. A prepared upload that is never
+     * completed is prepared again (same file, same request) by the next call;
+     * one that landed but whose completion was lost is recognised by content
+     * on the next lineage check instead of forcing a re-snapshot. Requires a
+     * `Storage.http` destination.
+     */
+    func preparePush() throws  -> PreparedPush
     
     /**
      * Captures all committed changes into the bucket. Short and resumable:
@@ -2177,6 +2242,19 @@ public static func newWithHttpClient(dbPath: String, storage: Storage, httpClien
 
     
     /**
+     * Gives up on a prepared upload (the transfer failed, was cancelled, or
+     * its outcome is unknown). The next `prepare_push`/`push` re-derives the
+     * bucket position, so it is always safe to call. Local files are kept.
+     */
+open func abandonPush()throws   {try rustCallWithError(FfiConverterTypeLitersError_lift) {
+        uniffiCallStatus in
+    uniffi_liters_ffi_fn_method_literswriter_abandon_push(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Aborts the in-flight `push`/`maintain`/`snapshot`, if any: it returns
      * `Cancelled` promptly (mid-transfer on the HTTP backend). Each call
      * installs a fresh token at its start, so cancel only ever affects the
@@ -2208,6 +2286,35 @@ open func close()  {try! rustCall() {
 }
     
     /**
+     * Second half of an app-executed push: the HTTP status, response headers
+     * and body the app received for a `prepare_push` upload. Validated
+     * exactly as `push()` validates its own uploads (protocol header, status
+     * mapping — 401 `Unauthorized`, 409 `Conflict`, … — and the
+     * acknowledgement naming the same file and size).
+     *
+     * Safe to call in a different process from the one that prepared the
+     * upload, and idempotent: completing a file that is already placed
+     * returns `already_complete`. A completion that no longer matches the
+     * writer's state (it was reset since) is refused without changing
+     * anything — call `prepare_push` again. On any error the next
+     * `prepare_push` re-derives the bucket position.
+     */
+open func completePush(level: UInt8, minTxid: UInt64, maxTxid: UInt64, status: UInt16, headers: [HttpHeader], body: Data)throws  -> CompletedPush  {
+    return try  FfiConverterTypeCompletedPush_lift(try rustCallWithError(FfiConverterTypeLitersError_lift) {
+        uniffiCallStatus in
+    uniffi_liters_ffi_fn_method_literswriter_complete_push(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt8.lower(level),
+        FfiConverterUInt64.lower(minTxid),
+        FfiConverterUInt64.lower(maxTxid),
+        FfiConverterUInt16.lower(status),
+        FfiConverterSequenceTypeHttpHeader.lower(headers),
+        FfiConverterData.lower(body),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Runs due compaction, snapshotting, and retention with litestream's
      * default cadences.
      */
@@ -2227,6 +2334,39 @@ open func position()throws  -> UInt64  {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeLitersError_lift) {
         uniffiCallStatus in
     uniffi_liters_ffi_fn_method_literswriter_position(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * First half of an **app-executed** push, for uploads that must survive
+     * the app being suspended or killed (iOS background `URLSession`).
+     *
+     * Does everything `push()` does except the transfer: captures committed
+     * changes into a local LTX file (a full snapshot when required),
+     * checkpoints, and checks the bucket's lineage (one small listing
+     * request through the writer's own transport). Then, instead of
+     * uploading, returns the next file the bucket is missing and the exact
+     * request to send it with.
+     *
+     * The app sends `upload.method` to `upload.url` with `upload.headers`
+     * and the file at `upload.file_path` as the body, then passes the
+     * response to `complete_push` — from whichever process receives it — or
+     * calls `abandon_push` if it gives up. Repeat while `upload` is
+     * non-nil; one file at a time, in order.
+     *
+     * Crash-safe by construction: nothing advances until `complete_push`
+     * accepts the server's acknowledgement. A prepared upload that is never
+     * completed is prepared again (same file, same request) by the next call;
+     * one that landed but whose completion was lost is recognised by content
+     * on the next lineage check instead of forcing a re-snapshot. Requires a
+     * `Storage.http` destination.
+     */
+open func preparePush()throws  -> PreparedPush  {
+    return try  FfiConverterTypePreparedPush_lift(try rustCallWithError(FfiConverterTypeLitersError_lift) {
+        uniffiCallStatus in
+    uniffi_liters_ffi_fn_method_literswriter_prepare_push(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -2619,6 +2759,87 @@ public func FfiConverterTypeBackoff_lift(_ buf: RustBuffer) throws -> Backoff {
 #endif
 public func FfiConverterTypeBackoff_lower(_ value: Backoff) -> RustBuffer {
     return FfiConverterTypeBackoff.lower(value)
+}
+
+
+/**
+ * Result of `LitersWriter.complete_push`.
+ */
+public struct CompletedPush: Equatable, Hashable {
+    /**
+     * Highest TXID the bucket is now known to hold from this writer.
+     */
+    public var remoteTxid: UInt64
+    /**
+     * The file had already been placed (duplicate callback, or a `push()`
+     * uploaded it first); nothing changed.
+     */
+    public var alreadyComplete: Bool
+    /**
+     * More files are waiting: call `prepare_push` and upload the next one.
+     */
+    public var morePending: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Highest TXID the bucket is now known to hold from this writer.
+         */remoteTxid: UInt64, 
+        /**
+         * The file had already been placed (duplicate callback, or a `push()`
+         * uploaded it first); nothing changed.
+         */alreadyComplete: Bool, 
+        /**
+         * More files are waiting: call `prepare_push` and upload the next one.
+         */morePending: Bool) {
+        self.remoteTxid = remoteTxid
+        self.alreadyComplete = alreadyComplete
+        self.morePending = morePending
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CompletedPush: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCompletedPush: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CompletedPush {
+        return
+            try CompletedPush(
+                remoteTxid: FfiConverterUInt64.read(from: &buf), 
+                alreadyComplete: FfiConverterBool.read(from: &buf), 
+                morePending: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CompletedPush, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.remoteTxid, into: &buf)
+        FfiConverterBool.write(value.alreadyComplete, into: &buf)
+        FfiConverterBool.write(value.morePending, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCompletedPush_lift(_ buf: RustBuffer) throws -> CompletedPush {
+    return try FfiConverterTypeCompletedPush.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCompletedPush_lower(_ value: CompletedPush) -> RustBuffer {
+    return FfiConverterTypeCompletedPush.lower(value)
 }
 
 
@@ -3075,6 +3296,243 @@ public func FfiConverterTypeManagerOptions_lift(_ buf: RustBuffer) throws -> Man
 #endif
 public func FfiConverterTypeManagerOptions_lower(_ value: ManagerOptions) -> RustBuffer {
     return FfiConverterTypeManagerOptions.lower(value)
+}
+
+
+/**
+ * Result of `LitersWriter.prepare_push`.
+ */
+public struct PreparedPush: Equatable, Hashable {
+    /**
+     * The next file the bucket is missing; `None` when it is current.
+     */
+    public var upload: PreparedUpload?
+    /**
+     * Local replication position (TXID).
+     */
+    public var txid: UInt64
+    /**
+     * Bucket-side max TXID as this writer knows it.
+     */
+    public var remoteTxid: UInt64
+    /**
+     * Files still to upload, including `upload`.
+     */
+    public var pendingFiles: UInt64
+    /**
+     * As `PushSummary`.
+     */
+    public var synced: Bool
+    public var checkpointed: Bool
+    public var snapshotted: Bool
+    public var snapshotReason: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The next file the bucket is missing; `None` when it is current.
+         */upload: PreparedUpload?, 
+        /**
+         * Local replication position (TXID).
+         */txid: UInt64, 
+        /**
+         * Bucket-side max TXID as this writer knows it.
+         */remoteTxid: UInt64, 
+        /**
+         * Files still to upload, including `upload`.
+         */pendingFiles: UInt64, 
+        /**
+         * As `PushSummary`.
+         */synced: Bool, checkpointed: Bool, snapshotted: Bool, snapshotReason: String?) {
+        self.upload = upload
+        self.txid = txid
+        self.remoteTxid = remoteTxid
+        self.pendingFiles = pendingFiles
+        self.synced = synced
+        self.checkpointed = checkpointed
+        self.snapshotted = snapshotted
+        self.snapshotReason = snapshotReason
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PreparedPush: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreparedPush: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreparedPush {
+        return
+            try PreparedPush(
+                upload: FfiConverterOptionTypePreparedUpload.read(from: &buf), 
+                txid: FfiConverterUInt64.read(from: &buf), 
+                remoteTxid: FfiConverterUInt64.read(from: &buf), 
+                pendingFiles: FfiConverterUInt64.read(from: &buf), 
+                synced: FfiConverterBool.read(from: &buf), 
+                checkpointed: FfiConverterBool.read(from: &buf), 
+                snapshotted: FfiConverterBool.read(from: &buf), 
+                snapshotReason: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PreparedPush, into buf: inout [UInt8]) {
+        FfiConverterOptionTypePreparedUpload.write(value.upload, into: &buf)
+        FfiConverterUInt64.write(value.txid, into: &buf)
+        FfiConverterUInt64.write(value.remoteTxid, into: &buf)
+        FfiConverterUInt64.write(value.pendingFiles, into: &buf)
+        FfiConverterBool.write(value.synced, into: &buf)
+        FfiConverterBool.write(value.checkpointed, into: &buf)
+        FfiConverterBool.write(value.snapshotted, into: &buf)
+        FfiConverterOptionString.write(value.snapshotReason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedPush_lift(_ buf: RustBuffer) throws -> PreparedPush {
+    return try FfiConverterTypePreparedPush.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedPush_lower(_ value: PreparedPush) -> RustBuffer {
+    return FfiConverterTypePreparedPush.lower(value)
+}
+
+
+/**
+ * One LTX file for the app to upload itself, e.g. with an iOS background
+ * `URLSession` `uploadTask(with:fromFile:)`. See `LitersWriter.prepare_push`.
+ */
+public struct PreparedUpload: Equatable, Hashable {
+    /**
+     * Request method (always `PUT`).
+     */
+    public var method: String
+    /**
+     * Absolute request URL.
+     */
+    public var url: String
+    /**
+     * Semantic headers to set on the request (authorization, content type,
+     * and the fencing headers when configured). Let the platform add
+     * `Content-Length`, `Host` and connection headers.
+     */
+    public var headers: [HttpHeader]
+    /**
+     * The request body: a durable, immutable local L0 file. Upload it as-is;
+     * do not copy, move or delete it — liters prunes it once the bucket holds
+     * it (after `complete_push`, or after a `push()` that uploaded it first).
+     */
+    public var filePath: String
+    /**
+     * Exact size of `file_path` in bytes.
+     */
+    public var size: UInt64
+    /**
+     * Pass these three back to `complete_push` unchanged.
+     */
+    public var level: UInt8
+    public var minTxid: UInt64
+    public var maxTxid: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Request method (always `PUT`).
+         */method: String, 
+        /**
+         * Absolute request URL.
+         */url: String, 
+        /**
+         * Semantic headers to set on the request (authorization, content type,
+         * and the fencing headers when configured). Let the platform add
+         * `Content-Length`, `Host` and connection headers.
+         */headers: [HttpHeader], 
+        /**
+         * The request body: a durable, immutable local L0 file. Upload it as-is;
+         * do not copy, move or delete it — liters prunes it once the bucket holds
+         * it (after `complete_push`, or after a `push()` that uploaded it first).
+         */filePath: String, 
+        /**
+         * Exact size of `file_path` in bytes.
+         */size: UInt64, 
+        /**
+         * Pass these three back to `complete_push` unchanged.
+         */level: UInt8, minTxid: UInt64, maxTxid: UInt64) {
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.filePath = filePath
+        self.size = size
+        self.level = level
+        self.minTxid = minTxid
+        self.maxTxid = maxTxid
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PreparedUpload: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreparedUpload: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreparedUpload {
+        return
+            try PreparedUpload(
+                method: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
+                filePath: FfiConverterString.read(from: &buf), 
+                size: FfiConverterUInt64.read(from: &buf), 
+                level: FfiConverterUInt8.read(from: &buf), 
+                minTxid: FfiConverterUInt64.read(from: &buf), 
+                maxTxid: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PreparedUpload, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.method, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterSequenceTypeHttpHeader.write(value.headers, into: &buf)
+        FfiConverterString.write(value.filePath, into: &buf)
+        FfiConverterUInt64.write(value.size, into: &buf)
+        FfiConverterUInt8.write(value.level, into: &buf)
+        FfiConverterUInt64.write(value.minTxid, into: &buf)
+        FfiConverterUInt64.write(value.maxTxid, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedUpload_lift(_ buf: RustBuffer) throws -> PreparedUpload {
+    return try FfiConverterTypePreparedUpload.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedUpload_lower(_ value: PreparedUpload) -> RustBuffer {
+    return FfiConverterTypePreparedUpload.lower(value)
 }
 
 
@@ -4257,6 +4715,30 @@ fileprivate struct FfiConverterOptionTypeDbStatus: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypePreparedUpload: FfiConverterRustBuffer {
+    typealias SwiftType = PreparedUpload?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypePreparedUpload.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypePreparedUpload.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeDbStatus: FfiConverterRustBuffer {
     typealias SwiftType = [DbStatus]
 
@@ -4394,16 +4876,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_liters_ffi_checksum_method_litersreplica_sync() != 37122) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_liters_ffi_checksum_method_literswriter_abandon_push() != 63114) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_liters_ffi_checksum_method_literswriter_cancel() != 9936) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_liters_ffi_checksum_method_literswriter_close() != 22696) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_liters_ffi_checksum_method_literswriter_complete_push() != 44574) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_liters_ffi_checksum_method_literswriter_maintain() != 48767) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_liters_ffi_checksum_method_literswriter_position() != 6071) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_liters_ffi_checksum_method_literswriter_prepare_push() != 8030) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_liters_ffi_checksum_method_literswriter_push() != 60273) {

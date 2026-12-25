@@ -56,6 +56,11 @@ enum CloudSyncUploadError: LocalizedError, Equatable {
     /// `ingestEscalationAllowed`), so a genuinely dead liters path degrades to the proven
     /// whole-database upload instead of silent staleness.
     case litersRetryPending(streak: Int, reason: String)
+    /// A liters file too big for a sync window (the full snapshot after a schema rewrite or VACUUM)
+    /// is uploading through the background URLSession (`LitersBackgroundUploader`). Not a failure
+    /// and not counted toward the `/ingest` escalation: delivery is in progress, and an `/ingest`
+    /// now would reset the very lineage that upload is completing.
+    case litersBackgroundUploadPending(bytes: Int)
 
     var errorDescription: String? {
         switch self {
@@ -65,6 +70,10 @@ enum CloudSyncUploadError: LocalizedError, Equatable {
             return "Nothing to upload yet — the local database is empty."
         case .litersRetryPending(let streak, let reason):
             return "Delta sync didn't complete (attempt \(streak)) — will retry next sync. \(reason)"
+        case .litersBackgroundUploadPending(let bytes):
+            guard bytes > 0 else { return "An upload to your server is still running in the background." }
+            let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+            return "Uploading \(size) to your server in the background."
         }
     }
 }
@@ -101,6 +110,9 @@ enum CloudSyncUploader {
         /// Liters cannot run by configuration: trial off, `.external` not in force, no destination,
         /// or not compiled in. `/ingest` is not a fallback here — it is simply the path.
         case unavailable(String)
+        /// A file too big for this window was handed to the background URLSession, or one handed
+        /// off earlier is still uploading. Delivery is in progress: neither success nor a retry.
+        case backgroundUpload(bytes: Int)
     }
 
     /// Pure classification of a push summary's scalar fields (kept scalar so this compiles and
@@ -314,6 +326,8 @@ enum CloudSyncUploader {
             }
             NSLog("liters: %d consecutive retryable outcomes — escalating to /ingest "
                   + "(the lineage will reset and the next push re-baselines)", streak)
+        case .backgroundUpload(let bytes):
+            throw CloudSyncUploadError.litersBackgroundUploadPending(bytes: bytes)
         case .unavailable:
             break
         }
@@ -370,7 +384,7 @@ enum CloudSyncUploader {
 
     /// Records one liters outcome. Best-effort and never able to fail a sync, like every other
     /// breadcrumb on this lane.
-    private static func noteLiters(_ outcome: String) {
+    static func noteLiters(_ outcome: String) {
         UserDefaults.standard.set("\(outcome) \(Date())", forKey: litersBreadcrumbKey)
     }
 
@@ -398,6 +412,15 @@ enum CloudSyncUploader {
             // resolve it. Throwing is folded into the same catch: a store path we cannot even name
             // is a reason to use `/ingest`, not a reason to fail the sync.
             let dbPath = try StorePaths.defaultDatabasePath()
+
+            #if os(iOS)
+            // Big files go through the background URLSession, which outlives this window; see
+            // `LitersBackgroundUploader`. Deltas stay on the synchronous push below.
+            if let handedOff = await litersBackgroundStep(dbPath: dbPath, dest: dest) {
+                return handedOff
+            }
+            #endif
+
             // Synchronous and blocking by liters' contract; kept off the cooperative pool's
             // forward progress by running it on a detached background task.
             let summary = try await Task.detached(priority: .utility) {
@@ -433,8 +456,8 @@ enum CloudSyncUploader {
                 NSLog("liters: push shipped no files (txid=%llu synced=%d remoteTxid=%llu) — %@",
                       summary.txid, summary.synced ? 1 : 0, summary.remoteTxid, why)
                 noteLiters("retryable: \(why)")
-            case .unavailable:
-                break // classifyLitersPush never returns this
+            case .unavailable, .backgroundUpload:
+                break // classifyLitersPush never returns these
             }
             return outcome
         } catch {
@@ -456,5 +479,46 @@ enum CloudSyncUploader {
         return .unavailable("LITERS not compiled in")
         #endif
     }
+
+    #if LITERS && os(iOS)
+    /// The background half of the liters attempt. Returns `.backgroundUpload` when an upload is (now)
+    /// in the background session, and nil when this sync should run the synchronous `push()`:
+    /// nothing to upload, the next file is a delta, or a stale background upload was just cancelled.
+    ///
+    /// `prepare` captures the WAL first, so the synchronous push that follows a nil here finds the
+    /// file already written and uploads it; liters treats that race as safe by design.
+    private static func litersBackgroundStep(
+        dbPath: String, dest: (endpoint: String, token: String)
+    ) async -> LitersPushOutcome? {
+        let uploader = LitersBackgroundUploader.shared
+        if await uploader.hasTaskInFlight() {
+            guard LitersBackgroundUploader.inFlightIsStale() else {
+                noteLiters("background upload still in flight")
+                return .backgroundUpload(bytes: 0)
+            }
+            NSLog("liters: background upload older than %.0f h — cancelling it",
+                  LitersBackgroundUploader.staleAfter / 3600)
+            await uploader.cancelAll()
+            noteLiters("background upload stale — cancelled")
+            return nil
+        }
+        do {
+            let prepared = try await Task.detached(priority: .utility) {
+                try LitersReplicator.shared.prepare(databasePath: dbPath, endpoint: dest.endpoint,
+                                                    token: dest.token)
+            }.value
+            guard let upload = prepared.upload,
+                  upload.size > LitersBackgroundUploader.foregroundLimitBytes else { return nil }
+            guard await uploader.enqueue(upload, snapshotted: prepared.snapshotted) else { return nil }
+            noteLiters("background-enqueued: bytes=\(upload.size) txid=\(upload.minTxid)-\(upload.maxTxid) "
+                       + "pending=\(prepared.pendingFiles) snapshotted=\(prepared.snapshotted)")
+            return .backgroundUpload(bytes: Int(upload.size))
+        } catch {
+            // The synchronous push reports the same failure in its own terms.
+            NSLog("liters: prepare failed (%@) — trying the synchronous push", String(describing: error))
+            return nil
+        }
+    }
+    #endif
 }
 #endif // CLOUD_SYNC

@@ -39,7 +39,7 @@ path = "src/bin/uniffi-bindgen.rs"
 # Do not add `features = ["bundled-sqlite"]` here. If a future change needs
 # bindings generated against the platform's own sqlite3.h, use
 # `features = ["system-sqlite-bindgen"]` (keeping default-features = false).
-liters-ffi = { git = "https://github.com/vishk23/liters-mobile.git", branch = "main", default-features = false }
+liters-ffi = { git = "https://github.com/vishk23/liters-mobile.git", rev = "ef9f67bb8fa5570d1646e2a1c6c215c53be95aec", default-features = false }
 
 # Must stay on the same major/minor as liters-ffi's uniffi, or the generated
 # bindings and the shipped scaffolding come from different versions.

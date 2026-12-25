@@ -77,10 +77,14 @@ cargo update -p liters-ffi     # then commit the Cargo.lock change
 ```
 
 `Cargo.lock` is committed on purpose: it records the exact liters commit this
-tree builds against, so a checkout is reproducible even though the dependency
-tracks a branch. As of this commit the pin is
-`liters-mobile@6835f9f9`, and the four commits between it and `liters-mobile`
-`main` are documentation and test-harness changes only.
+tree builds against, so a checkout is reproducible.
+
+**The pin is currently a `rev`, not `branch = "main"`:** `liters-mobile@ef9f67bb`,
+the head of `feat/background-upload` (vishk23/liters-mobile#1, not yet merged).
+It adds `preparePush` / `completePush` / `abandonPush`, which
+`Strand/CloudSync/LitersBackgroundUploader.swift` uses to upload large files
+through a background `URLSession`. Once that branch is merged, point the pin
+back at `branch = "main"` and run `cargo update -p liters-ffi`.
 
 ### What the pin does NOT contain
 
